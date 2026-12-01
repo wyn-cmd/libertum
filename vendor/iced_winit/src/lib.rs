@@ -33,6 +33,37 @@ mod error;
 mod proxy;
 mod window;
 
+/// A ceiling on how often the window is redrawn (Libertum patch, see docs/decisions.md).
+///
+/// A redraw requested sooner than the ceiling allows is put off until it is due, and whatever
+/// arrived meanwhile is drawn together in that one frame, so a cap saves graphics work without
+/// dropping input. The ceiling can only lower the rate: with vsync the display's refresh rate
+/// still applies.
+pub mod frame_cap {
+    use crate::core::time::Duration;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Frames per second; 0 means no ceiling.
+    static MAX_FPS: AtomicU32 = AtomicU32::new(0);
+
+    /// Sets the ceiling, or removes it with `None`. Takes effect from the next redraw.
+    pub fn set_max_fps(fps: Option<u32>) {
+        MAX_FPS.store(fps.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// The shortest time to leave between two frames, or `None` without a ceiling.
+    ///
+    /// It is 90% of the nominal interval: a frame is presented when the display's vsync lets
+    /// it, so it lands a little before or after the nominal time, and a strict comparison
+    /// would drop every second frame on a display whose rate equals the cap.
+    pub fn min_interval() -> Option<Duration> {
+        match MAX_FPS.load(Ordering::Relaxed) {
+            0 => None,
+            fps => Some(Duration::from_secs_f64(0.9 / f64::from(fps))),
+        }
+    }
+}
+
 pub use clipboard::Clipboard;
 pub use error::Error;
 pub use proxy::Proxy;
@@ -787,6 +818,21 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        // Frame cap: too soon after the last frame, so wait until it is due.
+                        // A resize is never held back.
+                        if window.surface_version == window.state.surface_version()
+                            && let Some(interval) = frame_cap::min_interval()
+                            && let Some(last) = window.last_present
+                            && Instant::now() < last + interval
+                        {
+                            let due = last + interval;
+                            window.redraw_at = Some(due);
+                            let _ = control_sender.start_send(
+                                Control::ChangeFlow(ControlFlow::WaitUntil(due)),
+                            );
+                            continue;
+                        }
+
                         // Window was resized between redraws
                         if window.surface_version
                             != window.state.surface_version()
@@ -988,6 +1034,7 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                window.last_present = Some(Instant::now());
                             }
                             Err(error) => match error {
                                 compositor::SurfaceError::OutOfMemory => {

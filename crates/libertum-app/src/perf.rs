@@ -58,6 +58,10 @@ struct Recorder {
     window_update: Vec<f64>,
     /// How many `App::update` calls each kind of message caused.
     messages: std::collections::HashMap<String, u64>,
+    /// Named sections of the UI thread's work: calls, total and worst time in milliseconds.
+    sections: std::collections::HashMap<&'static str, (u64, f64, f64)>,
+    /// Per message kind: total and worst `update()` time in milliseconds.
+    message_ms: std::collections::HashMap<String, (f64, f64)>,
 }
 
 /// Reads `LIBERTUM_PERF`. Call once at start-up.
@@ -262,6 +266,34 @@ pub fn update_done(elapsed: Duration) {
     });
 }
 
+/// Runs `f` and, with recording on, adds its time to the summary's section list under `name`.
+/// With recording off it only runs `f`.
+pub fn timed<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
+    if !enabled() {
+        return f();
+    }
+    let started = Instant::now();
+    let out = f();
+    let t = ms(started.elapsed());
+    with(|r| {
+        let e = r.sections.entry(name).or_insert((0, 0.0, 0.0));
+        e.0 += 1;
+        e.1 += t;
+        e.2 = e.2.max(t);
+    });
+    out
+}
+
+/// How long `update()` took for a message of this kind.
+pub fn message_time(kind: &str, elapsed: Duration) {
+    with(|r| {
+        let e = r.message_ms.entry(kind.to_owned()).or_insert((0.0, 0.0));
+        let t = ms(elapsed);
+        e.0 += t;
+        e.1 = e.1.max(t);
+    });
+}
+
 /// Counts one message by its kind (the variant name), for the summary's busiest list. Only
 /// called while recording, because it formats the message.
 pub fn message(kind: String) {
@@ -335,7 +367,34 @@ pub fn summary() -> Option<String> {
             .take(6)
             .map(|(kind, count)| format!("{kind} x{count}"))
             .collect();
-        out += &format!("  busiest messages: {}", busiest.join(", "));
+        out += &format!("  busiest messages: {}\n", busiest.join(", "));
+        let mut costly: Vec<_> = r.message_ms.iter().collect();
+        costly.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
+        let costliest: Vec<String> = costly
+            .iter()
+            .take(6)
+            .map(|(kind, (sum, max))| {
+                let n = r.messages.get(*kind).copied().unwrap_or(1).max(1);
+                format!(
+                    "{kind} {sum:.0} ms total, {:.2} mean, {max:.1} max",
+                    sum / n as f64
+                )
+            })
+            .collect();
+        out += &format!("  update time by message: {}\n", costliest.join("; "));
+        let mut sections: Vec<_> = r.sections.iter().collect();
+        sections.sort_by(|a, b| b.1.1.total_cmp(&a.1.1).then_with(|| a.0.cmp(b.0)));
+        let named: Vec<String> = sections
+            .iter()
+            .take(12)
+            .map(|(name, (n, sum, max))| {
+                format!(
+                    "{name} {sum:.0} ms total over {n}, {:.3} mean, {max:.1} max",
+                    sum / (*n).max(1) as f64
+                )
+            })
+            .collect();
+        out += &format!("  sections: {}", named.join("; "));
         out
     })
 }

@@ -1074,8 +1074,15 @@ fn band_rect(page: Rectangle, band: &BandImage) -> Rectangle {
     Rectangle::new(Point::new(page.x, top), Size::new(page.width, bottom - top))
 }
 
-fn page_image(handle: image::Handle) -> Image {
-    Image::new(handle).snap(true).filter_method(page_filter())
+/// `smooth` is for a strip rendered at another scale than the screen's (a preview): drawn
+/// pixel for pixel it would be blocky.
+fn page_image(handle: image::Handle, smooth: bool) -> Image {
+    let filter = if smooth {
+        image::FilterMethod::Linear
+    } else {
+        page_filter()
+    };
+    Image::new(handle).snap(true).filter_method(filter)
 }
 
 /// Soft page shadow from thin translucent strips on all four sides (light from the top, so
@@ -1524,7 +1531,7 @@ where
                 let bands = self.props.source.bands(page, m.scale);
                 for band in bands.under.iter().chain(&bands.over) {
                     renderer.draw_image(
-                        page_image(band.handle.clone()),
+                        page_image(band.handle.clone(), band.smooth),
                         band_rect(rect, band),
                         bounds,
                     );

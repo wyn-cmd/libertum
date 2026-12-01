@@ -7,9 +7,9 @@ Linux, and it is written in Rust.
 
 It opens and saves ODT and DOCX directly, reads and writes RTF, Markdown and HTML, imports EPUB
 and AO3 downloads, and keeps its own format (`.lbtd`) for documents that need more than the
-interchange formats can hold. The window
-follows Pages: the page sits on the left and the inspector on the right, with the Format and
-Document buttons switching between the formatting and document panes.
+interchange formats can hold. The window follows Pages: the page sits on the left and the
+inspector on the right, with the Format and Document buttons switching between the formatting
+and document panes.
 
 The largest test document is a 343-page novel with footnotes, images, a table of contents and
 cross-references.
@@ -25,6 +25,12 @@ cross-references.
   page and even page variants, page numbers, text watermarks, booklet view, page thumbnails,
   full screen and zoom, including a trackpad pinch on Wayland and macOS. There is also a
   pageless mode that shows the document as one long column.
+- Scrolling and power: Settings has a frame rate limit (no limit, or 30, 60 and 90 fps), a page
+  theme (Document, Sepia or Dark, which changes only what you see and never the file), and an
+  optional **Save power when scrolling fast** switch that shows soft pages during a fling and
+  draws the sharp ones when you slow down. The first and last two pages, and the pages of
+  chapter headings and contents entries, stay cached, so a jump or a scroll-bar drag lands on
+  a drawn page.
 - Page colour: White, nine soft tints or any hex colour, shown in both themes and kept in
   Libertum, Word, OpenDocument, HTML and PDF files.
 - Long documents: a table of contents that updates itself, footnotes and endnotes, bookmarks
@@ -79,8 +85,8 @@ A release includes a `.deb`, an `.rpm`, an AppImage and a zip with the plain bin
 all unsigned.
 
 ```sh
-sudo apt install ./libertum_0.6.0_amd64.deb                  # Debian, Ubuntu, ...
-sudo dnf install ./libertum-0.6.0-1.x86_64.rpm               # Fedora, openSUSE, ...
+sudo apt install ./libertum_0.6.1_amd64.deb                  # Debian, Ubuntu, ...
+sudo dnf install ./libertum-0.6.1-1.x86_64.rpm               # Fedora, openSUSE, ...
 ```
 
 The packages put `libertum` in `/usr/bin` and install a desktop entry, the icon and a MIME
@@ -96,8 +102,8 @@ The AppImage carries its own font, input, Wayland and graphics libraries, and on
 host's X11/XCB and glibc:
 
 ```sh
-chmod +x Libertum-0.6.0-x86_64.AppImage
-./Libertum-0.6.0-x86_64.AppImage
+chmod +x Libertum-0.6.1-x86_64.AppImage
+./Libertum-0.6.1-x86_64.AppImage
 ```
 
 Pinch-to-zoom needs a Wayland session. On X11, Ctrl + two-finger scroll zooms.
@@ -140,7 +146,9 @@ macOS bundle and disk image are built by `packaging/macos/build-app.sh` on a Mac
 
 Settings has a **Show performance overlay** switch that draws frame rate and frame time in the
 top-right corner while it is on. It is off by default. The window redraws every frame while the
-overlay is shown, so turn it off after measuring.
+overlay is shown, so turn it off after measuring. Settings also has a **Frame rate limit** (no
+limit, or 30, 60 and 90 fps) for quieter scrolling and typing. It can only lower the rate: the
+screen's refresh rate still applies, so 90 does nothing on a 60 Hz screen.
 
 ### Environment variables
 
@@ -151,7 +159,8 @@ A few variables are handy for screenshots and measurements:
 | `LIBERTUM_OPEN=<path>` | Start with that document instead of the home screen |
 | `LIBERTUM_DEMO=1` | Open the generated 500-page demo document |
 | `LIBERTUM_THEME=light\|dark` | Force a theme |
-| `LIBERTUM_PERF=1` | Log frame and update timings |
+| `LIBERTUM_PERF=1` | Log frame and update timings, update time by message and named UI-thread sections |
+| `LIBERTUM_PREVIEW=<n>` | Force the fast-scroll page preview scale whatever Settings says: `2` half, `3` a third, `off` none. Unset: the Settings choice applies (off by default), at a third |
 | `LIBERTUM_AUTOSCROLL=1` | Scroll to the last page and exit (a scrolling benchmark) |
 
 The full list is in `CONTRIBUTING.md`.

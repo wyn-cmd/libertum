@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 iced = { workspace = true, features = ["advanced", "image-without-codecs", "svg"] }
+iced_winit = { workspace = true }
+wgpu = { workspace = true }
 libertum-layout = { workspace = true }
 libertum-model = { workspace = true }
 libertum-editor = { workspace = true }

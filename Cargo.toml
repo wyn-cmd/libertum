@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -30,6 +30,11 @@ libertum-audio = { path = "crates/libertum-audio" }
 
 # UI
 iced = "0.14"
+# Direct, for `frame_cap` in our vendored copy (see [patch.crates-io]); no features of its own.
+iced_winit = { version = "0.14", default-features = false }
+# Direct, only to ask whether a Vulkan GPU exists before iced starts (see main.rs). Same version as
+# iced_wgpu uses; the backends come from it.
+wgpu = { version = "27", default-features = false }
 rfd = "0.18"
 
 # Text and rendering

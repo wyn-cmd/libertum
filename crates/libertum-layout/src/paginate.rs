@@ -1638,6 +1638,20 @@ impl LayoutState {
         Some(self.page_of_para(para))
     }
 
+    /// The page index where each paragraph whose model id is in `ids` begins, in document
+    /// order and in one pass over the paragraphs (`page_index_of_block` scans them for every
+    /// id). Paragraphs not paginated yet are left out.
+    pub fn page_indices_of_blocks(&self, ids: &std::collections::HashSet<u64>) -> Vec<usize> {
+        let paginated = self.resume.map_or(self.paragraphs.len(), |r| r.para);
+        self.paragraphs
+            .iter()
+            .enumerate()
+            .take(paginated)
+            .filter(|(_, p)| ids.contains(&p.id))
+            .map(|(para, _)| self.page_of_para(para))
+            .collect()
+    }
+
     /// The clickable areas of the generated contents entries on page `page`: each entry's
     /// box (page points from the top-left) and the index of the page its heading is on.
     pub fn page_toc_links(&self, page: usize) -> Vec<TocLink> {

@@ -21,6 +21,7 @@ mod macos_icon;
 mod macros;
 mod mcp;
 mod mcp_runner;
+mod pagetheme;
 mod palm;
 mod perf;
 mod power;
@@ -72,6 +73,45 @@ fn select_renderer(_settings: &Settings) {
     unsafe { std::env::set_var("ICED_BACKEND", backend) };
     tracing::info!(backend, "compositor selected");
     limit_wgpu_backends();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    prefer_vulkan_else_opengl();
+}
+
+/// Picks Vulkan when the machine has a Vulkan GPU, otherwise OpenGL (Linux and other Unix; macOS
+/// uses Metal and Windows is handled by [`limit_wgpu_backends`]).
+///
+/// Left to itself wgpu loads every backend and may pick either for the same GPU. Vulkan is the
+/// leaner path on current drivers (the Windows measurement in [`limit_wgpu_backends`] shows the
+/// memory the unused backends cost). A Vulkan adapter that is a software rasteriser (lavapipe)
+/// does not count, so a machine with no real Vulkan GPU takes OpenGL, and if that fails too
+/// Iced falls through to the tiny-skia compositor. A value already exported in
+/// `WGPU_BACKEND` is respected.
+///
+/// Not detected: a Vulkan GPU that exists but cannot present to the window. That fails inside
+/// Iced and goes to tiny-skia, not to OpenGL.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn prefer_vulkan_else_opengl() {
+    if std::env::var_os("WGPU_BACKEND").is_some() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    let has_vulkan_gpu = instance
+        .enumerate_adapters(wgpu::Backends::VULKAN)
+        .iter()
+        .any(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu);
+    drop(instance);
+    let backends = if has_vulkan_gpu { "vulkan" } else { "gl" };
+    // SAFETY: called at the start of `main`, before the program starts any thread of its own.
+    unsafe { std::env::set_var("WGPU_BACKEND", backends) };
+    tracing::info!(
+        backends,
+        probe_ms = started.elapsed().as_millis() as u64,
+        "graphics backend chosen"
+    );
 }
 
 /// Stops wgpu creating an OpenGL instance on Windows.
