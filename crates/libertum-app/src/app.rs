@@ -38,7 +38,9 @@ use crate::language::DocLanguage;
 use crate::mcp;
 use crate::perf;
 use crate::recovery;
-use crate::settings::{DefaultFormat, Settings, ThemePreference, UnitsPreference, UpdateMute};
+use crate::settings::{
+    DefaultFormat, FrameCap, PageTheme, Settings, ThemePreference, UnitsPreference, UpdateMute,
+};
 use crate::shortcuts::{self, Shortcut};
 use crate::spell;
 use crate::state::{
@@ -840,6 +842,9 @@ pub enum Message {
     /// Show or hide the frame-rate and frame-time overlay (Settings).
     SetShowPerformance(bool),
     SetAntialiasing(bool),
+    SetPagePreviews(bool),
+    SetFrameCap(FrameCap),
+    SetPageTheme(PageTheme),
     /// Automatic update checks on or off (Settings).
     SetCheckForUpdates(bool),
     SetSpellcheck(bool),
@@ -1504,6 +1509,10 @@ fn music_ticks() -> UnboundedReceiver<()> {
 /// writer's eyes every fraction of a second is more distracting than useful.
 const CHECKLIST_QUIET: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// Document id, revision, pages known, layout generation and whether pagination is complete:
+/// what a list built from the text and its page numbers is valid for.
+type PaneStamp = (u64, u64, usize, u64, bool);
+
 pub struct App {
     /// A downloaded update, installed as Libertum quits.
     staged_update: Option<crate::install::Staged>,
@@ -1650,6 +1659,11 @@ pub struct App {
     music: MusicPane,
     /// Cached bookmarks for the Bookmarks pane.
     bookmarks: Vec<BookmarkEntry>,
+    /// What the headings, notes and bookmarks were last listed for. Listing walks every
+    /// paragraph, which is milliseconds in a long book, so a scroll must not repeat it.
+    pane_stamps: [Option<PaneStamp>; 3],
+    /// The pages of the chapter and contents headings, for the document as stamped.
+    chapter_pages: Option<(PaneStamp, Vec<usize>)>,
     /// A bookmark name being typed in the pane; committed on Return.
     bookmark_draft: Option<(libertum_model::BlockId, usize, String)>,
     /// Where autosave snapshots live (the platform data directory; tests point it elsewhere).
@@ -1836,6 +1850,8 @@ impl App {
             characters: CharactersPane::default(),
             music: MusicPane::default(),
             bookmarks: Vec::new(),
+            pane_stamps: [None; 3],
+            chapter_pages: None,
             bookmark_draft: None,
             thumb_cache: std::collections::HashMap::new(),
             find_generation: 0,
@@ -2055,6 +2071,9 @@ impl App {
         open: Option<PathBuf>,
     ) -> (Self, Task<Message>) {
         crate::docview::set_antialias(settings.antialiasing);
+        crate::docview::set_previews(settings.page_previews);
+        iced_winit::frame_cap::set_max_fps(settings.frame_cap.max_fps());
+        crate::docview::set_page_theme(settings.page_theme);
         // macOS ignores Iced's window icon and this build has no .app bundle: the Dock icon
         // is set here, once the event loop exists (see src/macos_icon.rs).
         #[cfg(all(target_os = "macos", not(test)))]
@@ -2917,6 +2936,68 @@ impl App {
         self.scroll.0 = old_cx * new.content_width(viewport.width) - viewport.width * 0.5;
     }
 
+    /// The page indices of the headings a reader can jump to: the chapters (the levels the
+    /// chapter setting names) and whatever a table of contents lists. Smaller headings that
+    /// neither lists are left out. One pass over the paragraphs and one over the layout.
+    fn chapter_page_indices(&self) -> Vec<usize> {
+        let Some(doc) = self.doc.as_ref() else {
+            return Vec::new();
+        };
+        let levels = self.settings.chapter_headings;
+        let mut ids = HashSet::new();
+        for paragraph in doc.editor().document().paragraphs() {
+            if let Some(target) = paragraph.props.toc_target {
+                ids.insert(target.0);
+            } else if paragraph
+                .props
+                .outline_level
+                .is_some_and(|level| levels.includes(level))
+            {
+                ids.insert(paragraph.id.0);
+            }
+        }
+        let mut pages = doc.page_indices_of_blocks(&ids);
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
+    /// Tells the page cache which chapter pages to keep ready, nearest the reader first.
+    /// Called once the view has been still, never per scroll frame: the headings are only
+    /// listed again when the text or the pagination changed.
+    fn update_pins(&mut self) {
+        let Some(stamp) = self.pane_stamp() else {
+            return;
+        };
+        if self.chapter_pages.as_ref().is_none_or(|(s, _)| *s != stamp) {
+            let pages = perf::timed("pins.chapter_pages", || self.chapter_page_indices());
+            self.chapter_pages = Some((stamp, pages));
+        }
+        let Some((_, pages)) = &self.chapter_pages else {
+            return;
+        };
+        let current = self.state.current_page.saturating_sub(1);
+        let mut near = pages.clone();
+        near.sort_by_key(|page| page.abs_diff(current));
+        near.truncate(crate::docview::PIN_CHAPTERS);
+        if let Some(doc) = &self.doc {
+            doc.source.set_chapter_pins(near);
+        }
+    }
+
+    /// What the Headers, Notes and Bookmarks lists depend on: the document, its revision and
+    /// how far it is paginated (the lists carry page numbers).
+    fn pane_stamp(&self) -> Option<PaneStamp> {
+        let doc = self.doc.as_ref()?;
+        Some((
+            doc.id(),
+            doc.document().revision(),
+            doc.page_total(),
+            doc.source.pages.generation(),
+            doc.source.pages.is_complete(),
+        ))
+    }
+
     /// Called after anything that can change what is visible: clamps the scroll offset,
     /// refreshes the status bar and asks the render worker for the visible pages plus one
     /// page either side (PLAN §4.4).
@@ -3206,31 +3287,45 @@ impl App {
         if self.doc.is_none() {
             return;
         }
-        self.reveal_restored_caret(false);
+        perf::timed("refresh.reveal_caret", || self.reveal_restored_caret(false));
         // A scroll, resize or layout pass moves what is near the view: recheck once quiet.
-        note_spell_edit();
-        self.state.selection_words = self.selection_word_count();
-        self.refresh_thumbnails();
-        if self.state.inspector == Inspector::Headers {
-            self.headings = self.headings();
-        }
-        if self.state.inspector == Inspector::Notes {
-            self.notes = self.notes();
-            self.refresh_checklist(false);
-        }
-        if self.state.inspector == Inspector::Bookmarks {
-            self.bookmarks = self.bookmarks();
-        }
+        perf::timed("refresh.note_spell", note_spell_edit);
+        self.state.selection_words =
+            perf::timed("refresh.selection_words", || self.selection_word_count());
+        perf::timed("refresh.thumbnails", || self.refresh_thumbnails());
+        // The lists only change with the text or the pagination, never with a scroll.
+        let stamp = self.pane_stamp();
+        perf::timed("refresh.panes", || {
+            if self.state.inspector == Inspector::Headers && self.pane_stamps[0] != stamp {
+                self.headings = self.headings();
+                self.pane_stamps[0] = stamp;
+            }
+            if self.state.inspector == Inspector::Notes {
+                if self.pane_stamps[1] != stamp {
+                    self.notes = self.notes();
+                    self.pane_stamps[1] = stamp;
+                }
+                self.refresh_checklist(false);
+            }
+            if self.state.inspector == Inspector::Bookmarks && self.pane_stamps[2] != stamp {
+                self.bookmarks = self.bookmarks();
+                self.pane_stamps[2] = stamp;
+            }
+        });
         self.state.page_count = self.doc.as_ref().map_or(0, DocView::page_total);
-        self.clamp_scroll();
-        let m = self.metrics();
+        perf::timed("refresh.clamp_scroll", || self.clamp_scroll());
+        let m = perf::timed("refresh.metrics", || self.metrics());
         let vp = self.viewport_physical();
-        let current = m.current_page(self.scroll.1, vp.height, vp.width);
+        let current = perf::timed("refresh.current_page", || {
+            m.current_page(self.scroll.1, vp.height, vp.width)
+        });
         self.state.current_page = current + 1;
         if self.viewport.is_none() {
             return;
         }
-        let visible = m.visible_pages(self.scroll.1, vp.height);
+        let visible = perf::timed("refresh.visible", || {
+            m.visible_pages(self.scroll.1, vp.height)
+        });
         // Two pages either side, nearest first: the worker renders ahead of the viewport so a
         // page is already a bitmap when it scrolls in, and behind it so scrolling back is
         // instant. One either side was not enough to hide the raster time at speed.
@@ -3239,7 +3334,7 @@ impl App {
         let mut wanted: Vec<usize> = (first..last).collect();
         wanted.sort_by_key(|&p| (p as isize - current as isize).unsigned_abs());
         if let Some(doc) = &self.doc {
-            doc.source.request(&wanted, m.scale);
+            perf::timed("refresh.request", || doc.source.request(&wanted, m.scale));
         }
     }
 
@@ -4155,9 +4250,11 @@ impl App {
                     self.scroll.1 = max_y;
                     let (cached, bytes) =
                         self.doc.as_ref().map_or((0, 0), |d| d.source.cache_stats());
+                    let pinned = self.doc.as_ref().map_or(0, |d| d.source.pinned_strips());
                     tracing::info!(
                         cached_pages = cached,
                         cached_mb = bytes / (1024 * 1024),
+                        pinned_strips = pinned,
                         "autoscroll finished"
                     );
                     exit = true;
@@ -5545,6 +5642,9 @@ impl App {
         }
         let elapsed = started.elapsed();
         perf::update_done(elapsed);
+        if perf::enabled() {
+            perf::message_time(&kind, elapsed);
+        }
         if elapsed >= Duration::from_micros(300) {
             perf::event("update", elapsed.as_secs_f64() * 1000.0, || kind);
         }
@@ -5566,7 +5666,16 @@ impl App {
         if !matches!(
             message,
             Message::FieldText(..)
-                | Message::Canvas(_)
+                // Only the canvas reports that do not mean the writer moved on. A click on the
+                // page, a drag, a right click or a click on another part of the inspector
+                // (`Blur`) ends the edit, and the typed value must be applied before that
+                // click re-reads the inspector from the document.
+                | Message::Canvas(
+                    CanvasEvent::Wheel { .. }
+                        | CanvasEvent::ScrollTo { .. }
+                        | CanvasEvent::Viewport(_)
+                        | CanvasEvent::Zoom { .. }
+                )
                 | Message::Doc(_)
                 | Message::Keyboard(_)
                 | Message::Ime(_)
@@ -5667,15 +5776,19 @@ impl App {
             Message::ToggleInspector(kind) => {
                 self.state.open_menu = None;
                 self.state.toggle_inspector(kind);
+                let stamp = self.pane_stamp();
                 if self.state.inspector == Inspector::Headers && self.state.sidebar_visible {
                     self.headings = self.headings();
+                    self.pane_stamps[0] = stamp;
                 }
                 if self.state.inspector == Inspector::Notes && self.state.sidebar_visible {
                     self.notes = self.notes();
+                    self.pane_stamps[1] = stamp;
                     self.refresh_checklist(true);
                 }
                 if self.state.inspector == Inspector::Bookmarks && self.state.sidebar_visible {
                     self.bookmarks = self.bookmarks();
+                    self.pane_stamps[2] = stamp;
                 }
                 self.bookmark_draft = None;
                 self.persist_sidebar();
@@ -6114,6 +6227,23 @@ impl App {
                 crate::docview::set_antialias(on);
                 // Thumbnails are keyed by page content, not by how they were drawn.
                 self.thumb_cache.clear();
+                self.save_settings();
+            }
+            Message::SetPagePreviews(on) => {
+                self.settings.page_previews = on;
+                crate::docview::set_previews(on);
+                self.save_settings();
+            }
+            Message::SetPageTheme(theme) => {
+                self.settings.page_theme = theme;
+                crate::docview::set_page_theme(theme);
+                // Thumbnails are coloured by the theme but keyed by page content.
+                self.thumb_cache.clear();
+                self.save_settings();
+            }
+            Message::SetFrameCap(cap) => {
+                self.settings.frame_cap = cap;
+                iced_winit::frame_cap::set_max_fps(cap.max_fps());
                 self.save_settings();
             }
             Message::SetSpellcheck(on) => {
@@ -6829,7 +6959,11 @@ impl App {
                 }
             }
             Message::Doc(event) => return self.on_doc_event(event),
-            Message::SpellTick => return self.check_spelling_if_changed(),
+            Message::SpellTick => {
+                // The view has been still for a moment: the time to look after the pinned pages.
+                self.update_pins();
+                return self.check_spelling_if_changed();
+            }
             Message::TypeHookTick => {
                 if Instant::now() < self.type_hook_from {
                     return Task::none();
@@ -7040,9 +7174,9 @@ impl App {
                 if self.bench.is_some() {
                     return self.bench_frame(now);
                 }
-                self.state.tick_sidebar(now);
-                self.coast(now);
-                return self.autoscroll_frame(now);
+                perf::timed("frame.tick_sidebar", || self.state.tick_sidebar(now));
+                perf::timed("frame.coast", || self.coast(now));
+                return perf::timed("frame.autoscroll", || self.autoscroll_frame(now));
             }
             Message::Insert(action) => {
                 self.state.open_menu = None;
@@ -8722,7 +8856,10 @@ impl App {
                 scale_factor: self.scale_factor,
                 scroll: self.scroll,
                 source: doc.source.clone(),
-                paper: doc.editor().page_colour(),
+                paper: crate::pagetheme::paper(
+                    self.settings.page_theme,
+                    doc.editor().page_colour(),
+                ),
                 caret: doc.caret_rect().filter(|_| self.caret_on),
                 ime_enabled: self.canvas_focused && self.state.editing.is_none(),
                 ime_caret: doc.caret_rect(),
@@ -9513,6 +9650,37 @@ impl App {
             Some(self.settings.units),
             Message::SetUnits,
         );
+        let frame_cap = column![
+            segmented::select(
+                t,
+                Look::Raised,
+                &[
+                    (FrameCap::Unlimited, Content::Label(s::FRAME_CAP_UNLIMITED)),
+                    (FrameCap::Fps30, Content::Label(s::FRAME_CAP_30)),
+                    (FrameCap::Fps60, Content::Label(s::FRAME_CAP_60)),
+                    (FrameCap::Fps90, Content::Label(s::FRAME_CAP_90)),
+                ],
+                Some(self.settings.frame_cap),
+                Message::SetFrameCap,
+            ),
+            controls::caption(t, s::SETTINGS_FRAME_CAP_HINT),
+        ]
+        .spacing(6);
+        let page_theme = column![
+            segmented::select(
+                t,
+                Look::Raised,
+                &[
+                    (PageTheme::Document, Content::Label(s::PAGE_THEME_DOCUMENT)),
+                    (PageTheme::Sepia, Content::Label(s::PAGE_THEME_SEPIA)),
+                    (PageTheme::Dark, Content::Label(s::PAGE_THEME_DARK)),
+                ],
+                Some(self.settings.page_theme),
+                Message::SetPageTheme,
+            ),
+            controls::caption(t, s::SETTINGS_PAGE_THEME_HINT),
+        ]
+        .spacing(6);
         let spelling_language = segmented::select(
             t,
             Look::Raised,
@@ -9558,6 +9726,8 @@ impl App {
             labelled(t, s::SETTINGS_FORMAT, format),
             labelled(t, s::SETTINGS_AUTOSAVE, autosave),
             labelled(t, s::SETTINGS_UNITS, units),
+            labelled(t, s::SETTINGS_PAGE_THEME, page_theme.into()),
+            labelled(t, s::SETTINGS_FRAME_CAP, frame_cap.into()),
             labelled(
                 t,
                 s::SETTINGS_CHAPTERS,
@@ -9625,6 +9795,17 @@ impl App {
                     Message::SetAntialiasing,
                 ),
                 controls::caption(t, s::SETTINGS_ANTIALIASING_HINT),
+            ]
+            .spacing(4),
+            column![
+                controls::checkbox_row(
+                    t,
+                    s::SETTINGS_PAGE_PREVIEWS,
+                    self.settings.page_previews,
+                    false,
+                    Message::SetPagePreviews,
+                ),
+                controls::caption(t, s::SETTINGS_PAGE_PREVIEWS_HINT),
             ]
             .spacing(4),
             column![
@@ -12794,6 +12975,55 @@ mod tests {
         let target = headings[0].block;
         let _ = app.update(Message::GoToHeading(target));
         assert_eq!(app.doc().editor().caret().block, target);
+    }
+
+    #[test]
+    fn only_chapter_headings_and_contents_targets_are_pinned() {
+        let mut app = app();
+        assert!(
+            app.chapter_page_indices().is_empty(),
+            "no headings, no pins"
+        );
+        // Heading 3 is not a chapter level by default and no contents lists it.
+        let _ = app.update(Message::Format(FormatMsg::Style(ParagraphStyle::Heading3)));
+        assert!(
+            app.chapter_page_indices().is_empty(),
+            "a small heading is ignored"
+        );
+        let _ = app.update(Message::Format(FormatMsg::Style(ParagraphStyle::Heading1)));
+        assert_eq!(
+            app.chapter_page_indices(),
+            vec![0],
+            "a chapter heading is pinned"
+        );
+        // Once a contents lists it, it is a target whatever its level.
+        let _ = app.update(Message::Format(FormatMsg::Style(ParagraphStyle::Heading3)));
+        let _ = app.update(Message::Insert(InsertAction::TableOfContents));
+        app.update_pins();
+        assert!(app.chapter_pages.is_some(), "the pins were worked out");
+    }
+
+    #[test]
+    fn a_scroll_does_not_list_the_headings_again_but_an_edit_does() {
+        let mut app = app();
+        let _ = app.update(Message::Format(FormatMsg::Style(ParagraphStyle::Heading1)));
+        let _ = app.update(Message::ToggleInspector(Inspector::Headers));
+        app.refresh_view();
+        assert!(!app.headings.is_empty(), "listed once the pane is open");
+        // Emptied by hand, so a rebuild would show: scrolling and refreshing leaves it alone.
+        app.headings.clear();
+        app.scroll.1 += 200.0;
+        app.refresh_view();
+        app.refresh_view();
+        assert!(
+            app.headings.is_empty(),
+            "a scroll does not walk the document again"
+        );
+        // An edit changes the text, so the list is owed again.
+        let _ = app.update(Message::Format(FormatMsg::Style(ParagraphStyle::Body)));
+        let _ = app.update(Message::Format(FormatMsg::Style(ParagraphStyle::Heading1)));
+        app.refresh_view();
+        assert!(!app.headings.is_empty(), "an edit lists the headings again");
     }
 
     #[test]
@@ -16909,6 +17139,51 @@ mod tests {
     }
 
     #[test]
+    fn page_previews_are_off_until_the_setting_turns_them_on() {
+        let _lock = crate::docview::lock_previews_for_test();
+        let mut app = app();
+        assert!(!app.settings.page_previews);
+        let _ = app.view();
+        let _ = app.update(Message::SetPagePreviews(true));
+        assert!(app.settings.page_previews);
+        assert!(crate::docview::preview_factor() > 0.0);
+        let _ = app.view();
+        let _ = app.update(Message::SetPagePreviews(false));
+        assert!(!app.settings.page_previews);
+        assert_eq!(crate::docview::preview_factor(), 0.0);
+    }
+
+    #[test]
+    fn the_page_theme_is_a_view_only_setting_that_recolours_the_strips() {
+        let mut app = app();
+        assert_eq!(app.settings.page_theme, PageTheme::Document);
+        let colour = app.doc().editor().page_colour();
+        let dirty = app.dirty;
+        let mut st = libertum_layout::LayoutState::from_document(
+            app.doc().editor().document(),
+            libertum_layout::PageGeometry::a4(),
+            libertum_layout::LayoutOptions::default(),
+        );
+        st.paginate_until(1);
+        let plain =
+            crate::docview::plan_bands_with(&st, 0, 1.0, PageTheme::Document).expect("plan");
+        let dark = crate::docview::plan_bands_with(&st, 0, 1.0, PageTheme::Dark).expect("plan");
+        let sepia = crate::docview::plan_bands_with(&st, 0, 1.0, PageTheme::Sepia).expect("plan");
+        assert_ne!(plain.keys, dark.keys, "a theme change redraws the pages");
+        assert_ne!(dark.keys, sepia.keys);
+
+        let _ = app.update(Message::SetPageTheme(PageTheme::Dark));
+        assert_eq!(app.settings.page_theme, PageTheme::Dark);
+        assert_eq!(crate::docview::page_theme(), PageTheme::Dark);
+        let _ = app.view();
+        // View only: the document, its colour and its unsaved state are untouched.
+        assert_eq!(app.doc().editor().page_colour(), colour);
+        assert_eq!(app.dirty, dirty);
+        let _ = app.update(Message::SetPageTheme(PageTheme::Document));
+        assert_eq!(crate::docview::page_theme(), PageTheme::Document);
+    }
+
+    #[test]
     fn the_frame_rate_counter_reports_a_rate() {
         let mut app = app();
         app.settings.show_performance = true;
@@ -19784,6 +20059,52 @@ mod date_time_tests {
         assert!(app.settings.chapter_headings.h2);
         let _ = app.update(Message::SetChapterHeading(4, true));
         assert!(app.settings.chapter_headings.h4);
+    }
+
+    #[test]
+    fn a_typed_line_spacing_is_applied_when_the_writer_clicks_elsewhere() {
+        // Regression: typing 1.4 and then clicking the page (or another part of the inspector)
+        // left the paragraph at 2.0 and put 2.0 back in the box, because only Enter and the
+        // arrow buttons applied a typed value.
+        let click_page = Message::Canvas(CanvasEvent::Pointer {
+            page: 0,
+            x_pt: 100.0,
+            y_pt: 100.0,
+            extend: false,
+            clicks: 1,
+        });
+        for next in [
+            click_page,
+            Message::Canvas(CanvasEvent::Blur),
+            Message::FieldCommit,
+        ] {
+            let mut app = home();
+            let _ = app.update(Message::CreateDocument(TemplateId::Manuscript));
+            assert_eq!(
+                app.doc().editor().para_summary().line_spacing,
+                Some(LineSpacing::Multiple(2.0))
+            );
+            let _ = app.update(Message::FieldText(Field::LineSpacing, "1.4".into()));
+            let _ = app.update(next.clone());
+            // A click moves the caret, so look at both ends of the document for the paragraph
+            // the edit was made in (the caret starts in one of them).
+            let mut seen = Vec::new();
+            for end in [true, false] {
+                app.doc_mut().move_caret(|ed| {
+                    if end {
+                        ed.move_doc_end(false)
+                    } else {
+                        ed.move_doc_start(false)
+                    }
+                });
+                seen.push(app.doc().editor().para_summary().line_spacing);
+            }
+            assert!(
+                seen.contains(&Some(LineSpacing::Multiple(1.4))),
+                "after {next:?}: {seen:?}"
+            );
+            assert_eq!(app.state.editing, None);
+        }
     }
 
     #[test]

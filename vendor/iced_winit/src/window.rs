@@ -80,6 +80,7 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                last_present: None,
                 preedit: None,
                 ime_state: None,
             },
@@ -171,6 +172,8 @@ where
     pub surface_version: u64,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    /// When the last frame was handed to the display (for [`crate::frame_cap`]).
+    pub last_present: Option<Instant>,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
 }

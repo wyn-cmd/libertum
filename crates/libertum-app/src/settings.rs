@@ -60,6 +60,42 @@ pub enum UnitsPreference {
     Inches,
 }
 
+/// How pages look on screen, apart from the light or dark appearance of the window. It is a
+/// view only: the document keeps its own colours and so does every export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageTheme {
+    /// The page as the document has it (white, or its own page colour).
+    #[default]
+    Document,
+    Sepia,
+    Dark,
+}
+
+/// The most frames per second the window is redrawn at while scrolling or typing. It can only
+/// lower the rate: the display's refresh rate still applies, so 90 does nothing on a 60 Hz screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameCap {
+    #[default]
+    Unlimited,
+    Fps30,
+    Fps60,
+    Fps90,
+}
+
+impl FrameCap {
+    /// The ceiling in frames per second, or `None` for no ceiling.
+    pub fn max_fps(self) -> Option<u32> {
+        match self {
+            Self::Unlimited => None,
+            Self::Fps30 => Some(30),
+            Self::Fps60 => Some(60),
+            Self::Fps90 => Some(90),
+        }
+    }
+}
+
 /// A version the writer asked not to be told about. `until` is `None` for "skip this
 /// version", or a Unix time after which the prompt may appear again.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -98,6 +134,13 @@ pub struct Settings {
     /// Smooth page text and shapes. Off draws hard pixel edges on the page (the PDF export is
     /// unaffected).
     pub antialiasing: bool,
+    /// Draw a soft, small preview of pages the view is flung past, and leave the sharp render
+    /// until the scroll slows (battery while scrolling a long document). Off by default.
+    pub page_previews: bool,
+    /// Ceiling on the redraw rate (graphics power while scrolling and typing).
+    pub frame_cap: FrameCap,
+    /// How pages look on screen (view only; see [`PageTheme`]).
+    pub page_theme: PageTheme,
     pub autosave_secs: u32,
     pub recent_files: Vec<PathBuf>,
     /// The folder the Library window lists (usually inside a synced folder), if one is chosen.
@@ -378,6 +421,9 @@ impl Default for Settings {
             show_word_count: true,
             show_performance: false,
             antialiasing: true,
+            page_previews: false,
+            frame_cap: FrameCap::Unlimited,
+            page_theme: PageTheme::Document,
             autosave_secs: 60,
             recent_files: Vec::new(),
             library_folder: None,
@@ -538,6 +584,7 @@ mod tests {
         assert_eq!(s.default_format, DefaultFormat::Odt);
         assert!(!s.show_performance, "the overlay is off until asked for");
         assert!(s.antialiasing, "page text is smooth until switched off");
+        assert!(!s.page_previews, "previews are off until switched on");
         assert_eq!(s.theme, ThemePreference::System);
         assert!(
             s.check_for_updates,
@@ -579,6 +626,48 @@ mod tests {
     }
 
     #[test]
+    fn the_page_theme_defaults_to_the_document_and_survives_a_save() {
+        assert_eq!(Settings::default().page_theme, PageTheme::Document);
+        let old = Settings::from_toml("theme = \"dark\"").expect("parse");
+        assert_eq!(
+            old.page_theme,
+            PageTheme::Document,
+            "an older file has no page_theme"
+        );
+        for theme in [PageTheme::Sepia, PageTheme::Dark] {
+            let saved = Settings {
+                page_theme: theme,
+                ..Settings::default()
+            };
+            let back = Settings::from_toml(&saved.to_toml().expect("save")).expect("load");
+            assert_eq!(back.page_theme, theme);
+        }
+    }
+
+    #[test]
+    fn the_frame_cap_defaults_to_none_and_survives_a_save() {
+        assert_eq!(Settings::default().frame_cap.max_fps(), None);
+        let old = Settings::from_toml("theme = \"dark\"").expect("parse");
+        assert_eq!(
+            old.frame_cap,
+            FrameCap::Unlimited,
+            "an older file has no frame_cap"
+        );
+        for (cap, fps) in [
+            (FrameCap::Fps30, 30),
+            (FrameCap::Fps60, 60),
+            (FrameCap::Fps90, 90),
+        ] {
+            let saved = Settings {
+                frame_cap: cap,
+                ..Settings::default()
+            };
+            let back = Settings::from_toml(&saved.to_toml().expect("save")).expect("load");
+            assert_eq!(back.frame_cap.max_fps(), Some(fps));
+        }
+    }
+
+    #[test]
     fn round_trips_through_toml() {
         let original = Settings {
             theme: ThemePreference::Dark,
@@ -589,6 +678,9 @@ mod tests {
             show_word_count: false,
             show_performance: true,
             antialiasing: false,
+            page_previews: true,
+            frame_cap: FrameCap::Fps60,
+            page_theme: PageTheme::Dark,
             autosave_secs: 30,
             recent_files: vec![PathBuf::from("a.odt"), PathBuf::from("b.docx")],
             library_folder: Some(PathBuf::from("Books")),
