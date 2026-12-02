@@ -7221,7 +7221,11 @@ impl App {
                         self.canvas_focused = true;
                         return self.pick_image();
                     }
-                    // TODO(Phase 5): section break.
+                    Action::SectionBreak => {
+                        // Focus the canvas before inserting the section break
+                        self.canvas_focused = true;
+                        self.insert_section_break()
+                    }
                     _ => tracing::debug!(?action, "insert action (not implemented yet)"),
                 }
             }
