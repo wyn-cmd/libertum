@@ -478,6 +478,37 @@ fn page_break_splits_and_starts_a_new_page_and_backspace_removes_it() {
 }
 
 #[test]
+fn a_section_break_keeps_the_old_sections_settings_and_undoes() {
+    let mut ed = editor(&["Hello world"]);
+    ed.set_columns(0, 2).expect("columns");
+    ed.set_caret(pos(&ed, 0, 5), false);
+    ed.insert_section_break().expect("section break");
+    assert_eq!(text_at(&ed, 0), "Hello");
+    assert_eq!(text_at(&ed, 1), " world");
+    assert!(
+        ed.document()
+            .paragraph_at(1)
+            .expect("second")
+            .props
+            .section_start
+    );
+    assert_eq!(ed.document().sections.len(), 2);
+    assert_eq!(ed.document().sections[0], ed.document().sections[1]);
+    assert_eq!(ed.document().sections[1].columns, 2);
+    assert_eq!(ed.document().section_of(0), 0);
+    assert_eq!(ed.document().section_of(1), 1);
+    assert_eq!(ed.caret(), pos(&ed, 1, 0));
+
+    ed.undo().expect("undo section break");
+    assert_eq!(ed.document().len(), 1);
+    assert_eq!(text_at(&ed, 0), "Hello world");
+    assert_eq!(ed.document().sections.len(), 1);
+    assert_eq!(ed.document().sections[0].columns, 2);
+    ed.redo().expect("redo section break");
+    assert_eq!(ed.document().sections.len(), 2);
+}
+
+#[test]
 fn enter_after_a_heading_starts_a_body_paragraph() {
     let mut ed = book();
     let heading = ed.document().index_of(BlockId(4)).expect("chapter one");

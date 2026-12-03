@@ -1262,6 +1262,13 @@ where
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
                 if wheel_is_empty(delta) {
+                    // Wayland's axis-stop: the fingers lifted. The app starts any fling at
+                    // once instead of waiting to be sure the touch has paused.
+                    shell.publish((self.on_event)(CanvasEvent::Wheel {
+                        dx: 0.0,
+                        dy: 0.0,
+                        stepped: false,
+                    }));
                     shell.capture_event();
                     return;
                 }

@@ -102,6 +102,15 @@ pub enum Operation {
         block: BlockId,
         ruby: Vec<crate::Ruby>,
     },
+    /// Inserts a section at `index` (a section break). Undo removes it again.
+    AddSection {
+        index: usize,
+        section: Section,
+    },
+    /// Removes the section at `index`; the inverse puts back the section it found there.
+    RemoveSection {
+        index: usize,
+    },
     /// Replaces section `index` (page setup, headers and footers).
     SetSection {
         index: usize,
@@ -149,7 +158,9 @@ impl Operation {
             Operation::InsertBlock { block, .. } => block.id(),
             Operation::InsertTable { table, .. } => table.id,
             Operation::RemoveTable { table } | Operation::ReplaceTable { table, .. } => *table,
-            Operation::SetSection { .. }
+            Operation::AddSection { .. }
+            | Operation::RemoveSection { .. }
+            | Operation::SetSection { .. }
             | Operation::SetPageNumbering { .. }
             | Operation::SetStyle { .. }
             | Operation::SetParaDefaults { .. }

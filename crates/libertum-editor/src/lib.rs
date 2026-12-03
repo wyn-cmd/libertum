@@ -797,6 +797,61 @@ impl Editor {
         Ok(b.dirty)
     }
 
+    /// Insert > Section Break: splits the paragraph at the caret and starts a new section on
+    /// the second half. The new section keeps the page setup, headers and columns of the one
+    /// being left. One undo step.
+    pub fn insert_section_break(&mut self) -> Result<ChangeSet, EditorError> {
+        self.guard_caret()?;
+        let index = self
+            .doc
+            .index_of(self.clamp(self.selection.head).block)
+            .unwrap_or(0);
+        let section_index = self.doc.section_of(index);
+        let section = self
+            .doc
+            .sections
+            .get(section_index)
+            .cloned()
+            .unwrap_or_default();
+        let mut b = EditBuilder::default();
+        let caret = self.delete_selection_into(&mut b)?;
+        let new_id = self.doc.alloc_id();
+        b.apply(
+            &mut self.doc,
+            Operation::SplitBlock {
+                block: caret.block,
+                offset: caret.offset,
+                new_id,
+                props: None,
+            },
+        )?;
+        let props = self.doc.para_props(new_id).unwrap_or_default();
+        b.apply(
+            &mut self.doc,
+            Operation::SetParaProps {
+                block: new_id,
+                props: ParaProps {
+                    section_start: true,
+                    ..props
+                },
+            },
+        )?;
+        b.apply(
+            &mut self.doc,
+            Operation::AddSection {
+                index: section_index + 1,
+                section,
+            },
+        )?;
+        self.commit(&mut b, EditKind::Other, Instant::now())?;
+        self.selection = Selection::caret(DocPosition {
+            block: new_id,
+            offset: 0,
+        });
+        self.preferred_x = None;
+        Ok(b.dirty)
+    }
+
     /// Rebuilds the table of contents from the headings without recording an undo step.
     /// For a document that was just created or opened (templates, importers), so the TOC
     /// matches before the first edit.
