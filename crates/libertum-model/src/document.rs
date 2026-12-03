@@ -1405,6 +1405,26 @@ impl Document {
                 let old = self.paragraph_mut(block)?.set_ruby(ruby);
                 Ok(Operation::SetRuby { block, ruby: old })
             }
+            Operation::AddSection { index, section } => {
+                if index > self.sections.len() {
+                    return Err(ModelError::SectionNotFound {
+                        index,
+                        len: self.sections.len(),
+                    });
+                }
+                self.sections.insert(index, section);
+                Ok(Operation::RemoveSection { index })
+            }
+            Operation::RemoveSection { index } => {
+                if index >= self.sections.len() {
+                    return Err(ModelError::SectionNotFound {
+                        index,
+                        len: self.sections.len(),
+                    });
+                }
+                let section = self.sections.remove(index);
+                Ok(Operation::AddSection { index, section })
+            }
             Operation::SetSection { index, section } => {
                 let len = self.sections.len();
                 let slot = self
@@ -1588,6 +1608,7 @@ impl ChangeSet {
             Operation::SetRuby { block, .. } => set.touch(*block),
             // Page numbers are drawn on every page, so every page's hash changes.
             Operation::SetPageNumbering { .. } => set.sections = true,
+            Operation::AddSection { .. } | Operation::RemoveSection { .. } => set.sections = true,
             Operation::SetSection { .. } => set.sections = true,
             Operation::SetStyle { id, .. } => set.styles.push(*id),
             // Every paragraph resolves through the defaults.
