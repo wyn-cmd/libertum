@@ -66,6 +66,10 @@ const PLAN_MARGIN: usize = 128;
 /// moment the visible pages change: they are re-rendered if the reader returns, which a
 /// 160 MB cache of long-passed pages never made cheaper.
 const KEEP_PAGES: usize = 10;
+/// The previous plan at the same scale (the page as it was before an edit) stands in for the
+/// current one when at least this much of the page is cached; below it, any other plan that
+/// covers more is used instead.
+const SAME_SCALE_COVERAGE: f32 = 0.5;
 /// Pages at each end of the document kept rendered sharp, so dragging the scroll bar to the
 /// top or bottom lands on finished pages.
 const PIN_ENDS: usize = 2;
@@ -864,30 +868,60 @@ impl PageSource {
         if out.complete {
             return out;
         }
-        // Stand-ins: the previous plan at this scale, else the page's preview, else the
-        // newest plan at another scale. Those of another scale are drawn smoothed.
+        // Stand-ins: the previous plan at this scale, else whichever plan of this page at another
+        // scale (a preview, a pinned chapter page, the page before a zoom) covers the most of it
+        // right now, nearest scale first. Judged on what the cache holds, not on which plans
+        // exist: the cache evicts its oldest strips first, which are exactly the stand-ins, so a
+        // plan can outlive its strips, and picking one of those draws a blank page. Plans of other
+        // scales are drawn smoothed.
+        let covered = |cache: &HandleCache, plan: &BandPlan| -> f32 {
+            (0..plan.keys.len())
+                .filter(|&i| cache.contains(&plan.keys[i]))
+                .map(|i| {
+                    let (top, bottom) = plan.fraction(i);
+                    bottom - top
+                })
+                .sum()
+        };
         let same = plans
             .0
             .get(&(page, scale.to_bits()))
             .and_then(|v| v.iter().find(|p| Some(*p) != current))
-            .map(|p| (p, false));
-        let fallback = same
-            .or_else(|| {
-                // The page's reduced picture: the pinned chapter page (the sharper), or the preview.
-                [Some(scale * PIN_FACTOR), preview_scale(scale)]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|low| plans.0.get(&(page, low.to_bits()))?.first())
-                    .map(|plan| (plan, true))
-            })
-            .or_else(|| {
-                plans
-                    .0
-                    .iter()
-                    .filter(|((p, s), _)| *p == page && *s != scale.to_bits())
-                    .find_map(|(_, v)| v.first())
-                    .map(|p| (p, true))
-            });
+            .filter(|p| covered(&cache, p) >= SAME_SCALE_COVERAGE);
+        let fallback = same.map(|p| (p, false)).or_else(|| {
+            // (coverage in percent, nearness, scale bits for a stable tie-break, plan)
+            let mut best: Option<(i32, i32, u32, &BandPlan, bool)> = None;
+            for ((p, s), slot) in &plans.0 {
+                if *p != page {
+                    continue;
+                }
+                let other = *s != scale.to_bits();
+                let distance = if other {
+                    let d = (f32::from_bits(*s) / scale).ln().abs();
+                    if d.is_finite() {
+                        (d * 1000.0) as i32
+                    } else {
+                        i32::MAX
+                    }
+                } else {
+                    0
+                };
+                for plan in slot.iter().filter(|plan| Some(*plan) != current) {
+                    let coverage = (covered(&cache, plan) * 100.0).round() as i32;
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let better = best.as_ref().is_none_or(|b| {
+                        (coverage, std::cmp::Reverse(distance), std::cmp::Reverse(*s))
+                            > (b.0, std::cmp::Reverse(b.1), std::cmp::Reverse(b.2))
+                    });
+                    if better {
+                        best = Some((coverage, distance, *s, plan, other));
+                    }
+                }
+            }
+            best.map(|(_, _, _, plan, smooth)| (plan, smooth))
+        });
         if let Some((plan, smooth)) = fallback {
             for (i, key) in plan.keys.iter().enumerate() {
                 if let Some(handle) = cache.get(key) {
@@ -3016,6 +3050,41 @@ mod tests {
         assert!(!bands.complete);
         assert_eq!(bands.over.len(), plan.keys.len() - 1);
         assert_eq!(bands.under.len(), plan.keys.len());
+    }
+
+    #[test]
+    fn a_zoom_stand_in_is_one_whose_strips_are_still_cached() {
+        let (view, _rx) = DocView::open(libertum_layout::spike::generate_model_document(2, 3));
+        let source = view.source.clone();
+        let hash = source.pages.hash(0).expect("page 0");
+        let h = || Handle::from_rgba(1, 1, vec![255u8; 4]);
+        let plan_at = |scale: f32| {
+            let st = view.layout.read().unwrap();
+            let mut plan = plan_bands(&st, 0, scale).expect("plan");
+            plan.page_hash = hash;
+            plan
+        };
+        let (small, middle) = (plan_at(0.5), plan_at(0.75));
+        {
+            let mut cache = lock(&source.cache);
+            for k in &small.keys {
+                cache.insert(*k, h(), 4);
+            }
+            // The middle scale's plan exists but its strips were evicted.
+        }
+        {
+            let mut plans = lock(&source.plans);
+            plans.set(0, 0.5, small.clone());
+            plans.set(0, 0.75, middle);
+        }
+        // Zooming to a scale with no render yet: the stand-in is the cached one, every time.
+        for _ in 0..50 {
+            let bands = source.bands(0, 1.0);
+            assert!(!bands.complete);
+            assert!(bands.over.is_empty());
+            assert_eq!(bands.under.len(), small.keys.len(), "no blank page");
+            assert!(bands.under.iter().all(|b| b.smooth));
+        }
     }
 
     #[test]
