@@ -683,6 +683,18 @@ enum Modal {
         busy: bool,
         error: Option<String>,
     },
+    /// Insert > Link: make the selected text, or new text, open an address.
+    Link {
+        /// The text to show; used only when nothing was selected.
+        text: String,
+        /// The link covers selected text, so the text cannot be changed here.
+        has_text: bool,
+        url: String,
+        title: String,
+        /// The selection or caret is already in a link.
+        existing: bool,
+        error: Option<String>,
+    },
     /// Choosing what to insert for Date & Time.
     DateTime {
         updated: bool,
@@ -797,12 +809,25 @@ pub enum Message {
     Cut,
     Copy,
     Paste,
+    /// Paste as plain text: the clipboard's text without the copied formatting.
+    PastePlain,
     SelectAll,
     /// The Settings window.
     OpenSettings,
     CloseSettings,
     /// Open the Date & Time chooser (Insert menu).
     OpenDateTime,
+    /// Insert > Link (Ctrl/Cmd+K) and its dialog.
+    OpenLink,
+    CloseLink,
+    LinkText(String),
+    LinkAddress(String),
+    LinkTip(String),
+    ApplyLink,
+    RemoveLink,
+    /// Open a link's address in the browser or mail program (Ctrl/Cmd+click, or Open in the
+    /// dialog).
+    OpenLinkAddress(String),
     /// Insert > Linked Image or Video.
     OpenLinkedMedia,
     CloseLinkedMedia,
@@ -1052,8 +1077,10 @@ pub enum Message {
     Keyboard(keyboard::Event),
     /// IME composition events (Opened / Preedit / Commit / Closed).
     Ime(input_method::Event),
-    /// Result of an asynchronous clipboard read.
+    /// Result of an asynchronous clipboard read. Pastes the last clip when the text is its own.
     PasteText(Option<String>),
+    /// Result of a clipboard read for Paste as plain text: the text alone, whatever was copied.
+    PasteTextPlain(Option<String>),
     /// Insert > Chapter from File: pick a file and insert its text after the caret.
     ImportChapterFile,
     /// Insert > Chapter from Copied HTML: read the clipboard as HTML.
@@ -1595,6 +1622,9 @@ pub struct App {
     scale_factor_known: bool,
     /// The canvas last received a click; inspector controls do not take document keystrokes.
     canvas_focused: bool,
+    /// What was last copied inside Libertum, with its formatting. Pasted in place of the
+    /// clipboard's plain text while that text is still what this clip wrote there.
+    clip: Option<libertum_editor::Clip>,
     /// The window has operating-system focus. An unfocused window blinks no caret and ticks
     /// no autosave while there is nothing to save.
     window_focused: bool,
@@ -1829,6 +1859,7 @@ impl App {
             scale_factor: 1.0,
             scale_factor_known: false,
             canvas_focused: false,
+            clip: None,
             window_focused: true,
             selection_words_cache: None,
             name_book_cache: std::sync::Mutex::new(None),
@@ -3433,7 +3464,20 @@ impl App {
                 y_pt,
                 extend,
                 clicks,
+                command,
             } => {
+                // Ctrl/Cmd+click on a link opens it; it does not move the caret.
+                if clicks == 1
+                    && command
+                    && !extend
+                    && let Some(link) = self
+                        .doc
+                        .as_ref()
+                        .and_then(|doc| doc.link_at_pointer(page, x_pt, y_pt))
+                    && (link.is_openable() || link.bookmark().is_some())
+                {
+                    return self.update(Message::OpenLinkAddress(link.url));
+                }
                 // A click on a player's button or bar plays, pauses or seeks; it does not move
                 // the caret.
                 if clicks == 1
@@ -3596,7 +3640,15 @@ impl App {
                     return self.cut();
                 }
                 if c.eq_ignore_ascii_case("v") {
-                    return iced::clipboard::read().map(Message::PasteText);
+                    // Ctrl/Cmd+Shift+V pastes the text alone, without the copied formatting.
+                    return if shift {
+                        iced::clipboard::read().map(Message::PasteTextPlain)
+                    } else {
+                        iced::clipboard::read().map(Message::PasteText)
+                    };
+                }
+                if c.eq_ignore_ascii_case("k") {
+                    return self.update(Message::OpenLink);
                 }
             }
             // In vertical text Up and Down run along the column, so Ctrl+Up and Ctrl+Down move
@@ -3853,8 +3905,12 @@ impl App {
         let Some(doc) = self.doc.as_mut() else {
             return Task::none();
         };
+        let clip = doc.copy_clip();
         match doc.copy() {
-            Some(text) => iced::clipboard::write::<Message>(text),
+            Some(text) => {
+                self.clip = clip;
+                iced::clipboard::write::<Message>(text)
+            }
             None => Task::none(),
         }
     }
@@ -3863,8 +3919,10 @@ impl App {
         let Some(doc) = self.doc.as_mut() else {
             return Task::none();
         };
+        let clip = doc.copy_clip();
         match doc.cut() {
             Ok(Some(text)) => {
+                self.clip = clip;
                 self.dirty = true;
                 self.after_edit();
                 iced::clipboard::write::<Message>(text)
@@ -5510,6 +5568,7 @@ impl App {
                 _,
             ) => Task::none(),
             (Modal::LinkedMedia { .. }, _) => Task::none(),
+            (Modal::Link { .. }, _) => Task::none(),
             // The update prompt has its own buttons; an Escape or backdrop click dismisses it.
             (Modal::UpdateAvailable { .. }, _) => Task::none(),
             (Modal::Recovery, ModalChoice::Restore) => self.restore_recovery(),
@@ -5651,6 +5710,7 @@ impl App {
             Message::Keyboard(_)
                 | Message::Ime(_)
                 | Message::PasteText(_)
+                | Message::PasteTextPlain(_)
                 | Message::Shortcut(Shortcut::PageBreak)
                 | Message::Insert(_)
                 | Message::CreateDocument(_)
@@ -5667,6 +5727,7 @@ impl App {
             Message::Keyboard(_)
                 | Message::Ime(_)
                 | Message::PasteText(_)
+                | Message::PasteTextPlain(_)
                 | Message::Shortcut(_)
                 | Message::Insert(_)
                 | Message::CreateDocument(_)
@@ -5725,6 +5786,7 @@ impl App {
                 | Message::Keyboard(_)
                 | Message::Ime(_)
                 | Message::PasteText(_)
+                | Message::PasteTextPlain(_)
                 | Message::Frame(_)
                 | Message::BlinkTick(_)
                 | Message::SpellTick
@@ -5745,6 +5807,7 @@ impl App {
             Message::Keyboard(_)
                 | Message::Ime(_)
                 | Message::PasteText(_)
+                | Message::PasteTextPlain(_)
                 | Message::Insert(_)
                 | Message::Table(_)
                 | Message::TableStyle(_)
@@ -5757,6 +5820,7 @@ impl App {
                 | Message::Cut
                 | Message::Copy
                 | Message::Paste
+                | Message::PastePlain
                 | Message::SelectAll
                 | Message::Format(_)
                 | Message::Document(_)
@@ -5880,6 +5944,7 @@ impl App {
             Message::Cut => return self.cut(),
             Message::Copy => return self.copy(),
             Message::Paste => return iced::clipboard::read().map(Message::PasteText),
+            Message::PastePlain => return iced::clipboard::read().map(Message::PasteTextPlain),
             Message::SelectAll => {
                 if let Some(doc) = self.doc.as_mut() {
                     doc.select_all();
@@ -6037,6 +6102,123 @@ impl App {
                 if let Some(report) = &self.bench_report {
                     self.bench_copied = true;
                     return iced::clipboard::write(report.to_text());
+                }
+            }
+            Message::OpenLink => {
+                self.state.open_menu = None;
+                let Some(doc) = self.doc.as_ref() else {
+                    return Task::none();
+                };
+                self.modal = Some(match doc.editor().link_target() {
+                    Some((_, _, text, link)) => Modal::Link {
+                        text,
+                        has_text: true,
+                        existing: link.is_some(),
+                        url: link.as_ref().map(|l| l.url.clone()).unwrap_or_default(),
+                        title: link.map(|l| l.title).unwrap_or_default(),
+                        error: None,
+                    },
+                    None => Modal::Link {
+                        text: String::new(),
+                        has_text: false,
+                        existing: false,
+                        url: String::new(),
+                        title: String::new(),
+                        error: None,
+                    },
+                });
+            }
+            Message::CloseLink => {
+                if matches!(self.modal, Some(Modal::Link { .. })) {
+                    self.modal = None;
+                }
+            }
+            Message::LinkText(value) => {
+                if let Some(Modal::Link { text, error, .. }) = &mut self.modal {
+                    *text = value;
+                    *error = None;
+                }
+            }
+            Message::LinkAddress(value) => {
+                if let Some(Modal::Link { url, error, .. }) = &mut self.modal {
+                    *url = value;
+                    *error = None;
+                }
+            }
+            Message::LinkTip(value) => {
+                if let Some(Modal::Link { title, .. }) = &mut self.modal {
+                    *title = value;
+                }
+            }
+            Message::ApplyLink => {
+                let Some(Modal::Link {
+                    text,
+                    has_text,
+                    url,
+                    title,
+                    ..
+                }) = self.modal.clone()
+                else {
+                    return Task::none();
+                };
+                let Some(address) = crate::weblink::normalise(&url) else {
+                    if let Some(Modal::Link { error, .. }) = &mut self.modal {
+                        *error = Some(s::LINK_BAD_ADDRESS.to_owned());
+                    }
+                    return Task::none();
+                };
+                if !has_text && text.trim().is_empty() {
+                    if let Some(Modal::Link { error, .. }) = &mut self.modal {
+                        *error = Some(s::LINK_NO_TEXT.to_owned());
+                    }
+                    return Task::none();
+                }
+                self.modal = None;
+                let Some(doc) = self.doc.as_mut() else {
+                    return Task::none();
+                };
+                self.canvas_focused = true;
+                let result = if has_text {
+                    doc.edit(|ed| ed.set_link(&address, &title))
+                } else {
+                    doc.edit(|ed| ed.insert_link(&text, &address, &title))
+                };
+                let task = self.finish_edit(result);
+                self.refresh_format();
+                return task;
+            }
+            Message::RemoveLink => {
+                self.modal = None;
+                let Some(doc) = self.doc.as_mut() else {
+                    return Task::none();
+                };
+                self.canvas_focused = true;
+                let result = doc.edit(|ed| ed.remove_link());
+                let task = self.finish_edit(result);
+                self.refresh_format();
+                return task;
+            }
+            Message::OpenLinkAddress(url) => {
+                if let Some(name) = url.strip_prefix('#') {
+                    // A link to a bookmark in this document moves the caret there.
+                    let target = self
+                        .doc
+                        .as_ref()
+                        .and_then(|doc| doc.editor().bookmark_position(name));
+                    if let (Some(position), Some(doc)) = (target, self.doc.as_mut()) {
+                        let _ = doc.edit(|ed| {
+                            ed.set_caret(position, false);
+                            Ok(libertum_model::ChangeSet::default())
+                        });
+                        self.ensure_caret_visible();
+                        self.refresh_view();
+                    }
+                } else if let Err(error) =
+                    crate::weblink::open(&libertum_model::Link::new(0..1, url))
+                {
+                    self.modal = Some(Modal::Error(format!(
+                        "The link could not be opened: {error}"
+                    )));
                 }
             }
             Message::OpenLinkedMedia => {
@@ -7190,6 +7372,19 @@ impl App {
                 return self.import_chapter(&document);
             }
             Message::PasteText(text) => {
+                if let Some(text) = text
+                    && self.canvas_focused
+                    && let Some(doc) = self.doc.as_mut()
+                {
+                    let clip = self.clip.clone().filter(|clip| clip.matches(&text));
+                    let result = match clip {
+                        Some(clip) => doc.edit(|ed| ed.paste_clip(&clip)),
+                        None => doc.edit(|ed| ed.paste(&text)),
+                    };
+                    return self.finish_edit(result);
+                }
+            }
+            Message::PasteTextPlain(text) => {
                 if let Some(text) = text
                     && self.canvas_focused
                     && let Some(doc) = self.doc.as_mut()
@@ -9284,6 +9479,121 @@ impl App {
         .into()
     }
 
+    /// Insert > Link: the text (when nothing was selected), the address and an optional
+    /// tooltip, with Apply, Remove and Open.
+    fn link_layer<'a>(&'a self, modal: &'a Modal, t: Tokens) -> Element<'a, Message> {
+        use crate::widgets::controls;
+        let Modal::Link {
+            text: shown,
+            has_text,
+            url,
+            title,
+            existing,
+            error,
+        } = modal
+        else {
+            return space().into();
+        };
+        let address = iced::widget::text_input(s::LINK_URL_PLACEHOLDER, url)
+            .size(13)
+            .padding(7)
+            .on_input(Message::LinkAddress)
+            .on_submit(Message::ApplyLink);
+        let tooltip = iced::widget::text_input(s::LINK_TIP_PLACEHOLDER, title)
+            .size(13)
+            .padding(7)
+            .on_input(Message::LinkTip)
+            .on_submit(Message::ApplyLink);
+        let cancel = button(text(s::CANCEL).size(13))
+            .padding([6, 16])
+            .style(move |_, status| flat(t, status))
+            .on_press(Message::CloseLink);
+        let apply = button(text(s::LINK_APPLY).size(13))
+            .padding([6, 18])
+            .style(move |_, _| button::Style {
+                background: Some(t.accent.into()),
+                text_color: t.on_accent,
+                border: border::rounded(6),
+                ..button::Style::default()
+            })
+            .on_press(Message::ApplyLink);
+        let mut card = column![
+            text(s::LINK_TITLE)
+                .size(15)
+                .font(controls::bold())
+                .color(t.text)
+        ]
+        .spacing(10);
+        if *has_text {
+            // The selected text is what becomes the link: shown, not edited.
+            let preview: String = shown.chars().take(80).collect();
+            card = card.push(
+                text(format!("{} {preview}", s::LINK_SELECTED))
+                    .size(12)
+                    .color(t.text_secondary),
+            );
+        } else {
+            card = card.push(
+                iced::widget::text_input(s::LINK_TEXT_PLACEHOLDER, shown)
+                    .size(13)
+                    .padding(7)
+                    .on_input(Message::LinkText)
+                    .on_submit(Message::ApplyLink),
+            );
+        }
+        card = card
+            .push(address)
+            .push(tooltip)
+            .push(controls::caption(t, s::LINK_HINT));
+        if let Some(error) = error {
+            card = card.push(text(error.as_str()).size(12).color(t.accent));
+        }
+        let mut buttons = row![].spacing(8);
+        if *existing {
+            buttons = buttons.push(
+                button(text(s::LINK_REMOVE).size(13))
+                    .padding([6, 16])
+                    .style(move |_, status| flat(t, status))
+                    .on_press(Message::RemoveLink),
+            );
+            if crate::weblink::normalise(url).is_some() {
+                buttons = buttons.push(
+                    button(text(s::LINK_OPEN).size(13))
+                        .padding([6, 16])
+                        .style(move |_, status| flat(t, status))
+                        .on_press(Message::OpenLinkAddress(
+                            crate::weblink::normalise(url).unwrap_or_default(),
+                        )),
+                );
+            }
+        }
+        buttons = buttons.push(space::horizontal()).push(cancel).push(apply);
+        card = card.push(buttons);
+        let card = container(card)
+            .padding(18)
+            .width(Length::Fixed(440.0))
+            .style(move |_| container::Style {
+                background: Some(t.inspector.into()),
+                border: border::rounded(12),
+                shadow: iced::Shadow {
+                    color: t.shadow,
+                    offset: iced::Vector::new(0.0, 8.0),
+                    blur_radius: 24.0,
+                },
+                ..container::Style::default()
+            });
+        stack![
+            mouse_area(space().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::CloseLink),
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        ]
+        .into()
+    }
+
     /// The stitch dialog: the chosen documents in order, with add, move, remove and Stitch.
     fn stitch_layer(&self, t: Tokens) -> Element<'_, Message> {
         use crate::widgets::controls::{bold, caption};
@@ -10999,6 +11309,9 @@ impl App {
         if let Modal::LinkedMedia { .. } = modal {
             return self.linked_media_layer(modal, t);
         }
+        if let Modal::Link { .. } = modal {
+            return self.link_layer(modal, t);
+        }
         if let Modal::UpdateAvailable { release, stage } = modal {
             return self.update_layer(release, stage, t);
         }
@@ -11031,6 +11344,7 @@ impl App {
             | Modal::MusicEdit(_)
             | Modal::CharacterImport(_) => (String::new(), String::new()),
             Modal::LinkedMedia { .. } => (String::new(), String::new()),
+            Modal::Link { .. } => (String::new(), String::new()),
             Modal::Ao3Chapter { .. } => (String::new(), String::new()),
             Modal::UpdateAvailable { .. } => (String::new(), String::new()),
             Modal::Recovery => {
@@ -11110,6 +11424,7 @@ impl App {
             | Modal::MusicEdit(_)
             | Modal::CharacterImport(_)
             | Modal::LinkedMedia { .. }
+            | Modal::Link { .. }
             | Modal::Ao3Chapter { .. }
             | Modal::UpdateAvailable { .. } => Vec::new(),
             Modal::Recovery => vec![

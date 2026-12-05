@@ -3482,6 +3482,7 @@ fn pointer(x_pt: f32, y_pt: f32, extend: bool) -> Message {
         y_pt,
         extend,
         clicks: 1,
+        command: false,
     })
 }
 
@@ -3492,6 +3493,7 @@ fn pointer_clicks(x_pt: f32, y_pt: f32, clicks: u8) -> Message {
         y_pt,
         extend: false,
         clicks,
+        command: false,
     })
 }
 
@@ -7594,4 +7596,138 @@ fn escape_closes_the_runner_first() {
     let mut app = runner_app();
     let _ = app.update(Message::Shortcut(Shortcut::CloseMenu));
     assert!(app.runner.is_none());
+}
+
+#[test]
+fn the_link_dialog_links_the_selection_and_removes_it_again() {
+    let mut app = home();
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    app.canvas_focused = true;
+    let _ = app.update(Message::PasteText(Some("read the docs today".into())));
+    app.doc_mut().move_caret(|ed| ed.move_doc_start(false));
+    app.doc_mut().move_caret(|ed| {
+        for _ in 0..5 {
+            ed.move_right(false);
+        }
+        for _ in 0..8 {
+            ed.move_right(true);
+        }
+    });
+    let _ = app.update(Message::OpenLink);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Link {
+            has_text: true,
+            existing: false,
+            ..
+        })
+    ));
+    let _ = app.update(Message::LinkAddress("example.org/docs".into()));
+    let _ = app.update(Message::ApplyLink);
+    assert!(app.modal.is_none());
+    let paragraph = app
+        .doc()
+        .editor()
+        .document()
+        .paragraph_at(0)
+        .expect("paragraph");
+    assert_eq!(paragraph.links().len(), 1);
+    assert_eq!(paragraph.links()[0].url, "https://example.org/docs");
+    assert_eq!(
+        &paragraph.text()[paragraph.links()[0].range.clone()],
+        "the docs"
+    );
+    // The dialog reopens on the link with its address; Remove takes it off.
+    let _ = app.update(Message::OpenLink);
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Link { existing: true, url, .. }) if url == "https://example.org/docs"
+    ));
+    let _ = app.update(Message::RemoveLink);
+    let paragraph = app
+        .doc()
+        .editor()
+        .document()
+        .paragraph_at(0)
+        .expect("paragraph");
+    assert!(paragraph.links().is_empty());
+}
+
+#[test]
+fn copying_inside_the_app_keeps_the_link_and_paste_as_plain_text_drops_it() {
+    let mut app = home();
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    app.canvas_focused = true;
+    let _ = app.update(Message::PasteText(Some("read the docs today".into())));
+    app.doc_mut().move_caret(|ed| ed.move_doc_start(false));
+    app.doc_mut().move_caret(|ed| {
+        for _ in 0..5 {
+            ed.move_right(false);
+        }
+        for _ in 0..8 {
+            ed.move_right(true);
+        }
+    });
+    let _ = app.update(Message::OpenLink);
+    let _ = app.update(Message::LinkAddress("example.org/docs".into()));
+    let _ = app.update(Message::ApplyLink);
+    let _ = app.update(Message::Copy);
+    assert!(app.clip.is_some(), "the copy keeps its formatting");
+    let link_count = |app: &App| {
+        app.doc()
+            .editor()
+            .document()
+            .paragraphs()
+            .map(|p| p.links().len())
+            .sum::<usize>()
+    };
+    assert_eq!(link_count(&app), 1);
+
+    // The clipboard still holds the copy's text: pasting brings the link along.
+    app.doc_mut().move_caret(|ed| ed.move_doc_end(false));
+    let _ = app.update(Message::PasteText(Some("the docs".into())));
+    assert_eq!(link_count(&app), 2);
+
+    // Paste as plain text drops it.
+    let _ = app.update(Message::PasteTextPlain(Some("the docs".into())));
+    assert_eq!(link_count(&app), 2);
+
+    // Text copied elsewhere in the meantime pastes as text.
+    let _ = app.update(Message::PasteText(Some("something else".into())));
+    assert_eq!(link_count(&app), 2);
+    let text = app
+        .doc()
+        .editor()
+        .document()
+        .paragraph_at(0)
+        .expect("paragraph")
+        .text()
+        .to_owned();
+    assert!(text.ends_with("the docsthe docssomething else"), "{text}");
+}
+
+#[test]
+fn a_bad_address_keeps_the_link_dialog_open_with_a_message() {
+    let mut app = home();
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    app.canvas_focused = true;
+    let _ = app.update(Message::OpenLink);
+    let _ = app.update(Message::LinkText("click".into()));
+    let _ = app.update(Message::LinkAddress("javascript:alert(1)".into()));
+    let _ = app.update(Message::ApplyLink);
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Link { error: Some(_), .. })
+    ));
+    let _ = app.update(Message::LinkAddress("https://example.org".into()));
+    let _ = app.update(Message::ApplyLink);
+    assert!(app.modal.is_none());
+    let paragraph = app
+        .doc()
+        .editor()
+        .document()
+        .paragraph_at(0)
+        .expect("paragraph");
+    assert_eq!(paragraph.text(), "click");
+    assert_eq!(paragraph.links()[0].range, 0..5);
 }

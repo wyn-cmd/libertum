@@ -157,6 +157,8 @@ pub struct NoteSnapshot {
     pub offset: usize,
     pub text: String,
     pub number: u32,
+    /// Formatting and link styling over ranges of `text` (the note body, at the note size).
+    pub spans: Vec<(Range<usize>, SpanStyle)>,
 }
 
 /// Phase 0 name kept so the spike examples and tests compile unchanged.
@@ -237,11 +239,14 @@ impl ParagraphSnapshot {
             id: p.id.0,
             version: p.version,
             text: p.text().to_owned(),
-            spans: p
-                .runs()
-                .iter()
-                .map(|run| (run.range.clone(), SpanStyle::from(&base.apply(&run.format))))
-                .collect(),
+            spans: link_spans(
+                p.runs()
+                    .iter()
+                    .map(|run| (run.range.clone(), SpanStyle::from(&base.apply(&run.format))))
+                    .collect(),
+                &SpanStyle::from(&base),
+                p.links().iter().map(|l| l.range.clone()),
+            ),
             base: Some(SpanStyle::from(&base)),
             space_before_pt: para.space_before_pt,
             space_after_pt: para.space_after_pt,
@@ -278,6 +283,7 @@ impl ParagraphSnapshot {
                     offset: note.offset,
                     text: note.text.clone(),
                     number: 0,
+                    spans: note_spans(note),
                 })
                 .collect(),
             images: p
@@ -292,6 +298,86 @@ impl ParagraphSnapshot {
                 .collect(),
         }
     }
+}
+
+pub use libertum_model::LINK_COLOUR;
+
+/// Size note text is set at, points.
+pub const NOTE_SIZE_PT: f32 = 9.0;
+
+/// The styled ranges of a note's body: its character formatting (bold, italic, underline,
+/// strike-through, colour, highlight, raised or lowered) at the note size, and link text in
+/// the link colour. Family and size are the note's own, not the formatting's.
+pub fn note_spans(note: &libertum_model::Note) -> Vec<(Range<usize>, SpanStyle)> {
+    let base = SpanStyle::new(NOTE_SIZE_PT);
+    let runs: Vec<(Range<usize>, SpanStyle)> = note
+        .runs
+        .iter()
+        .map(|run| {
+            let f = &run.format;
+            let mut style = base.clone();
+            if let Some(weight) = f.weight {
+                style.weight = weight;
+            }
+            style.italic = f.italic.unwrap_or(false);
+            style.underline = f.underline.unwrap_or(false);
+            style.strikethrough = f.strikethrough.unwrap_or(false);
+            if let Some(colour) = f.colour {
+                style.color = colour;
+            }
+            style.highlight = f.highlight.flatten();
+            if let Some(vertical) = f.vertical {
+                style.vertical = vertical;
+            }
+            (run.range.clone(), style)
+        })
+        .collect();
+    link_spans(runs, &base, note.links.iter().map(|l| l.range.clone()))
+}
+
+/// Draws each link range in the link colour, underlined, on top of whatever formatting the
+/// text has. Text outside links keeps its spans; the result stays sorted and non-overlapping.
+pub(crate) fn link_spans(
+    spans: Vec<(Range<usize>, SpanStyle)>,
+    base: &SpanStyle,
+    links: impl Iterator<Item = Range<usize>>,
+) -> Vec<(Range<usize>, SpanStyle)> {
+    let links: Vec<Range<usize>> = links.filter(|r| r.start < r.end).collect();
+    if links.is_empty() {
+        return spans;
+    }
+    let mut cuts: Vec<usize> = Vec::with_capacity(spans.len() * 2 + links.len() * 2);
+    for (range, _) in &spans {
+        cuts.push(range.start);
+        cuts.push(range.end);
+    }
+    for range in &links {
+        cuts.push(range.start);
+        cuts.push(range.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<(Range<usize>, SpanStyle)> = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let span = spans
+            .iter()
+            .find(|(range, _)| range.start <= start && end <= range.end)
+            .map(|(_, style)| style);
+        let linked = links.iter().any(|r| r.start <= start && end <= r.end);
+        let style = match (span, linked) {
+            (Some(style), false) => style.clone(),
+            (None, false) => continue,
+            (style, true) => {
+                let mut style = style.unwrap_or(base).clone();
+                style.underline = true;
+                style.color = LINK_COLOUR;
+                style
+            }
+        };
+        out.push((start..end, style));
+    }
+    out
 }
 
 impl SpikeParagraph {

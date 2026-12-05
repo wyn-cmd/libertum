@@ -2,7 +2,17 @@
 
 Update this file at the end of every unit of work: what changed, what's verified, and what's next. Keep it short and current. History lives in `docs/decisions.md` (newest first) and `docs/spikes.md`.
 
-_Last updated: 2026-11-24 (release 0.5.2: vertical text, ruby and a language per document)._
+_Last updated: 2026-12-05 (release 0.7.0: hyperlinks, rich footnote bodies, rich clipboard)._
+
+## Release 0.7.0 (2026-12-05): hyperlinks, rich footnotes, rich clipboard
+
+First of the releases in `docs/roadmap-0.7.x.md`.
+
+- **Hyperlinks:** `Link { range, url, title }` on a paragraph (`libertum-model/src/link.rs`), `Operation::SetLinks`, and `set_link`, `remove_link`, `insert_link` and `link_target` in the editor. Links follow edits like ruby does, are cut in two by a split and joined again when the halves meet. Markdown (replaces the old per-paragraph hint), DOCX, ODT, RTF, HTML and `.lbtd`; AO3 and EPUB export write web and email links. Insert > Link… (Ctrl/Cmd+K), Ctrl/Cmd+click to open, link text blue and underlined.
+- **Rich footnote bodies:** `Note` gains `runs` and `links` beside `text` (`libertum-model/src/note.rs`; `Note::plain`, `Note::rich`, `set_text` keeps formatting through a text edit). Layout draws them at the page bottom (`note_spans`). DOCX (links as `HYPERLINK` fields), ODT, HTML and native read and write them; RTF stays plain.
+- **Rich clipboard:** `Clip` in `libertum-editor/src/clip.rs` (`copy_clip`, `paste_clip`). The app keeps the clip beside the plain text it writes to the system clipboard and pastes the clip while the clipboard text is still the clip's. Paste as plain text on Ctrl/Cmd+Shift+V and in the context menu. Nothing but plain text reaches the system clipboard (toolkit limit; see the release notes).
+- Not done: PDF link annotations, auto-linking typed addresses, a bookmark picker, HTML or RTF on the system clipboard, formatting buttons for a note body, RTF note formatting.
+- Notes: `docs/RELEASE-0.7.0.md`.
 
 ## Release 0.5.2 (2026-11-24)
 

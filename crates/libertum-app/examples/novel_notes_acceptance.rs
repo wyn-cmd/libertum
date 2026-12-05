@@ -195,14 +195,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }]);
         }
         if i % 60 == 0 && footnote_index < NOTES {
-            paragraph.set_notes(vec![Note {
-                kind: NoteKind::Footnote,
-                offset: 0,
-                text: format!(
+            paragraph.set_notes(vec![Note::plain(
+                NoteKind::Footnote,
+                0,
+                format!(
                     "Footnote {}. A short note at the bottom of the page.",
                     footnote_index + 1
                 ),
-            }]);
+            )]);
             footnote_index += 1;
         }
         if i % IMAGE_EVERY == IMAGE_EVERY / 2 && image_index < IMAGES {

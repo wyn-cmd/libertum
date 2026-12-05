@@ -1903,16 +1903,16 @@ fn footnotes_are_collected_at_the_page_bottom_and_numbered() {
             libertum_model::Paragraph::new(libertum_model::BlockId(i + 1), format!("Line {i}"));
         if i == 0 {
             paragraph.set_notes(vec![
-                libertum_model::Note {
-                    kind: libertum_model::NoteKind::Footnote,
-                    offset: 0,
-                    text: "A note at the foot".into(),
-                },
-                libertum_model::Note {
-                    kind: libertum_model::NoteKind::Footnote,
-                    offset: 2,
-                    text: "Another note".into(),
-                },
+                libertum_model::Note::plain(
+                    libertum_model::NoteKind::Footnote,
+                    0,
+                    "A note at the foot".into(),
+                ),
+                libertum_model::Note::plain(
+                    libertum_model::NoteKind::Footnote,
+                    2,
+                    "Another note".into(),
+                ),
             ]);
         }
         paragraphs.push(paragraph);
@@ -1938,13 +1938,45 @@ fn footnotes_are_collected_at_the_page_bottom_and_numbered() {
 }
 
 #[test]
+fn a_formatted_note_keeps_its_bold_and_link_on_the_page() {
+    use libertum_model::{CharFormat, Link, Note, NoteKind, Run};
+    let mut paragraphs = Vec::new();
+    for i in 0..5 {
+        let mut paragraph =
+            libertum_model::Paragraph::new(libertum_model::BlockId(i + 1), format!("Line {i}"));
+        if i == 0 {
+            paragraph.set_notes(vec![Note::rich(
+                NoteKind::Footnote,
+                0,
+                "See the Book online.",
+                vec![Run {
+                    range: 8..12,
+                    format: CharFormat::bold(),
+                }],
+                vec![Link::new(13..19, "https://example.com")],
+            )]);
+        }
+        paragraphs.push(paragraph);
+    }
+    let doc = libertum_model::Document::from_paragraphs(paragraphs);
+    let mut state = LayoutState::from_document(&doc, PageGeometry::a4(), LayoutOptions::default());
+    state.paginate_all();
+    let note = &state.pages()[0].notes[0];
+    assert_eq!(note.spans.len(), 2, "{:?}", note.spans);
+    assert!(note.text.contains("See the Book online."));
+    let ranges: Vec<_> = note.spans.iter().map(|(range, _)| range.clone()).collect();
+    assert_eq!(ranges, vec![8..12, 13..19]);
+    assert!(note.spans[1].1.underline, "a link is underlined");
+}
+
+#[test]
 fn endnotes_get_their_own_page_at_the_document_end() {
     let mut paragraph = libertum_model::Paragraph::new(libertum_model::BlockId(1), "Body");
-    paragraph.set_notes(vec![libertum_model::Note {
-        kind: libertum_model::NoteKind::Endnote,
-        offset: 0,
-        text: "End note".into(),
-    }]);
+    paragraph.set_notes(vec![libertum_model::Note::plain(
+        libertum_model::NoteKind::Endnote,
+        0,
+        "End note".into(),
+    )]);
     let doc = libertum_model::Document::from_paragraphs(vec![paragraph]);
     let mut state = LayoutState::from_document(&doc, PageGeometry::a4(), LayoutOptions::default());
     state.paginate_all();
@@ -3158,4 +3190,26 @@ fn ruby_is_drawn_as_page_decorations_in_both_directions() {
             .collect();
         assert_eq!(readings.len(), 1, "vertical = {vertical}");
     }
+}
+
+#[test]
+fn link_text_is_blue_and_underlined_and_the_rest_is_untouched() {
+    use crate::spike::{LINK_COLOUR, link_spans};
+    let base = SpanStyle::new(12.0);
+    let mut bold = base.clone();
+    bold.weight = 700;
+    // Bold on 0..6; a link over 4..10 crosses the end of the bold span.
+    let spans = link_spans(vec![(0..6, bold.clone())], &base, std::iter::once(4..10));
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[0], (0..4, bold.clone()));
+    assert_eq!(spans[1].0, 4..6);
+    assert_eq!(spans[1].1.weight, 700);
+    assert!(spans[1].1.underline);
+    assert_eq!(spans[1].1.color, LINK_COLOUR);
+    assert_eq!(spans[2].0, 6..10);
+    assert_eq!(spans[2].1.weight, 400);
+    assert!(spans[2].1.underline);
+    // No links: nothing changes.
+    let same = link_spans(vec![(0..6, bold.clone())], &base, std::iter::empty());
+    assert_eq!(same, vec![(0..6, bold)]);
 }

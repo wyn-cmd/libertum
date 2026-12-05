@@ -20,6 +20,8 @@ use libertum_model::{
 };
 use thiserror::Error;
 
+mod clip;
+pub use clip::Clip;
 mod objects;
 pub use objects::{UNKNOWN_PAGE, format_date_time};
 mod search;
@@ -932,11 +934,11 @@ impl Editor {
             return Ok(ChangeSet::default());
         };
         let mut notes = paragraph.notes().to_vec();
-        notes.push(Note {
+        notes.push(Note::plain(
             kind,
-            offset: offset.min(paragraph.len()),
-            text: String::new(),
-        });
+            offset.min(paragraph.len()),
+            String::new(),
+        ));
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
         self.commit(&mut b, EditKind::Other, Instant::now())?;
@@ -960,7 +962,7 @@ impl Editor {
         if note.text == text {
             return Ok(ChangeSet::default());
         }
-        note.text = text;
+        note.set_text(text);
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
         self.commit(&mut b, EditKind::Other, Instant::now())?;
@@ -1016,7 +1018,7 @@ impl Editor {
         if note.text == text {
             return Ok(ChangeSet::default());
         }
-        note.text = text;
+        note.set_text(text);
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
         self.commit(&mut b, EditKind::Other, Instant::now())?;

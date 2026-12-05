@@ -621,13 +621,7 @@ fn parse_paragraph(
     let id = state.alloc_id();
     let mut paragraph = Paragraph::with_runs(id, inline.text, inline.runs).with_props(props);
     if !inline.notes.is_empty() {
-        paragraph.set_notes(
-            inline
-                .notes
-                .into_iter()
-                .map(|(kind, offset, text)| libertum_model::Note { kind, offset, text })
-                .collect(),
-        );
+        paragraph.set_notes(inline.notes);
     }
     if !inline.bookmarks.is_empty() {
         paragraph.set_bookmarks(inline.bookmarks);
@@ -644,6 +638,9 @@ fn parse_paragraph(
     }
     if !inline.ruby.is_empty() {
         paragraph.set_ruby(inline.ruby);
+    }
+    if !inline.links.is_empty() {
+        paragraph.set_links(inline.links);
     }
     Ok(paragraph)
 }

@@ -17,6 +17,8 @@ pub(crate) struct Relationship {
     pub kind: String,
     /// The package part it points at; `None` for an external target (a linked file or URL).
     pub part: Option<String>,
+    /// The target exactly as written (a URL for an external relationship).
+    pub target: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,12 +107,34 @@ impl Package {
                 Some(Relationship {
                     id: relationship.attr("Id")?.to_owned(),
                     kind: relationship.attr("Type").unwrap_or_default().to_owned(),
+                    target: relationship.attr("Target").unwrap_or_default().to_owned(),
                     part: match external {
                         true => None,
                         false => relationship.attr("Target").map(resolve_target),
                     },
                 })
             })
+            .collect()
+    }
+
+    /// The external hyperlink relationships of any part, by id. A part with no relationships
+    /// part gives an empty map.
+    pub fn part_hyperlinks(&self, part: &str) -> std::collections::HashMap<String, String> {
+        let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+        let name = if dir.is_empty() {
+            format!("_rels/{file}.rels")
+        } else {
+            format!("{dir}/_rels/{file}.rels")
+        };
+        let Some(rels) = self.text(&name) else {
+            return Default::default();
+        };
+        let Ok(root) = crate::xml::parse(&rels, &name) else {
+            return Default::default();
+        };
+        root.children_named("Relationship")
+            .filter(|r| r.attr("Type").is_some_and(|t| t.ends_with("/hyperlink")))
+            .filter_map(|r| Some((r.attr("Id")?.to_owned(), r.attr("Target")?.to_owned())))
             .collect()
     }
 

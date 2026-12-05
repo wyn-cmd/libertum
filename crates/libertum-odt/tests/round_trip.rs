@@ -685,25 +685,51 @@ fn a_footnote_round_trips_through_content_xml() {
 }
 
 #[test]
+fn a_note_with_formatting_and_a_link_round_trips() {
+    use libertum_model::{Link, Note, NoteKind};
+    let mut paragraph = body("Body text");
+    paragraph.set_notes(vec![Note::rich(
+        NoteKind::Footnote,
+        4,
+        "See Moby Dick online, ch. 4.",
+        vec![Run {
+            range: 4..13,
+            format: CharFormat {
+                italic: Some(true),
+                ..CharFormat::default()
+            },
+        }],
+        vec![Link::new(14..20, "https://example.com/a?x=1&y=2")],
+    )]);
+    let bytes = Odt::new(Document::from_paragraphs(vec![paragraph]))
+        .to_bytes()
+        .expect("write");
+    let content = zip_text(&bytes, "content.xml").expect("content");
+    assert!(content.contains("<text:a "), "{content}");
+    let back = Odt::parse(&bytes).expect("read");
+    let note = &back
+        .document()
+        .paragraphs()
+        .next()
+        .expect("paragraph")
+        .notes()[0];
+    assert_eq!(note.text, "See Moby Dick online, ch. 4.");
+    assert_eq!(note.runs.len(), 1, "{:?}", note.runs);
+    assert_eq!(note.runs[0].range, 4..13);
+    assert_eq!(note.runs[0].format.italic, Some(true));
+    assert_eq!(note.links.len(), 1, "{:?}", note.links);
+    assert_eq!(note.links[0].range, 14..20);
+    assert_eq!(note.links[0].url, "https://example.com/a?x=1&y=2");
+}
+
+#[test]
 fn multiple_footnotes_and_endnotes_round_trip() {
     use libertum_model::{Note, NoteKind};
     let mut paragraph = body("Two notes and an endnote");
     paragraph.set_notes(vec![
-        Note {
-            kind: NoteKind::Footnote,
-            offset: 3,
-            text: "First".into(),
-        },
-        Note {
-            kind: NoteKind::Endnote,
-            offset: 6,
-            text: "End".into(),
-        },
-        Note {
-            kind: NoteKind::Footnote,
-            offset: 10,
-            text: "Second".into(),
-        },
+        Note::plain(NoteKind::Footnote, 3, "First".into()),
+        Note::plain(NoteKind::Endnote, 6, "End".into()),
+        Note::plain(NoteKind::Footnote, 10, "Second".into()),
     ]);
     let bytes = Odt::new(Document::from_paragraphs(vec![paragraph]))
         .to_bytes()
@@ -1673,4 +1699,35 @@ fn a_second_language_round_trips_through_the_meta_part() {
         Odt::parse(&bytes).expect("read").document().sections[0].language2,
         None
     );
+}
+
+#[test]
+fn hyperlinks_round_trip_as_text_a_across_formatting_changes() {
+    use libertum_model::Link;
+    let mut original = Paragraph::with_runs(
+        BlockId(1),
+        "read the docs and the FAQ now",
+        vec![Run {
+            range: 9..13,
+            format: CharFormat::bold(),
+        }],
+    );
+    let links = vec![
+        Link::new(5..18, "https://example.org/docs?a=1&b=2").with_title("Docs"),
+        Link::new(22..25, "#faq"),
+    ];
+    original.set_links(links.clone());
+    let bytes = Odt::new(Document::from_paragraphs(vec![original.clone()]))
+        .to_bytes()
+        .expect("write");
+    let content = zip_text(&bytes, "content.xml").expect("content");
+    assert!(
+        content.contains("xlink:href=\"https://example.org/docs?a=1&amp;b=2\""),
+        "{content}"
+    );
+    assert!(content.contains("xlink:href=\"#faq\""), "{content}");
+    let back = single_paragraph(&bytes);
+    assert_eq!(back.text(), original.text());
+    // The link crosses a bold run, so it is written in pieces and read back as one.
+    assert_eq!(back.links(), links.as_slice());
 }

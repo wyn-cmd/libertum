@@ -102,6 +102,11 @@ pub enum Operation {
         block: BlockId,
         ruby: Vec<crate::Ruby>,
     },
+    /// Replaces all hyperlinks in a paragraph (add, edit, remove, undo).
+    SetLinks {
+        block: BlockId,
+        links: Vec<crate::Link>,
+    },
     /// Inserts a section at `index` (a section break). Undo removes it again.
     AddSection {
         index: usize,
@@ -154,7 +159,8 @@ impl Operation {
             | Operation::SetImages { block, .. }
             | Operation::SetCrossRefs { block, .. }
             | Operation::SetDateTimeFields { block, .. }
-            | Operation::SetRuby { block, .. } => *block,
+            | Operation::SetRuby { block, .. }
+            | Operation::SetLinks { block, .. } => *block,
             Operation::InsertBlock { block, .. } => block.id(),
             Operation::InsertTable { table, .. } => table.id,
             Operation::RemoveTable { table } | Operation::ReplaceTable { table, .. } => *table,

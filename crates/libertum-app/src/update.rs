@@ -193,7 +193,12 @@ pub fn open_release_page(url: &str) -> Result<(), UpdateError> {
     if !release_url(url) {
         return Err(UpdateError::BadRelease);
     }
+    launch_url(url)
+}
 
+/// Hands `url` to the system's own URL handler, without a shell. Callers decide which
+/// addresses are allowed.
+pub(crate) fn launch_url(url: &str) -> Result<(), UpdateError> {
     #[cfg(target_os = "windows")]
     let mut command = {
         // The shell-free URL handler; `cmd /C start` would re-parse the URL.

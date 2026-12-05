@@ -256,3 +256,36 @@ fn other_inline_html_is_still_text() {
     let paragraph = markdown.document().paragraphs().next().expect("paragraph");
     assert_eq!(paragraph.text(), "a <kbd>b</kbd> c");
 }
+
+#[test]
+fn a_link_added_in_the_model_is_written_as_markdown() {
+    let mut markdown = Markdown::parse(b"Read the docs today.\n\nOther text.\n").expect("parse");
+    let mut document = markdown.document().clone();
+    let id = document
+        .paragraphs()
+        .find(|p| p.text().starts_with("Read"))
+        .expect("paragraph")
+        .id;
+    document
+        .apply(Operation::SetLinks {
+            block: id,
+            links: vec![
+                libertum_model::Link::new(9..13, "https://example.org/a b")
+                    .with_title("The \"docs\""),
+            ],
+        })
+        .expect("set links");
+    markdown.set_document(document);
+    let saved = String::from_utf8(markdown.to_bytes().expect("save")).expect("utf-8");
+    assert!(saved.starts_with("Read the [docs]("), "{saved}");
+    assert!(saved.contains("Other text.\n"), "{saved}");
+    // What was written reads back as the same link.
+    let again = Markdown::parse(saved.as_bytes()).expect("reparse");
+    let link = again
+        .document()
+        .paragraphs()
+        .find_map(|p| p.links().first().cloned())
+        .expect("link");
+    assert_eq!(link.url, "https://example.org/a b");
+    assert_eq!(link.title, "The \"docs\"");
+}

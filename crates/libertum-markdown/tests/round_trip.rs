@@ -162,12 +162,18 @@ fn reads_gfm_blocks_into_the_model() {
     assert!(footnote.text().contains("The footnote text."));
 
     assert!(
-        markdown
+        !markdown
             .warnings()
             .iter()
             .any(|warning| warning.contains("hyperlink")),
-        "a link is flattened with a warning: {:?}",
+        "a link is kept, so it is not reported: {:?}",
         markdown.warnings()
+    );
+    assert!(
+        document
+            .paragraphs()
+            .any(|paragraph| !paragraph.links().is_empty()),
+        "the link is in the model"
     );
     assert!(
         document

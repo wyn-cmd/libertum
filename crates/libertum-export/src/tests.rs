@@ -410,3 +410,26 @@ fn ao3_word_count_counts_the_chapter_text_without_its_heading() {
     let whole = &chapters(&plain, ChapterLevels::default())[0];
     assert_eq!(ao3_word_count(&plain, whole), 2, "no heading to leave out");
 }
+
+#[test]
+fn ao3_fragment_writes_web_links_and_leaves_other_addresses_as_text() {
+    use libertum_model::Link;
+    let mut document = Document::default();
+    let id = document.alloc_id();
+    let mut paragraph = Paragraph::new(id, "see the docs, a bookmark and a script link");
+    paragraph.set_links(vec![
+        Link::new(4..12, "https://example.org/a?x=1&y=2").with_title("Docs"),
+        Link::new(16..24, "#bookmark"),
+        Link::new(31..42, "javascript:alert(1)"),
+    ]);
+    document.append_blocks(vec![Block::Paragraph(paragraph)]);
+    let chapter = &chapters(&document, ChapterLevels::default())[0];
+    let html = ao3_fragment(&document, chapter);
+    assert!(
+        html.contains("<a href=\"https://example.org/a?x=1&amp;y=2\" title=\"Docs\">the docs</a>"),
+        "{html}"
+    );
+    assert!(html.contains("a bookmark"), "{html}");
+    assert!(!html.contains("#bookmark"), "{html}");
+    assert!(!html.contains("javascript"), "{html}");
+}

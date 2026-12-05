@@ -257,26 +257,26 @@ impl Renderer<'_> {
         let mut image_index = 0;
         for (range, format) in runs {
             if cursor < range.start {
-                self.write_text(&text[cursor..range.start], &base, &mut out);
+                self.write_piece(paragraph, cursor, range.start, &base, &mut out);
             }
             let start = range.start.max(cursor);
             let mut position = start;
             while image_index < images.len() && images[image_index].offset <= range.end {
                 let offset = images[image_index].offset.max(position).min(range.end);
                 if offset > position {
-                    self.write_text(&text[position..offset], &format, &mut out);
+                    self.write_piece(paragraph, position, offset, &format, &mut out);
                 }
                 self.image(&images[image_index], &mut out);
                 image_index += 1;
                 position = offset;
             }
             if position < range.end {
-                self.write_text(&text[position..range.end], &format, &mut out);
+                self.write_piece(paragraph, position, range.end, &format, &mut out);
             }
             cursor = range.end;
         }
         if cursor < text.len() {
-            self.write_text(&text[cursor..], &base, &mut out);
+            self.write_piece(paragraph, cursor, text.len(), &base, &mut out);
         }
         while image_index < images.len() {
             self.image(&images[image_index], &mut out);
@@ -300,6 +300,55 @@ impl Renderer<'_> {
             .iter()
             .map(|run| (run.range.clone(), base.apply(&run.format)))
             .collect()
+    }
+
+    /// `paragraph.text()[start..end]` with its character formatting, inside `<a href>` where a
+    /// link covers it. Only web and mail addresses are written; a link to a bookmark or to
+    /// anything else is left as plain text, since a chapter fragment has no such targets.
+    fn write_piece(
+        &mut self,
+        paragraph: &Paragraph,
+        start: usize,
+        end: usize,
+        format: &ResolvedChar,
+        out: &mut String,
+    ) {
+        let text = paragraph.text();
+        if start >= end {
+            return;
+        }
+        let mut cuts = vec![start, end];
+        for link in paragraph.links() {
+            for cut in [link.range.start, link.range.end] {
+                if cut > start && cut < end && text.is_char_boundary(cut) {
+                    cuts.push(cut);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let link = paragraph
+                .links()
+                .iter()
+                .find(|l| l.range.start <= pair[0] && pair[1] <= l.range.end && l.is_openable());
+            match link {
+                Some(link) => {
+                    out.push_str("<a href=\"");
+                    escape_attr_into(link.url.trim(), out);
+                    out.push('"');
+                    if !link.title.is_empty() {
+                        out.push_str(" title=\"");
+                        escape_attr_into(&link.title, out);
+                        out.push('"');
+                    }
+                    out.push('>');
+                    self.write_text(&text[pair[0]..pair[1]], format, out);
+                    out.push_str("</a>");
+                }
+                None => self.write_text(&text[pair[0]..pair[1]], format, out),
+            }
+        }
     }
 
     fn write_text(&mut self, text: &str, format: &ResolvedChar, out: &mut String) {

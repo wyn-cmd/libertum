@@ -173,6 +173,8 @@ pub fn command_key_label(key: &str) -> &'static str {
         (true, "C") => "Cmd+C",
         (true, "V") => "Cmd+V",
         (true, "A") => "Cmd+A",
+        (true, "Shift+V") => "Cmd+Shift+V",
+        (false, "Shift+V") => "Ctrl+Shift+V",
         (false, "X") => "Ctrl+X",
         (false, "C") => "Ctrl+C",
         (false, "V") => "Ctrl+V",

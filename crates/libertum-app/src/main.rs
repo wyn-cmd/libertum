@@ -41,6 +41,7 @@ mod templates;
 mod theme;
 mod toolbar;
 mod update;
+mod weblink;
 mod widgets;
 mod wiki_fetch;
 

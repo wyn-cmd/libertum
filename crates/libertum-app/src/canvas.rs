@@ -862,6 +862,8 @@ pub enum CanvasEvent {
         y_pt: f32,
         extend: bool,
         clicks: u8,
+        /// Ctrl (Cmd on a Mac) was held: a click on a link opens it.
+        command: bool,
     },
     /// The pointer moved while the left button is held: extend the selection to this point.
     PointerDrag { page: usize, x_pt: f32, y_pt: f32 },
@@ -1382,6 +1384,7 @@ where
                         y_pt,
                         extend: state.shift,
                         clicks,
+                        command: state.command,
                     }));
                     // A single click starts a text selection drag; a double/triple click
                     // selects a word/paragraph and is not dragged.

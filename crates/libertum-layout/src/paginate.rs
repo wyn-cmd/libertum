@@ -115,6 +115,8 @@ pub struct CellDraw {
 pub struct PageNote {
     pub number: u32,
     pub text: String,
+    /// Styled ranges of `text` (formatting and links), from [`note_spans`].
+    pub spans: Vec<(std::ops::Range<usize>, SpanStyle)>,
 }
 
 /// One laid-out page.
@@ -1464,6 +1466,7 @@ impl LayoutState {
                     notes.push(PageNote {
                         number: note.number,
                         text: note.text.clone(),
+                        spans: note.spans.clone(),
                     });
                 }
             }
@@ -1594,6 +1597,9 @@ impl LayoutState {
         for note in &pg.notes {
             note.number.hash(&mut h);
             note.text.hash(&mut h);
+            if !note.spans.is_empty() {
+                format!("{:?}", note.spans).hash(&mut h);
+            }
         }
         self.section(pg.section).watermark.hash(&mut h);
         self.section(pg.section).page_colour.hash(&mut h);
@@ -2079,7 +2085,13 @@ impl LayoutState {
         // The endnote section: heading and notes from the top of its own page.
         if pg.endnotes {
             let width = geo.content_width();
-            let heading = self.text_layout(9_700_000, "Endnotes", SpanStyle::new(14.0), width);
+            let heading = self.text_layout(
+                9_700_000,
+                "Endnotes",
+                SpanStyle::new(14.0),
+                width,
+                Vec::new(),
+            );
             let mut y = geo.margins.top;
             let heading_height = heading.height;
             out.push(Decoration::Text {
@@ -2091,12 +2103,13 @@ impl LayoutState {
             });
             y += heading_height + 8.0;
             for note in &pg.notes {
-                let text = format!("{}. {}", note.number, note.text);
+                let (text, spans) = note_line(note);
                 let layout = self.text_layout(
                     9_000_000 + u64::from(note.number),
                     &text,
                     SpanStyle::new(9.0),
                     width,
+                    spans,
                 );
                 let height = layout.height;
                 out.push(Decoration::Text {
@@ -2117,12 +2130,13 @@ impl LayoutState {
                 .notes
                 .iter()
                 .map(|note| {
-                    let text = format!("{}. {}", note.number, note.text);
+                    let (text, spans) = note_line(note);
                     let layout = self.text_layout(
                         9_000_000 + u64::from(note.number),
                         &text,
                         SpanStyle::new(9.0),
                         note_width,
+                        spans,
                     );
                     (text, layout)
                 })
@@ -2170,6 +2184,7 @@ impl LayoutState {
                         &note.number.to_string(),
                         SpanStyle::new(7.0),
                         12.0,
+                        Vec::new(),
                     );
                     out.push(Decoration::Text {
                         layout: marker.clone(),
@@ -2191,6 +2206,7 @@ impl LayoutState {
         text: &str,
         style: SpanStyle,
         width: f32,
+        spans: Vec<(std::ops::Range<usize>, SpanStyle)>,
     ) -> Arc<ParagraphLayout> {
         let mut snap = self.furniture_snapshot(id, text, Align::Start);
         snap.base = Some(style);
@@ -2198,8 +2214,12 @@ impl LayoutState {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             text.hash(&mut h);
+            if !spans.is_empty() {
+                format!("{spans:?}").hash(&mut h);
+            }
             h.finish()
         };
+        snap.spans = spans;
         lock(&self.engine).full(&snap, width)
     }
 
@@ -3161,10 +3181,24 @@ fn notes_on_page(slices: &[ParaSlice], paras: &[ParagraphSnapshot]) -> Vec<PageN
             notes.push(PageNote {
                 number: note.number,
                 text: note.text.clone(),
+                spans: note.spans.clone(),
             });
         }
     }
     notes
+}
+
+/// A note as set on the page: its number, a full stop and a space, then the body, with the
+/// body's styled ranges moved past that prefix.
+fn note_line(note: &PageNote) -> (String, Vec<(std::ops::Range<usize>, SpanStyle)>) {
+    let prefix = format!("{}. ", note.number);
+    let shift = prefix.len();
+    let spans = note
+        .spans
+        .iter()
+        .map(|(range, style)| (range.start + shift..range.end + shift, style.clone()))
+        .collect();
+    (format!("{prefix}{}", note.text), spans)
 }
 
 fn note_block_height(eng: &mut Engine, notes: &[PageNote], width: f32) -> f32 {
@@ -3173,9 +3207,10 @@ fn note_block_height(eng: &mut Engine, notes: &[PageNote], width: f32) -> f32 {
     }
     let mut height = 4.0;
     for (index, note) in notes.iter().enumerate() {
-        let text = format!("{}. {}", note.number, note.text);
+        let (text, spans) = note_line(note);
         let mut snap = ParagraphSnapshot::new(8_000_000 + index as u64, text);
         snap.base = Some(SpanStyle::new(9.0));
+        snap.spans = spans;
         let metrics = eng.metrics(&snap, width);
         height += metrics.heights.iter().sum::<f32>() + 2.0;
     }

@@ -6,7 +6,7 @@ use libertum_docx::{Docx, DocxError};
 use libertum_formats_common::media::sample_png;
 use libertum_model::{
     Align, Block, BlockId, Bookmark, CharFormat, CrossRef, CrossRefKind, Document, InlineImage,
-    LineSpacing, ListItem, ListStyle, Margins, Media, Note, NoteKind, Orientation, PageSetup,
+    LineSpacing, Link, ListItem, ListStyle, Margins, Media, Note, NoteKind, Orientation, PageSetup,
     PaperSize, ParaFormat, ParaProps, Paragraph, Run, Section, StyleId, Table, TableBorders,
     TableCell, TableRow, TableStyle,
 };
@@ -328,21 +328,9 @@ fn a_footnote_round_trips() {
 fn two_footnotes_and_an_endnote_round_trip() {
     let mut paragraph = Paragraph::new(BlockId(1), "Alpha beta gamma");
     paragraph.set_notes(vec![
-        Note {
-            kind: NoteKind::Footnote,
-            offset: 5,
-            text: "First note".into(),
-        },
-        Note {
-            kind: NoteKind::Footnote,
-            offset: 10,
-            text: "Second note".into(),
-        },
-        Note {
-            kind: NoteKind::Endnote,
-            offset: 3,
-            text: "End note".into(),
-        },
+        Note::plain(NoteKind::Footnote, 5, "First note".into()),
+        Note::plain(NoteKind::Footnote, 10, "Second note".into()),
+        Note::plain(NoteKind::Endnote, 3, "End note".into()),
     ]);
     let bytes = Docx::new(Document::from_paragraphs(vec![paragraph]))
         .to_bytes()
@@ -448,7 +436,7 @@ fn two_footnotes_and_an_endnote_round_trip() {
 }
 
 #[test]
-fn reads_notes_from_the_relationship_target_and_flattens_rich_bodies() {
+fn reads_notes_from_the_relationship_target_and_keeps_their_formatting() {
     let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\
         <w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#;
     let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\
@@ -476,11 +464,15 @@ fn reads_notes_from_the_relationship_target_and_flattens_rich_bodies() {
     assert_eq!(notes[0].kind, NoteKind::Footnote);
     assert_eq!(notes[0].offset, 5);
     assert_eq!(notes[0].text, "Bold start and rest");
+    // The bold start is kept, so nothing was flattened.
+    assert_eq!(notes[0].runs.len(), 1, "{:?}", notes[0].runs);
+    assert_eq!(notes[0].runs[0].range, 0..10);
+    assert_eq!(notes[0].runs[0].format.weight, Some(700));
     assert!(
-        parsed
+        !parsed
             .warnings()
             .iter()
-            .any(|warning| warning.contains("flattened to plain text")),
+            .any(|warning| warning.contains("flattened")),
         "{:?}",
         parsed.warnings()
     );
@@ -494,7 +486,7 @@ fn reads_notes_from_the_relationship_target_and_flattens_rich_bodies() {
     );
     let saved_footnotes = zip_text(&saved, "word/notes/my-footnotes.xml").expect("custom part");
     assert!(
-        saved_footnotes.contains("Bold start and rest"),
+        saved_footnotes.contains("Bold start") && saved_footnotes.contains(" and rest"),
         "{saved_footnotes}"
     );
     let saved_rels = zip_text(&saved, "word/_rels/document.xml.rels").expect("relationships");
@@ -508,6 +500,87 @@ fn reads_notes_from_the_relationship_target_and_flattens_rich_bodies() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].offset, 5);
     assert_eq!(notes[0].text, "Bold start and rest");
+}
+
+#[test]
+fn a_note_with_formatting_and_a_link_round_trips() {
+    let mut paragraph = Paragraph::new(BlockId(1), "Body text");
+    paragraph.set_notes(vec![Note::rich(
+        NoteKind::Footnote,
+        4,
+        "See Moby Dick at the site, or chapter 4.",
+        vec![
+            Run {
+                range: 4..13,
+                format: CharFormat {
+                    italic: Some(true),
+                    ..CharFormat::default()
+                },
+            },
+            Run {
+                range: 31..40,
+                format: CharFormat::bold(),
+            },
+        ],
+        vec![
+            Link::new(17..25, "https://example.com/book?a=1&b=2"),
+            Link::new(0..3, "#chapter-one"),
+        ],
+    )]);
+    let bytes = Docx::new(Document::from_paragraphs(vec![paragraph]))
+        .to_bytes()
+        .expect("write");
+    let footnotes = zip_text(&bytes, "word/footnotes.xml").expect("footnotes.xml");
+    assert!(footnotes.contains("HYPERLINK"), "{footnotes}");
+    assert!(footnotes.contains("w:i/"), "{footnotes}");
+
+    let back = Docx::parse(&bytes).expect("read");
+    let note = &back.document().paragraph_at(0).expect("paragraph").notes()[0];
+    assert_eq!(note.text, "See Moby Dick at the site, or chapter 4.");
+    assert_eq!(note.runs.len(), 2, "{:?}", note.runs);
+    assert_eq!(note.runs[0].range, 4..13);
+    assert_eq!(note.runs[0].format.italic, Some(true));
+    assert_eq!(note.runs[1].range, 31..40);
+    assert_eq!(note.links.len(), 2, "{:?}", note.links);
+    assert_eq!(note.links[0].range, 0..3);
+    assert_eq!(note.links[0].url, "#chapter-one");
+    assert_eq!(note.links[1].range, 17..25);
+    assert_eq!(note.links[1].url, "https://example.com/book?a=1&b=2");
+    // The link look is not left behind as formatting.
+    assert!(note.runs.iter().all(|r| r.format.underline != Some(true)));
+    assert!(back.warnings().is_empty(), "{:?}", back.warnings());
+
+    // A second save is stable.
+    let again = Docx::parse(&back.to_bytes().expect("save")).expect("re-read");
+    assert_eq!(
+        again.document().paragraph_at(0).expect("paragraph").notes(),
+        back.document().paragraph_at(0).expect("paragraph").notes()
+    );
+}
+
+#[test]
+fn a_note_with_several_paragraphs_is_flattened_with_a_warning() {
+    let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hi</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#;
+    let footnotes = r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> One</w:t></w:r></w:p><w:p><w:r><w:t>Two</w:t></w:r></w:p></w:footnote></w:footnotes>"#;
+    let bytes = zip_package(&[
+        ("word/document.xml", document),
+        ("word/footnotes.xml", footnotes),
+    ]);
+    let parsed = Docx::parse(&bytes).expect("parse");
+    let note = &parsed
+        .document()
+        .paragraph_at(0)
+        .expect("paragraph")
+        .notes()[0];
+    assert_eq!(note.text, "One Two");
+    assert!(
+        parsed
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("flattened to plain text")),
+        "{:?}",
+        parsed.warnings()
+    );
 }
 
 #[test]
@@ -2106,4 +2179,51 @@ fn a_second_language_round_trips_and_a_resave_replaces_it() {
     let bytes = back.to_bytes().expect("write");
     let back = Docx::parse(&bytes).expect("read");
     assert_eq!(back.document().sections[0].language2, None);
+}
+
+#[test]
+fn hyperlinks_round_trip_as_word_hyperlinks_and_the_link_look_stays_off_the_text() {
+    use libertum_model::Link;
+    let mut paragraph = Paragraph::with_runs(
+        BlockId(1),
+        "read the docs and the FAQ now",
+        vec![Run {
+            range: 9..13,
+            format: CharFormat::bold(),
+        }],
+    );
+    paragraph.set_links(vec![
+        Link::new(9..13, "https://example.org/docs?a=1&b=2").with_title("The \"docs\""),
+        Link::new(22..25, "#faq"),
+    ]);
+    let bytes = Docx::new(Document::from_paragraphs(vec![paragraph.clone()]))
+        .to_bytes()
+        .expect("write");
+    let xml = zip_text(&bytes, "word/document.xml").expect("document.xml");
+    assert_eq!(xml.matches("<w:hyperlink ").count(), 2, "{xml}");
+    assert!(xml.contains("w:anchor=\"faq\""), "{xml}");
+    let rels = zip_text(&bytes, "word/_rels/document.xml.rels").expect("rels");
+    assert!(rels.contains("TargetMode=\"External\""), "{rels}");
+    assert!(
+        rels.contains("Target=\"https://example.org/docs?a=1&amp;b=2\""),
+        "{rels}"
+    );
+
+    let back = Docx::parse(&bytes).expect("read");
+    let read = back.document().paragraph_at(0).expect("paragraph");
+    assert_eq!(read.text(), paragraph.text());
+    assert_eq!(read.links(), paragraph.links());
+    // The blue and the underline written for Word are not read back as formatting; the bold is.
+    assert_eq!(read.runs().len(), 1, "{:?}", read.runs());
+    assert_eq!(read.runs()[0].format, CharFormat::bold());
+
+    // Saving the opened file again keeps one relationship per address, not a growing pile.
+    let again = back.to_bytes().expect("write again");
+    let rels = zip_text(&again, "word/_rels/document.xml.rels").expect("rels");
+    assert_eq!(rels.matches("/hyperlink\"").count(), 1, "{rels}");
+    let back = Docx::parse(&again).expect("read again");
+    assert_eq!(
+        back.document().paragraph_at(0).unwrap().links(),
+        paragraph.links()
+    );
 }

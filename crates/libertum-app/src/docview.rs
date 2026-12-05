@@ -1924,6 +1924,12 @@ impl DocView {
         self.editor.copy()
     }
 
+    /// The selection with its formatting, links, notes and pictures, for pasting back inside
+    /// Libertum.
+    pub fn copy_clip(&self) -> Option<libertum_editor::Clip> {
+        self.editor.copy_clip()
+    }
+
     /// Plain-text cut of the selection.
     pub fn cut(&mut self) -> Result<Option<String>, EditorError> {
         if self.read_only {
@@ -2283,6 +2289,21 @@ impl DocView {
         };
         self.editor.set_caret(DocPosition { block, offset }, extend);
         true
+    }
+
+    /// The link under a page point, if the point is on linked text.
+    pub fn link_at_pointer(
+        &self,
+        page: usize,
+        x_pt: f32,
+        y_pt: f32,
+    ) -> Option<libertum_model::Link> {
+        let (block, offset) = self.hit_test(page, x_pt, y_pt)?;
+        self.editor
+            .document()
+            .paragraph(block)?
+            .link_at(offset)
+            .cloned()
     }
 
     /// Selects the word under a page point (double-click) and places the caret at its end.

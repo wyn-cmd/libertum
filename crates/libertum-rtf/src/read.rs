@@ -96,6 +96,7 @@ struct PendingParagraph {
     bookmarks: Vec<Bookmark>,
     images: Vec<InlineImage>,
     cross_refs: Vec<CrossRef>,
+    links: Vec<libertum_model::Link>,
 }
 
 impl PendingParagraph {
@@ -110,6 +111,7 @@ impl PendingParagraph {
             bookmarks: Vec::new(),
             images: Vec::new(),
             cross_refs: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -137,6 +139,7 @@ impl PendingParagraph {
         let bookmarks = std::mem::take(&mut self.bookmarks);
         let images = std::mem::take(&mut self.images);
         let cross_refs = std::mem::take(&mut self.cross_refs);
+        let links = std::mem::take(&mut self.links);
         let mut paragraph =
             Paragraph::with_runs(self.id, self.text, self.runs).with_props(self.props);
         if !notes.is_empty() {
@@ -150,6 +153,9 @@ impl PendingParagraph {
         }
         if !cross_refs.is_empty() {
             paragraph.set_cross_refs(cross_refs);
+        }
+        if !links.is_empty() {
+            paragraph.set_links(links);
         }
         paragraph
     }
@@ -1110,7 +1116,7 @@ impl<'a> Reader<'a> {
                     self.append_text("{pages}");
                     Ok(())
                 }
-                FieldKind::Other | FieldKind::Ref | FieldKind::PageRef => {
+                FieldKind::Other | FieldKind::Ref | FieldKind::PageRef | FieldKind::Hyperlink => {
                     self.parse_contents(depth)
                 }
             },
@@ -1133,6 +1139,7 @@ impl<'a> Reader<'a> {
                     self.parse_contents(depth)
                 }
                 FieldKind::Ref | FieldKind::PageRef => self.parse_cross_ref_result(kind, depth),
+                FieldKind::Hyperlink => self.parse_hyperlink_result(depth),
                 FieldKind::Other => {
                     let instruction = self.field_instruction.trim().to_owned();
                     Err(RtfError::unsupported(format!(
@@ -1190,6 +1197,36 @@ impl<'a> Reader<'a> {
         }
         if let Some(warning) = warning {
             self.warnings.push(warning);
+        }
+        Ok(())
+    }
+
+    /// The cached result of a body `HYPERLINK` field: ordinary text whose byte range becomes a
+    /// [`Link`](libertum_model::Link). A field with no address or no result stays plain text.
+    fn parse_hyperlink_result(&mut self, depth: u32) -> Result<(), RtfError> {
+        let url = hyperlink_target(&self.field_instruction);
+        self.flush_decoder_text();
+        self.ensure_paragraph();
+        let (id, start) = match &self.current {
+            Some(current) => (current.id, current.text.len()),
+            None => return self.parse_contents(depth),
+        };
+        let saved_char = self.char_state.clone();
+        let saved_para = self.para.clone();
+        let parsed = self.parse_contents(depth);
+        self.char_state = saved_char;
+        self.para = saved_para;
+        parsed?;
+        self.flush_decoder_text();
+        match (&mut self.current, url) {
+            (Some(current), Some(url)) if current.id == id && current.text.len() > start => {
+                current
+                    .links
+                    .push(libertum_model::Link::new(start..current.text.len(), url));
+            }
+            _ => self
+                .warnings
+                .push("a hyperlink with no address or result became plain text".to_owned()),
         }
         Ok(())
     }
@@ -1570,11 +1607,9 @@ impl<'a> Reader<'a> {
         match saved_sink {
             Sink::Body => {
                 if let Some(current) = &mut self.current {
-                    current.notes.push(Note {
-                        kind: builder.kind,
-                        offset: builder.offset,
-                        text,
-                    });
+                    current
+                        .notes
+                        .push(Note::plain(builder.kind, builder.offset, text));
                 }
             }
             Sink::Header => {
@@ -3022,6 +3057,7 @@ enum FieldKind {
     Pages,
     Ref,
     PageRef,
+    Hyperlink,
     Other,
 }
 
@@ -3038,8 +3074,35 @@ fn field_kind(instruction: &str) -> FieldKind {
         "NUMPAGES" => FieldKind::Pages,
         "REF" => FieldKind::Ref,
         "PAGEREF" => FieldKind::PageRef,
+        "HYPERLINK" => FieldKind::Hyperlink,
         _ => FieldKind::Other,
     }
+}
+
+/// The address of a `HYPERLINK` instruction: the quoted text after the type, or `#name` for a
+/// `\l` (location) switch. `None` when there is nothing to open.
+fn hyperlink_target(instruction: &str) -> Option<String> {
+    let rest = instruction.trim_start();
+    let rest = rest[rest.find(char::is_whitespace)?..].trim_start();
+    let internal = rest
+        .split_whitespace()
+        .any(|word| word.eq_ignore_ascii_case("\\l"));
+    let quoted = rest
+        .split('"')
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let plain = || {
+        rest.split_whitespace()
+            .find(|word| !word.starts_with('\\'))
+            .map(str::to_owned)
+    };
+    let target = quoted.map(str::to_owned).or_else(plain)?;
+    Some(if internal {
+        format!("#{target}")
+    } else {
+        target
+    })
 }
 
 /// The bookmark a `REF` or `PAGEREF` instruction names: the first word after the field type,

@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use libertum_model::{
     Block, BlockId, ChangeSet, CrossRef, CrossRefKind, DateTimeField, DateTimeFormat,
-    DateTimeSource, EditKind, InlineImage, MAX_IMAGE_PT, MIN_IMAGE_PT, Media, MediaLink, Operation,
-    Paragraph, Ruby, Run, Table, TableCell, TableStyle,
+    DateTimeSource, EditKind, InlineImage, Link, MAX_IMAGE_PT, MIN_IMAGE_PT, Media, MediaLink,
+    Operation, Paragraph, Ruby, Run, Table, TableCell, TableStyle,
 };
 
 use super::{DocPosition, EditBuilder, Editor, EditorError, Selection};
@@ -72,6 +72,93 @@ impl Editor {
         }
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::SetRuby { block, ruby })?;
+        self.commit(&mut b, EditKind::Other, Instant::now())?;
+        Ok(b.dirty)
+    }
+
+    // ------------------------------------------------------------ links
+
+    /// What the Link command applies to: the selection when it lies in one paragraph, else the
+    /// link the caret is in. Returns the paragraph, the byte range, the text now there and the
+    /// link already covering exactly that range or the caret, if any.
+    pub fn link_target(&self) -> Option<(BlockId, std::ops::Range<usize>, String, Option<Link>)> {
+        let (start, end) = self.ordered_selection()?;
+        let paragraph = self.doc.paragraph(start.block)?;
+        if start.block == end.block && start.offset < end.offset {
+            let range = start.offset.min(paragraph.len())..end.offset.min(paragraph.len());
+            if range.start >= range.end {
+                return None;
+            }
+            let text = paragraph.text().get(range.clone())?.to_owned();
+            let existing = paragraph.links().iter().find(|l| l.range == range).cloned();
+            return Some((start.block, range, text, existing));
+        }
+        if start == end {
+            let l = paragraph.link_at(start.offset)?;
+            let text = paragraph.text().get(l.range.clone())?.to_owned();
+            return Some((start.block, l.range.clone(), text, Some(l.clone())));
+        }
+        None
+    }
+
+    /// Makes the link command's target (see [`link_target`](Self::link_target)) open `url`,
+    /// replacing any link that overlaps it; an empty address removes the link. One undo step.
+    pub fn set_link(&mut self, url: &str, title: &str) -> Result<ChangeSet, EditorError> {
+        let Some((block, range, _, _)) = self.link_target() else {
+            return Ok(ChangeSet::default());
+        };
+        self.replace_links(block, range, url.trim(), title)
+    }
+
+    /// Removes the link under the caret or over the selection. One undo step.
+    pub fn remove_link(&mut self) -> Result<ChangeSet, EditorError> {
+        self.set_link("", "")
+    }
+
+    /// Inserts `text` at the caret (replacing the selection) and makes it a link to `url`. One
+    /// undo step. Used by Insert > Link when nothing was selected.
+    pub fn insert_link(
+        &mut self,
+        text: &str,
+        url: &str,
+        title: &str,
+    ) -> Result<ChangeSet, EditorError> {
+        let url = url.trim();
+        if text.is_empty() || url.is_empty() {
+            return Ok(ChangeSet::default());
+        }
+        let (start, _) = self.ordered_selection().ok_or(EditorError::ReadOnly)?;
+        let mut changes = self.insert_text(text)?;
+        let range = start.offset..start.offset + text.len();
+        changes.merge(self.replace_links(start.block, range, url, title)?);
+        self.merge_last_undo_steps(2);
+        Ok(changes)
+    }
+
+    fn replace_links(
+        &mut self,
+        block: BlockId,
+        range: std::ops::Range<usize>,
+        url: &str,
+        title: &str,
+    ) -> Result<ChangeSet, EditorError> {
+        let Some(paragraph) = self.doc.paragraph(block) else {
+            return Ok(ChangeSet::default());
+        };
+        if paragraph.props.toc_target.is_some() {
+            return Err(EditorError::ReadOnly);
+        }
+        let mut links: Vec<Link> = paragraph
+            .links()
+            .iter()
+            .filter(|l| l.range.end <= range.start || l.range.start >= range.end)
+            .cloned()
+            .collect();
+        if !url.is_empty() {
+            links.push(Link::new(range, url).with_title(title));
+        }
+        let mut b = EditBuilder::default();
+        b.apply(&mut self.doc, Operation::SetLinks { block, links })?;
         self.commit(&mut b, EditKind::Other, Instant::now())?;
         Ok(b.dirty)
     }
