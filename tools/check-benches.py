@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Compares two criterion baselines and fails when a benchmark regresses.
-
-CI runs the same benches twice in one job (the base commit with `--save-baseline base`, the
-head with `--save-baseline head`) in one target directory, so both runs share a runner and
-only that runner's own noise remains. This script reads the two `estimates.json` files of
-every benchmark and reports the change in the mean.
-
-A regression must exceed both the percentage threshold and an absolute floor before it fails
-the job: on a shared runner a few dozen microseconds of noise in a 300 µs benchmark must not
-fail a pull request.
-
-Usage:
-    tools/check-benches.py [target/criterion] [--base base] [--head head]
-                           [--threshold 10] [--floor-us 50]
-"""
+# Compares two criterion baselines and fails when a benchmark regresses.
+#
+# CI runs the same benches twice in one job (the base commit with `--save-baseline base`, the
+# head with `--save-baseline head`) in one target directory, so both runs share a runner and
+# only that runner's own noise remains. This script reads the two `estimates.json` files of
+# every benchmark and reports the change in the mean.
+#
+# A regression must exceed both the percentage threshold and an absolute floor before it fails
+# the job: on a shared runner a few dozen microseconds of noise in a 300 us benchmark must not
+# fail a pull request.
+#
+# Usage:
+#     tools/check-benches.py [target/criterion] [--base base] [--head head]
+#                            [--threshold 10] [--floor-us 50]
 
 import argparse
 import json

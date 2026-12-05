@@ -19,6 +19,6 @@
 ## Notes
 
 - Builds are unsigned. Windows SmartScreen may warn on first run; on macOS, right-click the app and choose **Open**.
-- The new section starts a section with the same settings as the old one; changing those settings still happens in the Layout and Section panes. Deleting a section break by Backspace is not supported yet — Undo removes it.
+- The new section starts a section with the same settings as the old one; changing those settings still happens in the Layout and Section panes. Deleting a section break by Backspace is not supported yet; Undo removes it.
 - The name cache and the scroll-trace switch change no saved file or exported document. No document format changed incompatibly; files opened and saved by 0.6.1 still open.
 - The fling change was checked on Wayland with a trackpad; X11, macOS and Windows scrolling were not measured. Frame pacing and the cost of the name cache were not measured.

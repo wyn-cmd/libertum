@@ -3,7 +3,7 @@
 Status: **implemented** (2026-11-11) in `crates/libertum-native`. The app opens, saves and offers
 `.lbtd`, and the crash-recovery snapshot uses it. Differences from the sketch below: `view.json`
 carries the zoom as well as pageless; `document.json` is compact rather than pretty-printed (size,
-with determinism coming from ordering); and the manifest's `features` list is advisory — written
+with determinism coming from ordering); and the manifest's `features` list is advisory: written
 but not enforced on save, though unknown `extensions/` entries are kept. Two model changes were
 needed: serde derives (with `#[serde(default)]` where the type has a `Default`) and a
 `Document::from_parts` that rebuilds the indexes without reallocating ids. The container layout,
@@ -26,7 +26,7 @@ Libertum's model:
 
 On top of that, each writer regenerates parts it does not model (`styles.xml` wholesale,
 RTF font/colour tables), so a save can quietly change bytes the writer never edited. The
-importers are careful, but "no loss in the mapped features" is still the honest promise —
+importers are careful, but "no loss in the mapped features" is still the honest promise:
 the model is larger than the intersection of the three formats.
 
 A native format can store the model as it is, store **view state** the interchange formats
@@ -181,7 +181,7 @@ document's content; a build that does not understand a key ignores it.
 3. **Version gate.** `manifest.version` is a single integer; a newer major version refuses to
    open with "written by a newer Libertum" rather than guessing.
 4. **Determinism.** Entries in a fixed order, timestamps zeroed, JSON keys sorted, so the
-   same document saves to the same bytes — CI can hash a fixture (the Markdown crate already
+   same document saves to the same bytes, so CI can hash a fixture (the Markdown crate already
    relies on byte-identical round trips).
 
 ## Sizing and performance
@@ -217,7 +217,7 @@ and no data files, so `docs/third-party-licences.md` needs only the dependency n
 - **Model churn.** Every model change becomes a schema change. Mitigated by `#[serde(default)]`
   and the `extensions` map; a version bump is needed only for incompatible reshaping.
 - **File size versus ODT.** Acceptable for novels; worth measuring before claiming.
-- **Ecosystem pull.** A proprietary extension invites "can Word open it?" — the answer must
+- **Ecosystem pull.** A proprietary extension invites "can Word open it?"; the answer must
   be a clear no, with DOCX/ODT export one command away.
 
 ## Alternatives considered
@@ -240,7 +240,7 @@ Adopt it **as the canonical format** once Phase 8's polish lands, in this order:
 2. Make `.lbtd` the default for new documents; keep the current default (ODT) for users who
    turn it off, since the Settings window already offers a default format.
 3. Use `view.json` for pageless, zoom and inspector state.
-4. Leave DOCX, ODT, RTF and Markdown exactly as they are — import/export, with their loss
+4. Leave DOCX, ODT, RTF and Markdown exactly as they are: import/export, with their loss
    prompts.
 
 Do not start it before Phase 8: polish (context menus, find and replace, autosave) improves
