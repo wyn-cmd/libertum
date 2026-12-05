@@ -11,6 +11,7 @@ mod engine;
 mod geometry;
 mod paginate;
 pub mod script;
+mod slant;
 pub mod spike;
 
 pub use engine::{

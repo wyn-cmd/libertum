@@ -2,7 +2,18 @@
 
 Update this file at the end of every unit of work: what changed, what's verified, and what's next. Keep it short and current. History lives in `docs/decisions.md` (newest first) and `docs/spikes.md`.
 
-_Last updated: 2026-12-05 (release 0.7.0: hyperlinks, rich footnote bodies, rich clipboard)._
+_Last updated: 2026-12-05 (release 0.7.1: adaptive page sharpness and a caret that follows the text)._
+
+## Release 0.7.1 (2026-12-05): adaptive page sharpness, caret styling
+
+A patch release; per-section page setup remains the roadmap's next feature.
+
+- **Page sharpness:** `quality` governor in `libertum-app` picks 1, 2/3, 1/2 or 1/3 resolution for the ring of pages prepared around the view while scrolling, from the frame rate measured against the lower of the frame cap and the display refresh rate. Pages in view are always sharp. New Settings choice **Page sharpness while scrolling** (Auto / Always sharp); the settled tier is saved in `render_tier`; the performance pill shows the ring percentage. Lower tiers are stretched until the page scrolls in and its sharp strips replace them.
+- **Render queue:** `request_tiered` rasters ring pages at the tier and pages in view at full resolution; a fling renders only the pages in view, and reduced ring pages are sharpened when the worker is idle. Strip cache 160 MB to 200 MB, 15 pages kept either side.
+- **Caret:** bold text gets a heavier caret and italic text a caret leaning at the renderer's angle (the font's `post` italic angle via `libertum-layout/src/slant.rs`, or the synthetic skew), drawn one physical pixel row at a time; vertical text keeps a horizontal bar.
+- **Idle and tests:** an unfocused window redraws once a second (`iced_winit::frame_cap::set_background`), MCP tests use free ports, and the checklist scope popup is capped at 220 points.
+- Notes: `docs/RELEASE-0.7.1.md`.
+- Verified: `cargo test -p libertum-app` passes (588 passed, 2 ignored), the `libertum-layout` tests pass, `cargo fmt --all --check` is clean, and clippy with `--workspace --all-targets --all-features -- -D warnings` is clean. Not checked: adaptive sharpness, the background frame cap and the slanted caret on a real desktop on each platform.
 
 ## Release 0.7.0 (2026-12-05): hyperlinks, rich footnotes, rich clipboard
 

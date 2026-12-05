@@ -514,7 +514,15 @@ impl McpService {
     pub fn start() -> Result<Self, libertum_mcp::ServerError> {
         let (host, receiver): (Arc<ChannelHost>, _) =
             libertum_mcp::channel(ANSWER_TIMEOUT, EDIT_TIMEOUT);
-        let server = match RunningServer::start(host.clone(), libertum_mcp::DEFAULT_PORT) {
+        // Tests run in parallel, and each starts its own server: on the one default port they would
+        // take it from each other, so a test that closed its server and checked the port was
+        // closed could find another test's server on it. Each test gets its own free port.
+        let first_port = if cfg!(test) {
+            0
+        } else {
+            libertum_mcp::DEFAULT_PORT
+        };
+        let server = match RunningServer::start(host.clone(), first_port) {
             Ok(server) => server,
             Err(libertum_mcp::ServerError::Bind(error)) => {
                 tracing::info!(%error, "the default MCP port is busy; using a free one");

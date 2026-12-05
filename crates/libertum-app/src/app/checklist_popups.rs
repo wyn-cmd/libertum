@@ -130,7 +130,10 @@ impl App {
                     move |_| Message::ChecklistScopeToggle(index),
                 ));
             }
-            body = body.push(scrollable(list).height(Length::Shrink).spacing(4));
+            // Cap the list so a long story scrolls instead of pushing the buttons off-screen.
+            body = body.push(
+                container(scrollable(list).height(Length::Shrink).spacing(4)).max_height(220),
+            );
             body = body.push(checkbox_row(
                 t,
                 s::SCOPE_ONWARD,

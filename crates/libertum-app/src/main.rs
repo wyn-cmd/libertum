@@ -25,6 +25,7 @@ mod pagetheme;
 mod palm;
 mod perf;
 mod power;
+mod quality;
 mod recovery;
 mod script;
 

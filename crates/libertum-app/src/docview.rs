@@ -64,8 +64,8 @@ const PLAN_MARGIN: usize = 128;
 /// Pages either side of the ones the view asks for whose strips stay cached once it moves
 /// on, so scrolling back a screenful or two is instant. Strips further away are released the
 /// moment the visible pages change: they are re-rendered if the reader returns, which a
-/// 160 MB cache of long-passed pages never made cheaper.
-const KEEP_PAGES: usize = 10;
+/// 200 MB cache of long-passed pages never made cheaper.
+const KEEP_PAGES: usize = 15;
 /// The previous plan at the same scale (the page as it was before an edit) stands in for the
 /// current one when at least this much of the page is cached; below it, any other plan that
 /// covers more is used instead.
@@ -82,12 +82,12 @@ pub const PIN_CHAPTERS: usize = 30;
 /// The scale of a pinned chapter page against the sharp one (four ninths of the pixels).
 const PIN_FACTOR: f32 = 2.0 / 3.0;
 /// Pinned strips are only exempt from eviction while they total no more than this, so a very
-/// large screen cannot let them crowd out the pages being read. The strip cache holds 160 MB,
-/// so this leaves at least 32 MB for the pages around the view.
+/// large screen cannot let them crowd out the pages being read. The strip cache holds 200 MB,
+/// so this leaves at least 72 MB for the pages around the view.
 const PIN_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// Cap on cached strip bitmaps (bytes of RGBA). A 600 MB working-set ceiling
 /// (2026-11-09); this leaves room for the layout caches and iced's GPU atlas.
-const HANDLE_CACHE_BYTES: usize = 160 * 1024 * 1024;
+const HANDLE_CACHE_BYTES: usize = 200 * 1024 * 1024;
 /// iced_wgpu uploads an image synchronously (in the frame that draws it) only when it is
 /// smaller than this (`MAX_SYNC_SIZE` in `iced_wgpu::image::cache`, 0.14).
 const SYNC_UPLOAD_BYTES: u32 = 2 * 1024 * 1024;
@@ -767,6 +767,12 @@ struct Queue {
     /// rendered while a fast scroll holds the sharp pages back, and after them otherwise.
     preview: Vec<usize>,
     preview_scale: f32,
+    /// The pages in view at the last request. Ring pages (the others in `wanted`) wait while a
+    /// fast scroll runs.
+    visible: std::ops::Range<usize>,
+    /// Ring pages that were rastered small (a lower tier) and get their sharp render when
+    /// nothing else is waiting: (page, sharp scale), most urgent first.
+    idle: Vec<(usize, f32)>,
     /// Pinned pages still to render: the document's ends sharp, then chapter pages small.
     /// The last thing the worker does, and never during a fast scroll.
     pins: Vec<(usize, f32)>,
@@ -779,13 +785,28 @@ struct Queue {
 
 /// What the render worker takes next. Sharp pages come first, unless `hold_sharp` (a fast
 /// scroll: they would be passed before they were looked at, so the CPU goes to previews).
-fn next_job(q: &mut Queue, hold_sharp: bool) -> Option<(usize, f32)> {
+///
+/// While `fast` (a fling) the pages around the view are not rastered either: only the pages in
+/// view are, and the ring catches up a moment after the scroll slows.
+fn next_job(q: &mut Queue, hold_sharp: bool, fast: bool) -> Option<(usize, f32)> {
     if !hold_sharp && !q.wanted.is_empty() {
-        return Some(q.wanted.remove(0));
+        let at = if fast {
+            q.wanted
+                .iter()
+                .position(|(page, _)| q.visible.contains(page))
+        } else {
+            Some(0)
+        };
+        if let Some(at) = at {
+            return Some(q.wanted.remove(at));
+        }
     }
     if !q.preview.is_empty() {
         let page = q.preview.remove(0);
         return Some((page, q.preview_scale));
+    }
+    if !fast && !q.idle.is_empty() {
+        return Some(q.idle.remove(0));
     }
     if !hold_sharp && !q.pins.is_empty() {
         return Some(q.pins.remove(0));
@@ -1032,7 +1053,22 @@ impl PageSource {
     /// it is heading for, and it would be wasted work if the page is not looked at again.
     /// Pages in the new request are never dropped, and at equal distance the page ahead is
     /// rendered before the page behind.
+    #[cfg(test)]
     pub fn request(&self, pages: &[usize], scale: f32) {
+        self.request_tiered(pages, scale, 0..usize::MAX, scale);
+    }
+
+    /// Like [`PageSource::request`], but pages outside `visible` (the ring rendered ahead and
+    /// behind the view) are rastered at `ring_scale`, normally lower than `scale`: they are
+    /// stretched until the page scrolls in and its sharp strips replace them. Pages in view are
+    /// always requested at `scale`.
+    pub fn request_tiered(
+        &self,
+        pages: &[usize],
+        scale: f32,
+        visible: std::ops::Range<usize>,
+        ring_scale: f32,
+    ) {
         if pages.is_empty() {
             return;
         }
@@ -1069,8 +1105,21 @@ impl PageSource {
         let mut wanted: Vec<(usize, f32)> = pages
             .iter()
             .copied()
-            .filter(|&p| self.pages.hash(p).is_some() && !self.has_exact(p, scale))
-            .map(|p| (p, scale))
+            .filter_map(|p| {
+                let wanted_scale = if visible.contains(&p) {
+                    scale
+                } else {
+                    ring_scale
+                };
+                // A ring page already sharp (scrolled past, say) needs no reduced copy.
+                let done = self.has_exact(p, wanted_scale)
+                    || (wanted_scale != scale && self.has_exact(p, scale));
+                // With previews on, a ring page's reduced copy is its preview: rastering both
+                // would do the same job twice. Its sharp render comes at idle (`idle` below).
+                let preview_covers = wanted_scale != scale && preview_scale(scale).is_some();
+                (self.pages.hash(p).is_some() && !done && !preview_covers)
+                    .then_some((p, wanted_scale))
+            })
             .collect();
         if dir != 0 {
             let behind_centre = |p: usize| (dir > 0 && p < centre) || (dir < 0 && p > centre);
@@ -1096,11 +1145,28 @@ impl PageSource {
                 previews.sort_by_key(|&p| (p.abs_diff(centre), behind(p)));
             }
         }
+        // Ring pages rastered small get their sharp render once the worker is free.
+        let mut idle: Vec<(usize, f32)> = Vec::new();
+        if ring_scale != scale {
+            idle = pages
+                .iter()
+                .copied()
+                .filter(|p| {
+                    !visible.contains(p)
+                        && self.pages.hash(*p).is_some()
+                        && !self.has_exact(*p, scale)
+                })
+                .map(|p| (p, scale))
+                .collect();
+        }
+        let idle_changed = q.idle != idle;
+        q.idle = idle;
+        q.visible = visible.clone();
         let previews_changed = q.preview != previews;
         q.preview = previews;
         q.preview_scale = preview_at.unwrap_or(0.0);
         if q.wanted == wanted {
-            if previews_changed || pins_changed {
+            if previews_changed || pins_changed || idle_changed {
                 self.queue.wake.notify_one();
             }
             return;
@@ -1118,7 +1184,7 @@ impl PageSource {
             if merged.len() >= PENDING_MAX {
                 break;
             }
-            if s == scale
+            if (s == scale || s == ring_scale)
                 && (lo..=hi).contains(&page)
                 && !behind(page)
                 && !merged.iter().any(|&(p, _)| p == page)
@@ -2141,6 +2207,28 @@ impl DocView {
             .map(|rect| caret_on_sheet(&layout, rect))
     }
 
+    /// How the caret should look: leaning like italic text and heavier like bold text, as the
+    /// text typed at the caret will be (the toolbar's bold and italic state, pending toggles
+    /// included).
+    pub fn caret_style(&self) -> crate::canvas::CaretStyle {
+        let summary = self.editor.char_summary();
+        let bold = summary.is_bold() == Some(true);
+        let slant_deg = if summary.italic == Some(true) {
+            let caret = self.editor.caret();
+            let layout = self.layout.read().unwrap_or_else(|e| e.into_inner());
+            self.editor
+                .document()
+                .index_of(caret.block)
+                .and_then(|index| layout.caret_slant(index, caret.offset))
+                // Italic is chosen but the text before the caret is upright: the new text will
+                // be slanted at the synthetic angle, unless its font has an italic face.
+                .unwrap_or(crate::canvas::FALLBACK_SLANT_DEG)
+        } else {
+            0.0
+        };
+        crate::canvas::CaretStyle { bold, slant_deg }
+    }
+
     /// A thin bar at a text position, in page coordinates: where compare mode marks removed
     /// text.
     pub fn position_rect(&self, block: BlockId, offset: usize) -> Option<CaretRect> {
@@ -2573,18 +2661,21 @@ fn spawn_render_worker(
                         // During a fast scroll the sharp pages wait: the view passes most of
                         // them before they are seen, and the previews cover the gap. They
                         // are taken a moment after the scroll slows, so no wake is needed.
+                        let fast = pace.fast_for();
                         let hold = if q.preview_scale > 0.0 {
-                            pace.fast_for()
+                            fast
                         } else {
                             Duration::ZERO
                         };
-                        if let Some(job) = next_job(&mut q, !hold.is_zero()) {
+                        if let Some(job) = next_job(&mut q, !hold.is_zero(), !fast.is_zero()) {
                             break job;
                         }
-                        q = if !hold.is_zero() && !(q.wanted.is_empty() && q.pins.is_empty()) {
+                        q = if !fast.is_zero()
+                            && !(q.wanted.is_empty() && q.pins.is_empty() && q.idle.is_empty())
+                        {
                             queue
                                 .wake
-                                .wait_timeout(q, hold)
+                                .wait_timeout(q, fast)
                                 .unwrap_or_else(|e| e.into_inner())
                                 .0
                         } else {
@@ -2627,6 +2718,13 @@ fn spawn_render_worker(
                     }
                 }
                 if rendered > 0 {
+                    tracing::debug!(
+                        page,
+                        scale,
+                        strips = rendered,
+                        ms = started.elapsed().as_secs_f64() * 1000.0,
+                        "raster"
+                    );
                     perf::render_done(started.elapsed());
                     perf::event("raster", started.elapsed().as_secs_f64() * 1000.0, || {
                         format!("{rendered} page(s)")
@@ -3696,9 +3794,9 @@ mod tests {
         q.wanted = vec![(200, 1.0)];
         // Previews depend on a setting shared by all tests: leave them out of this one.
         q.preview.clear();
-        assert_eq!(next_job(&mut q, false), Some((200, 1.0)));
-        assert_eq!(next_job(&mut q, true), None, "held back by a fling");
-        assert_eq!(next_job(&mut q, false), Some((0, 1.0)));
+        assert_eq!(next_job(&mut q, false, false), Some((200, 1.0)));
+        assert_eq!(next_job(&mut q, true, true), None, "held back by a fling");
+        assert_eq!(next_job(&mut q, false, false), Some((0, 1.0)));
         drop(q);
         let cache = lock(&source.cache);
         assert!(cache.pinned.contains(&(50, low.to_bits())));
@@ -3812,16 +3910,16 @@ mod tests {
             ..Queue::default()
         };
         // Held back (a fling): previews, then nothing, with the sharp pages left in place.
-        assert_eq!(next_job(&mut q, true), Some((5, 0.5)));
-        assert_eq!(next_job(&mut q, true), Some((6, 0.5)));
-        assert_eq!(next_job(&mut q, true), None);
+        assert_eq!(next_job(&mut q, true, true), Some((5, 0.5)));
+        assert_eq!(next_job(&mut q, true, true), Some((6, 0.5)));
+        assert_eq!(next_job(&mut q, true, true), None);
         assert_eq!(q.wanted.len(), 2);
         // Not held: sharp first, previews with the idle time after.
         q.preview = vec![7];
-        assert_eq!(next_job(&mut q, false), Some((5, 1.0)));
-        assert_eq!(next_job(&mut q, false), Some((6, 1.0)));
-        assert_eq!(next_job(&mut q, false), Some((7, 0.5)));
-        assert_eq!(next_job(&mut q, false), None);
+        assert_eq!(next_job(&mut q, false, false), Some((5, 1.0)));
+        assert_eq!(next_job(&mut q, false, false), Some((6, 1.0)));
+        assert_eq!(next_job(&mut q, false, false), Some((7, 0.5)));
+        assert_eq!(next_job(&mut q, false, false), None);
     }
 
     #[test]
@@ -4009,5 +4107,71 @@ mod typing_probe {
                  page map complete again p50 {settle_p50:.1} ms max {settle_max:.1} ms"
             );
         }
+    }
+
+    #[test]
+    fn a_fling_holds_the_ring_but_not_the_pages_in_view() {
+        let mut q = Queue {
+            wanted: vec![(11, 1.0), (10, 1.0), (12, 1.0), (9, 0.5)],
+            visible: 11..12,
+            ..Queue::default()
+        };
+        // Fast: the one page in view first, then nothing until the fling slows.
+        assert_eq!(next_job(&mut q, false, true), Some((11, 1.0)));
+        assert_eq!(next_job(&mut q, false, true), None);
+        // Slow again: the ring follows, in order.
+        assert_eq!(next_job(&mut q, false, false), Some((10, 1.0)));
+    }
+
+    #[test]
+    fn small_ring_pages_are_sharpened_last_and_never_during_a_fling() {
+        let mut q = Queue {
+            wanted: vec![(5, 1.0)],
+            idle: vec![(4, 1.0)],
+            pins: vec![(0, 1.0)],
+            visible: 5..6,
+            ..Queue::default()
+        };
+        assert_eq!(next_job(&mut q, false, false), Some((5, 1.0)));
+        assert_eq!(
+            next_job(&mut q, false, true),
+            Some((0, 1.0)),
+            "pins are not held here"
+        );
+        let mut q = Queue {
+            idle: vec![(4, 1.0)],
+            ..Queue::default()
+        };
+        assert_eq!(next_job(&mut q, false, true), None);
+        assert_eq!(next_job(&mut q, false, false), Some((4, 1.0)));
+    }
+
+    #[test]
+    fn the_caret_follows_bold_and_italic_typing() {
+        let document = Document::from_paragraphs(vec![libertum_model::Paragraph::new(
+            libertum_model::BlockId(1),
+            "Some words to type after.",
+        )]);
+        let (mut view, _rx) = DocView::open(document);
+        view.paginate_everything();
+        view.move_caret(|ed| ed.move_doc_end(false));
+        let plain = view.caret_style();
+        assert!(
+            !plain.bold && plain.slant_deg == 0.0,
+            "plain text: {plain:?}"
+        );
+        view.edit(|ed| ed.toggle_bold()).expect("bold");
+        assert!(view.caret_style().bold);
+        view.edit(|ed| ed.toggle_bold()).expect("bold off");
+        view.edit(|ed| ed.toggle_italic()).expect("italic");
+        let italic = view.caret_style();
+        assert!(!italic.bold);
+        assert!(
+            (5.0..=30.0).contains(&italic.slant_deg),
+            "a lean in a sensible range: {italic:?}"
+        );
+        view.edit(|ed| ed.toggle_bold()).expect("bold on");
+        let both = view.caret_style();
+        assert!(both.bold && both.slant_deg > 0.0, "both: {both:?}");
     }
 }

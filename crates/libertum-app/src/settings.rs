@@ -96,6 +96,18 @@ impl FrameCap {
     }
 }
 
+/// How sharp the pages around the one being read are while scrolling (the pages in view are
+/// always sharp). See `quality`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageQuality {
+    /// Lower their resolution when the frame rate falls short of the limit.
+    #[default]
+    Auto,
+    /// Always full resolution.
+    Sharp,
+}
+
 /// A version the writer asked not to be told about. `until` is `None` for "skip this
 /// version", or a Unix time after which the prompt may appear again.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -139,6 +151,11 @@ pub struct Settings {
     pub page_previews: bool,
     /// Ceiling on the redraw rate (graphics power while scrolling and typing).
     pub frame_cap: FrameCap,
+    /// The page sharpness tier the frame-rate sampler settled on (see `quality`): 0 full, then
+    /// 2/3, 1/2 and 1/3 resolution. `None` until the first calibration has finished.
+    pub render_tier: Option<u8>,
+    /// Whether the pages around the view may be rastered below full resolution.
+    pub page_quality: PageQuality,
     /// How pages look on screen (view only; see [`PageTheme`]).
     pub page_theme: PageTheme,
     pub autosave_secs: u32,
@@ -423,6 +440,8 @@ impl Default for Settings {
             antialiasing: true,
             page_previews: false,
             frame_cap: FrameCap::Unlimited,
+            render_tier: None,
+            page_quality: PageQuality::Auto,
             page_theme: PageTheme::Document,
             autosave_secs: 60,
             recent_files: Vec::new(),
@@ -680,6 +699,8 @@ mod tests {
             antialiasing: false,
             page_previews: true,
             frame_cap: FrameCap::Fps60,
+            render_tier: Some(2),
+            page_quality: PageQuality::Sharp,
             page_theme: PageTheme::Dark,
             autosave_secs: 30,
             recent_files: vec![PathBuf::from("a.odt"), PathBuf::from("b.docx")],

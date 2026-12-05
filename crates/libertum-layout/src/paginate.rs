@@ -2543,6 +2543,32 @@ impl LayoutState {
         })
     }
 
+    /// How far text at the caret leans to the right, in degrees, for a caret that follows italic
+    /// text. It is the angle the renderer draws the text at: the synthetic slant when the font
+    /// has no italic face, else the slant the italic face declares. `None` when the character
+    /// before the caret (or after it, at the start of a paragraph) is upright.
+    pub fn caret_slant(&self, para: usize, byte_offset: usize) -> Option<f32> {
+        let pl = self.paragraph_layout(para)?;
+        let probe = byte_offset.saturating_sub(1);
+        for line in pl.layout.lines() {
+            for item in line.items() {
+                let parley::PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let run = run.run();
+                if !run.text_range().contains(&probe) {
+                    continue;
+                }
+                if let Some(degrees) = run.synthesis().skew() {
+                    return Some(degrees);
+                }
+                let font = run.font();
+                return crate::slant::italic_angle(font.data.data(), font.index);
+            }
+        }
+        None
+    }
+
     /// The whole line box holding byte `byte_offset` of paragraph `para`, in page
     /// coordinates: as tall as the line with its leading, unlike [`caret_rect`](Self::caret_rect),
     /// which is only as tall as the text. Moving up or down steps by this box, so the step

@@ -39,7 +39,8 @@ use crate::mcp;
 use crate::perf;
 use crate::recovery;
 use crate::settings::{
-    DefaultFormat, FrameCap, PageTheme, Settings, ThemePreference, UnitsPreference, UpdateMute,
+    DefaultFormat, FrameCap, PageQuality, PageTheme, Settings, ThemePreference, UnitsPreference,
+    UpdateMute,
 };
 use crate::shortcuts::{self, Shortcut};
 use crate::spell;
@@ -869,6 +870,7 @@ pub enum Message {
     SetAntialiasing(bool),
     SetPagePreviews(bool),
     SetFrameCap(FrameCap),
+    SetPageQuality(PageQuality),
     SetPageTheme(PageTheme),
     /// Automatic update checks on or off (Settings).
     SetCheckForUpdates(bool),
@@ -1737,6 +1739,8 @@ pub struct App {
     tag_category: TagCategory,
     /// The frame-rate counter behind the performance overlay.
     fps: crate::fps::FrameCounter,
+    /// Picks how sharp pages are rastered from the frame rate while scrolling.
+    quality: crate::quality::Governor,
     /// The right-click menu, if one is open.
     context_menu: Option<ContextMenuState>,
     /// Distance a mouse wheel has asked for that the view has not travelled yet, physical
@@ -1778,6 +1782,7 @@ impl App {
     }
 
     fn with_doc(settings: Settings, settings_path: Option<PathBuf>, doc: Option<DocView>) -> Self {
+        let saved_tier = settings.render_tier.map(crate::quality::Tier::from_index);
         let mut state = AppState {
             sidebar_visible: !settings.sidebar_collapsed,
             sidebar_width: settings.clamped_sidebar_width(),
@@ -1924,6 +1929,7 @@ impl App {
             escape_presses: (0, Instant::now()),
             stitch_sources: Vec::new(),
             fps: crate::fps::FrameCounter::default(),
+            quality: crate::quality::Governor::new(saved_tier),
             context_menu: None,
         };
         // The dictionary loads in the background now, not on the first check.
@@ -2111,6 +2117,11 @@ impl App {
         crate::docview::set_antialias(settings.antialiasing);
         crate::docview::set_previews(settings.page_previews);
         iced_winit::frame_cap::set_max_fps(settings.frame_cap.max_fps());
+        crate::quality::set_tier(
+            settings
+                .render_tier
+                .map_or_else(Default::default, crate::quality::Tier::from_index),
+        );
         crate::docview::set_page_theme(settings.page_theme);
         // macOS ignores Iced's window icon and this build has no .app bundle: the Dock icon
         // is set here, once the event loop exists (see src/macos_icon.rs).
@@ -3330,6 +3341,45 @@ impl App {
         Some(words)
     }
 
+    /// Feeds a frame drawn during a scroll to the page-sharpness governor, and applies and saves
+    /// the tier it settles on. Frames from other animations, an unfocused window or a document
+    /// still paginating (which competes for the CPU) are not samples.
+    fn sample_quality(&mut self, now: Instant) {
+        let scrolling = self.scroll_pending != (0.0, 0.0)
+            || self.fling != (0.0, 0.0)
+            || self.trackpad_active(now)
+            || self.autoscroll.as_ref().is_some_and(AutoScroll::active);
+        let ready = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| doc.source.pages.is_complete());
+        if self.settings.page_quality == PageQuality::Sharp {
+            return;
+        }
+        if !scrolling || !ready || !self.window_focused || self.state.sidebar_animating() {
+            self.quality.pause();
+            return;
+        }
+        // The lower of the frame cap and the display's refresh rate, when either is known.
+        let limit = [
+            self.settings.frame_cap.max_fps().map(|fps| fps as f32),
+            iced_winit::frame_cap::display_fps(),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f32::min);
+        let Some(update) = self.quality.frame(now, limit) else {
+            return;
+        };
+        crate::quality::set_tier(update.tier);
+        let saved = update.calibrated.then(|| update.tier.index());
+        if saved != self.settings.render_tier {
+            self.settings.render_tier = saved;
+            self.save_settings();
+        }
+        self.refresh_view();
+    }
+
     fn refresh_view(&mut self) {
         if self.doc.is_none() {
             return;
@@ -3381,7 +3431,20 @@ impl App {
         let mut wanted: Vec<usize> = (first..last).collect();
         wanted.sort_by_key(|&p| (p as isize - current as isize).unsigned_abs());
         if let Some(doc) = &self.doc {
-            perf::timed("refresh.request", || doc.source.request(&wanted, m.scale));
+            // Pages in view are always sharp; only the ring around them is rastered at the
+            // governor's tier.
+            perf::timed("refresh.request", || {
+                doc.source.request_tiered(
+                    &wanted,
+                    m.scale,
+                    visible.clone(),
+                    if self.settings.page_quality == PageQuality::Sharp {
+                        m.scale
+                    } else {
+                        crate::quality::raster_scale(m.scale)
+                    },
+                )
+            });
         }
     }
 
@@ -6468,10 +6531,24 @@ impl App {
                 self.thumb_cache.clear();
                 self.save_settings();
             }
+            Message::SetPageQuality(quality) => {
+                self.settings.page_quality = quality;
+                // Always sharp means no lowered tier; Auto starts its search again.
+                self.quality.reset();
+                crate::quality::set_tier(self.quality.tier());
+                self.settings.render_tier = None;
+                self.save_settings();
+                self.refresh_view();
+            }
             Message::SetFrameCap(cap) => {
                 self.settings.frame_cap = cap;
                 iced_winit::frame_cap::set_max_fps(cap.max_fps());
+                // A new limit is a new target: look for the sharpest tier that holds it.
+                self.quality.reset();
+                crate::quality::set_tier(self.quality.tier());
+                self.settings.render_tier = None;
                 self.save_settings();
+                self.refresh_view();
             }
             Message::SetSpellcheck(on) => {
                 self.settings.spellcheck = on;
@@ -7401,6 +7478,11 @@ impl App {
             Message::BlinkTick(now) => self.on_blink_tick(now),
             Message::WindowFocus(focused) => {
                 self.window_focused = focused;
+                // Out of focus the window idles at one frame a second.
+                // (Not in the scripted autoscroll and benchmark runs, which are measured unattended.)
+                iced_winit::frame_cap::set_background(
+                    !focused && self.bench.is_none() && self.autoscroll.is_none(),
+                );
                 if focused {
                     // Back in front: a solid caret that blinks for the usual few seconds.
                     self.caret_on = true;
@@ -7414,6 +7496,7 @@ impl App {
                 if self.bench.is_some() {
                     return self.bench_frame(now);
                 }
+                self.sample_quality(now);
                 perf::timed("frame.tick_sidebar", || self.state.tick_sidebar(now));
                 perf::timed("frame.coast", || self.coast(now));
                 return perf::timed("frame.autoscroll", || self.autoscroll_frame(now));
@@ -9104,6 +9187,7 @@ impl App {
                 ),
                 caret: doc.caret_rect().filter(|_| self.caret_on),
                 ime_enabled: self.canvas_focused && self.state.editing.is_none(),
+                caret_style: doc.caret_style(),
                 ime_caret: doc.caret_rect(),
                 vertical_text: doc.is_vertical(),
                 composition_vertical: doc.is_vertical() && !doc.caret_in_upright_cell(),
@@ -9135,7 +9219,7 @@ impl App {
             canvas_stack = canvas_stack.push(self.word_count_pill(t));
         }
         if self.settings.show_performance {
-            canvas_stack = canvas_stack.push(self.fps_pill(t));
+            canvas_stack = canvas_stack.push(self.fps_pill());
         }
         if self.bench.is_some() {
             canvas_stack = canvas_stack.push(self.bench_progress_layer(t));
@@ -10023,6 +10107,20 @@ impl App {
             controls::caption(t, s::SETTINGS_FRAME_CAP_HINT),
         ]
         .spacing(6);
+        let page_quality = column![
+            segmented::select(
+                t,
+                Look::Raised,
+                &[
+                    (PageQuality::Auto, Content::Label(s::PAGE_QUALITY_AUTO)),
+                    (PageQuality::Sharp, Content::Label(s::PAGE_QUALITY_SHARP)),
+                ],
+                Some(self.settings.page_quality),
+                Message::SetPageQuality,
+            ),
+            controls::caption(t, s::SETTINGS_PAGE_QUALITY_HINT),
+        ]
+        .spacing(6);
         let page_theme = column![
             segmented::select(
                 t,
@@ -10085,6 +10183,7 @@ impl App {
             labelled(t, s::SETTINGS_UNITS, units),
             labelled(t, s::SETTINGS_PAGE_THEME, page_theme.into()),
             labelled(t, s::SETTINGS_FRAME_CAP, frame_cap.into()),
+            labelled(t, s::SETTINGS_PAGE_QUALITY, page_quality.into()),
             labelled(
                 t,
                 s::SETTINGS_CHAPTERS,
@@ -11656,16 +11755,25 @@ impl App {
     /// The floating "Page 1 of 506 · 288,323 words" pill at the bottom centre of the canvas.
     /// The frame-rate and frame-time pill in the top-right corner of the canvas (Settings >
     /// Show performance). It only appears while the setting is on.
-    fn fps_pill(&self, t: Tokens) -> Element<'_, Message> {
-        let label = self
+    fn fps_pill(&self) -> Element<'_, Message> {
+        let mut label = self
             .fps
             .label()
             .unwrap_or_else(|| s::PERFORMANCE_MEASURING.to_owned());
+        // The colour says how sharp the pages around the view are rastered; the figure repeats
+        // it for anyone who cannot tell the colours apart.
+        let tier = if self.settings.page_quality == PageQuality::Sharp {
+            crate::quality::Tier::Full
+        } else {
+            self.quality.tier()
+        };
+        label.push_str(&format!(" · ring {}%", tier.percent()));
+        let (fill, ink) = tier_pill_colours(tier);
         container(
-            container(text(label).size(11).color(t.pill_text))
+            container(text(label).size(11).color(ink))
                 .padding([3, 9])
                 .style(move |_| container::Style {
-                    background: Some(t.pill.into()),
+                    background: Some(fill.into()),
                     border: border::rounded(999),
                     ..container::Style::default()
                 }),
@@ -11707,6 +11815,20 @@ impl App {
         .align_x(Center)
         .align_bottom(Length::Fill)
         .into()
+    }
+}
+
+/// The performance pill's fill and text for a page-sharpness tier: green at full resolution,
+/// then yellow, orange and red as it drops.
+fn tier_pill_colours(tier: crate::quality::Tier) -> (iced::Color, iced::Color) {
+    use crate::quality::Tier;
+    use iced::Color;
+    let dark = Color::from_rgb8(0x1C, 0x1C, 0x1E);
+    match tier {
+        Tier::Full => (Color::from_rgb8(0x34, 0xC7, 0x59), dark),
+        Tier::TwoThirds => (Color::from_rgb8(0xFF, 0xCC, 0x00), dark),
+        Tier::Half => (Color::from_rgb8(0xFF, 0x95, 0x00), dark),
+        Tier::Third => (Color::from_rgb8(0xFF, 0x3B, 0x30), Color::WHITE),
     }
 }
 
