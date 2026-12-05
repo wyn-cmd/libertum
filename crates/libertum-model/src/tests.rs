@@ -1473,3 +1473,65 @@ fn ruby_ranges_are_normalised_and_undone() {
     doc.apply(inverse).expect("undo");
     assert!(doc.paragraph_at(0).unwrap().ruby().is_empty());
 }
+
+// ---------------------------------------------------------------- hyperlinks
+
+#[test]
+fn links_follow_edits_to_their_paragraph() {
+    let mut p = Paragraph::new(BlockId(1), "see the site now");
+    p.set_links(vec![Link::new(8..12, "https://example.org")]);
+    // Typing before the link moves it; typing at either edge stays outside it.
+    p.insert_text(0, ">> ");
+    assert_eq!(p.links()[0].range, 11..15);
+    p.insert_text(11, "[");
+    assert_eq!(p.links()[0].range, 12..16);
+    p.insert_text(16, "]");
+    assert_eq!(p.links()[0].range, 12..16);
+    // Typing inside grows it.
+    p.insert_text(14, "XX");
+    assert_eq!(p.links()[0].range, 12..18);
+    assert_eq!(
+        p.link_at(12).map(|l| l.url.as_str()),
+        Some("https://example.org")
+    );
+    assert!(p.link_at(11).is_none());
+    // Deleting all of it removes it; deleting part shrinks it.
+    p.delete_range(13..15);
+    assert_eq!(p.links()[0].range, 12..16);
+    let len = p.len();
+    p.delete_range(0..len);
+    assert!(p.links().is_empty());
+}
+
+#[test]
+fn a_split_keeps_a_link_on_both_sides_and_a_join_heals_it() {
+    let mut p = Paragraph::new(BlockId(1), "abcdefgh");
+    p.set_links(vec![Link::new(2..6, "https://example.org").with_title("t")]);
+    let tail = p.split_off(4, BlockId(2), None);
+    assert_eq!(p.links()[0].range, 2..4);
+    assert_eq!(tail.links()[0].range, 0..2);
+    assert_eq!(tail.links()[0].title, "t");
+    p.append(tail);
+    assert_eq!(p.links().len(), 1);
+    assert_eq!(p.links()[0].range, 2..6);
+}
+
+#[test]
+fn link_ranges_are_normalised_and_undone() {
+    let mut doc = doc_with(&["héllo wörld"]);
+    let block = para_id(&doc, 0);
+    let links = vec![
+        Link::new(0..400, "https://a.example"),
+        Link::new(3..3, "https://empty.example"),
+        Link::new(1..2, "   "),
+    ];
+    let old = doc
+        .apply(Operation::SetLinks { block, links })
+        .expect("set links");
+    let stored = doc.paragraph(block).unwrap().links().to_vec();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].range, 0..doc.paragraph(block).unwrap().len());
+    // The inverse restores the old (empty) list.
+    doc.apply(old).expect("undo");
+    assert!(doc.paragraph(block).unwrap().links().is_empty());
+}

@@ -779,6 +779,7 @@ fn a_typed_line_spacing_is_applied_when_the_writer_clicks_elsewhere() {
         y_pt: 100.0,
         extend: false,
         clicks: 1,
+        command: false,
     });
     for next in [
         click_page,

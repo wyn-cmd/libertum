@@ -8,12 +8,12 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use libertum_model::{
-    Align, Block, CharFormat, Document, InlineImage, ListStyle, Media, Paragraph, Table, TableCell,
-    VerticalAlign,
+    Align, Block, CharFormat, Document, InlineImage, Link, ListStyle, Media, Paragraph, Table,
+    TableCell, VerticalAlign,
 };
 
 use crate::MarkdownAsset;
-use crate::parse::{CodeMeta, Conventions, Hints, LinkSpan};
+use crate::parse::{CodeMeta, Conventions, Hints};
 
 /// A hash of the model content of a group of blocks, including every paragraph version.
 ///
@@ -295,7 +295,7 @@ impl Writer<'_> {
     fn inline(&mut self, paragraph: &Paragraph) -> String {
         let text = paragraph.text();
         let length = text.len();
-        let links = current_links(self.hints, paragraph);
+        let links = paragraph.links();
         let images = paragraph.images();
 
         let mut cuts: Vec<usize> = vec![0, length];
@@ -303,7 +303,7 @@ impl Writer<'_> {
             cuts.push(run.range.start.min(length));
             cuts.push(run.range.end.min(length));
         }
-        for link in &links {
+        for link in links {
             cuts.push(link.range.start.min(length));
             cuts.push(link.range.end.min(length));
         }
@@ -316,7 +316,7 @@ impl Writer<'_> {
 
         let mut out = String::with_capacity(length + 8);
         let mut next_image = 0usize;
-        let mut open: Option<&LinkSpan> = None;
+        let mut open: Option<&Link> = None;
         let mut skip_until = 0usize;
         for (index, &position) in cuts.iter().enumerate() {
             if let Some(link) = open
@@ -542,56 +542,6 @@ fn quote_depth(paragraph: &Paragraph) -> usize {
     }
 }
 
-/// The links of a paragraph, carried over its edits. The spans were recorded against the text
-/// as it was opened; the unchanged start and end of the text anchor them, so a link survives
-/// typing inside it or elsewhere in the paragraph, and goes when its text is deleted.
-fn current_links(hints: &Hints, paragraph: &Paragraph) -> Vec<LinkSpan> {
-    let Some(saved) = hints.links.get(&paragraph.id) else {
-        return Vec::new();
-    };
-    let now = paragraph.text();
-    let old = saved.text.as_str();
-    if now == old {
-        return saved.spans.clone();
-    }
-    let prefix = common_prefix(old, now);
-    let suffix = common_suffix(&old[prefix..], &now[prefix..]);
-    let old_tail = old.len() - suffix;
-    let now_tail = now.len() - suffix;
-    let shift = |x: usize| x - old_tail + now_tail;
-    let start_of = |x: usize| {
-        if x >= old_tail {
-            shift(x)
-        } else if x <= prefix {
-            x
-        } else {
-            now_tail
-        }
-    };
-    let end_of = |x: usize| {
-        if x <= prefix {
-            x
-        } else if x >= old_tail {
-            shift(x)
-        } else {
-            prefix
-        }
-    };
-    saved
-        .spans
-        .iter()
-        .filter_map(|span| {
-            let start = start_of(span.range.start);
-            let end = end_of(span.range.end);
-            (start < end && end <= now.len()).then(|| LinkSpan {
-                range: start..end,
-                url: span.url.clone(),
-                title: span.title.clone(),
-            })
-        })
-        .collect()
-}
-
 fn common_prefix(a: &str, b: &str) -> usize {
     let mut length = 0usize;
     for (x, y) in a.chars().zip(b.chars()) {
@@ -652,7 +602,7 @@ fn reflow_code(meta: &CodeMeta, now: &str) -> String {
     format!("{head}{}{tail}", &now[prefix..now.len() - suffix])
 }
 
-fn link_close(link: &LinkSpan) -> String {
+fn link_close(link: &Link) -> String {
     let title = if link.title.is_empty() {
         String::new()
     } else {

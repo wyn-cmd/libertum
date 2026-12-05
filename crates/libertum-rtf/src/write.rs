@@ -720,11 +720,26 @@ fn write_paragraph_content(
             refs_at.push((start, end, cross_ref));
         }
     }
+    // A hyperlink is a `HYPERLINK` field the same way.
+    let mut links_at: Vec<(usize, usize, &libertum_model::Link)> =
+        Vec::with_capacity(paragraph.links().len());
+    for link in paragraph.links() {
+        let start = floor_char_boundary(text, link.range.start.min(text.len()));
+        let end = floor_char_boundary(text, link.range.end.min(text.len()));
+        if start < end {
+            boundaries.push(start);
+            boundaries.push(end);
+            links_at.push((start, end, link));
+        }
+    }
     boundaries.sort_unstable();
     boundaries.dedup();
 
     for (index, &start) in boundaries.iter().enumerate() {
         for _ in refs_at.iter().filter(|(_, end, _)| *end == start) {
+            out.extend_from_slice(b"}}");
+        }
+        for _ in links_at.iter().filter(|(_, end, _)| *end == start) {
             out.extend_from_slice(b"}}");
         }
         for (_, raw) in snippets_at.iter().filter(|(offset, _)| *offset == start) {
@@ -742,6 +757,9 @@ fn write_paragraph_content(
         for (_, _, cross_ref) in refs_at.iter().filter(|(begin, _, _)| *begin == start) {
             write_cross_ref_open(out, cross_ref);
         }
+        for (_, _, link) in links_at.iter().filter(|(begin, _, _)| *begin == start) {
+            write_link_open(out, link);
+        }
         let end = boundaries.get(index + 1).copied().unwrap_or(text.len());
         if start >= end {
             continue;
@@ -755,6 +773,18 @@ fn write_paragraph_content(
         });
         write_text_piece(out, &text[start..end], format, base, ctx);
     }
+}
+
+/// Opens a `HYPERLINK` field and its `\fldrslt` group; the caller writes the cached text and
+/// closes both groups with `}}`. An internal link (`#name`) is `HYPERLINK \l "name"`.
+fn write_link_open(out: &mut Vec<u8>, link: &libertum_model::Link) {
+    let instruction = match link.bookmark() {
+        Some(name) => format!("HYPERLINK \\l \"{}\"", name.replace('"', "'")),
+        None => format!("HYPERLINK \"{}\"", link.url.replace('"', "%22")),
+    };
+    out.extend_from_slice(br"{\field{\*\fldinst ");
+    write_text(out, &instruction);
+    out.extend_from_slice(br"}{\fldrslt ");
 }
 
 /// Opens a `REF` or `PAGEREF` field and its `\fldrslt` group; the caller writes the cached

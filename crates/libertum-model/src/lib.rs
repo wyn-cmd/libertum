@@ -12,6 +12,7 @@ mod field;
 mod format;
 mod header_footer;
 mod history;
+mod link;
 mod lists;
 mod media;
 mod note;
@@ -45,6 +46,7 @@ pub use format::{
 };
 pub use header_footer::{HeaderFooter, HeadersFooters, HfKind, HfVariant};
 pub use history::{EditKind, History, HistoryEntry, TYPING_PAUSE};
+pub use link::{LINK_COLOUR, Link};
 pub use lists::{
     LIST_HANGING_PT, LIST_INDENT_PT, ListItem, ListStyle, MAX_LIST_LEVEL, number_items,
 };

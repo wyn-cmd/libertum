@@ -236,11 +236,11 @@ fn what_markdown_can_express_is_not_reported() {
 #[test]
 fn notes_bookmarks_headers_and_columns_are_reported() {
     let mut p = Paragraph::new(BlockId(0), "Text with a note");
-    p.set_notes(vec![Note {
-        kind: NoteKind::Footnote,
-        offset: 4,
-        text: "A note".to_owned(),
-    }]);
+    p.set_notes(vec![Note::plain(
+        NoteKind::Footnote,
+        4,
+        "A note".to_owned(),
+    )]);
     p.set_bookmarks(vec![Bookmark {
         name: "mark".to_owned(),
         offset: 0,

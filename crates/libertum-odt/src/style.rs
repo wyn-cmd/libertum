@@ -1357,7 +1357,7 @@ pub(crate) struct InlineText {
     pub runs: Vec<libertum_model::Run>,
     pub has_page_number: bool,
     /// Notes found inline, with their byte offset in the paragraph and kind.
-    pub notes: Vec<(libertum_model::NoteKind, usize, String)>,
+    pub notes: Vec<libertum_model::Note>,
     /// Named anchors found inline, at their byte offset in the paragraph.
     pub bookmarks: Vec<libertum_model::Bookmark>,
     /// Inline (`as-char`) picture frames, still to be resolved against the package.
@@ -1366,6 +1366,8 @@ pub(crate) struct InlineText {
     pub cross_refs: Vec<libertum_model::CrossRef>,
     /// Ruby (`text:ruby`): the base's byte range and its reading.
     pub ruby: Vec<libertum_model::Ruby>,
+    /// Hyperlinks (`text:a`) as byte ranges of the text read so far.
+    pub links: Vec<libertum_model::Link>,
 }
 
 /// A `draw:frame` anchored as a character that holds a picture. The reader resolves it to an
@@ -1532,27 +1534,6 @@ fn push_cross_ref(
     });
 }
 
-fn note_text(node: &libertum_formats_common::xml::XmlNode) -> String {
-    fn collect(node: &libertum_formats_common::xml::XmlNode, out: &mut String) {
-        out.push_str(&node.text());
-        for child in node.elements() {
-            collect(child, out);
-        }
-    }
-    let mut paragraphs = Vec::new();
-    for body in node.children_named("note-body") {
-        for paragraph in body
-            .elements()
-            .filter(|child| child.name == "p" || child.name == "h")
-        {
-            let mut text = String::new();
-            collect(paragraph, &mut text);
-            paragraphs.push(text);
-        }
-    }
-    paragraphs.join("\n")
-}
-
 ///
 /// ODF's whitespace rules are honoured: runs of literal whitespace collapse to one space and
 /// leading and trailing literal spaces are dropped, because a file that means several spaces
@@ -1612,8 +1593,28 @@ pub(crate) fn read_inline(
                 | "reference-mark-end"
                 | "note-ref" => {}
                 "a" => {
+                    let start = out.text.len();
                     read_inline(child, styles, base, resolved, out, warnings, part)?;
-                    warnings.push("a hyperlink was flattened to its text".to_owned());
+                    // The table of contents links its entries to `_Toc` bookmarks; Libertum
+                    // rebuilds that list, so those are not kept as links.
+                    let href = child
+                        .attr("href")
+                        .map(str::trim)
+                        .filter(|href| !href.is_empty())
+                        .filter(|href| !href.to_ascii_lowercase().starts_with("#_toc"));
+                    match href {
+                        Some(href) if out.text.len() > start => {
+                            let title = child.attr("title").unwrap_or_default();
+                            out.links.push(
+                                libertum_model::Link::new(start..out.text.len(), href)
+                                    .with_title(title),
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            warnings.push("a hyperlink was flattened to its text".to_owned());
+                        }
+                    }
                 }
                 "ruby" => {
                     let start = out.text.len();
@@ -1662,9 +1663,35 @@ pub(crate) fn read_inline(
                         libertum_model::NoteKind::Footnote
                     };
                     let offset = out.text.len();
-                    let text = note_text(child);
-                    out.notes.push((kind, offset, text));
-                    warnings.push("note formatting was flattened to plain text".to_owned());
+                    let mut body = InlineText::default();
+                    let mut paragraphs = 0usize;
+                    for note_body in child.children_named("note-body") {
+                        for paragraph in note_body
+                            .elements()
+                            .filter(|element| element.name == "p" || element.name == "h")
+                        {
+                            paragraphs += 1;
+                            if paragraphs > 1 {
+                                body.append("\n", &CharFormat::default());
+                            }
+                            read_inline(
+                                paragraph,
+                                styles,
+                                &CharFormat::default(),
+                                resolved,
+                                &mut body,
+                                warnings,
+                                part,
+                            )?;
+                        }
+                    }
+                    if paragraphs > 1 {
+                        warnings
+                            .push("a note with several paragraphs was flattened to one".to_owned());
+                    }
+                    out.notes.push(libertum_model::Note::rich(
+                        kind, offset, body.text, body.runs, body.links,
+                    ));
                 }
                 "note-body" | "note-citation" => {}
                 "annotation" | "annotation-end" => {

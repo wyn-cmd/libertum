@@ -1405,6 +1405,10 @@ impl Document {
                 let old = self.paragraph_mut(block)?.set_ruby(ruby);
                 Ok(Operation::SetRuby { block, ruby: old })
             }
+            Operation::SetLinks { block, links } => {
+                let old = self.paragraph_mut(block)?.set_links(links);
+                Ok(Operation::SetLinks { block, links: old })
+            }
             Operation::AddSection { index, section } => {
                 if index > self.sections.len() {
                     return Err(ModelError::SectionNotFound {
@@ -1606,6 +1610,7 @@ impl ChangeSet {
             Operation::SetCrossRefs { block, .. } => set.touch(*block),
             Operation::SetDateTimeFields { block, .. } => set.touch(*block),
             Operation::SetRuby { block, .. } => set.touch(*block),
+            Operation::SetLinks { block, .. } => set.touch(*block),
             // Page numbers are drawn on every page, so every page's hash changes.
             Operation::SetPageNumbering { .. } => set.sections = true,
             Operation::AddSection { .. } | Operation::RemoveSection { .. } => set.sections = true,

@@ -1528,6 +1528,150 @@ fn footnotes_insert_edit_and_renumber_in_document_order() {
 }
 
 #[test]
+fn a_clip_keeps_formatting_links_and_notes_across_paragraphs() {
+    use libertum_model::{CharFormat, Link, Note, NoteKind, Run};
+    let mut first = Paragraph::with_runs(
+        BlockId(1),
+        "Hello bold world",
+        vec![Run {
+            range: 6..10,
+            format: CharFormat::bold(),
+        }],
+    );
+    first.set_links(vec![Link::new(11..16, "https://example.com")]);
+    first.set_notes(vec![Note::plain(NoteKind::Footnote, 10, "Why bold".into())]);
+    let second = Paragraph::new(BlockId(2), "Second line");
+    let target = Paragraph::new(BlockId(3), "AB");
+    let mut ed = Editor::new(Document::from_paragraphs(vec![first, second, target]));
+
+    // Select from "bold world" through "Second".
+    ed.set_caret(pos(&ed, 0, 6), false);
+    ed.set_caret(pos(&ed, 1, 6), true);
+    let clip = ed.copy_clip().expect("a clip");
+    assert_eq!(clip.plain(), "bold world\nSecond");
+    assert_eq!(clip.paragraph_count(), 2);
+    assert!(clip.matches("bold world\r\nSecond"));
+    assert!(!clip.matches("something else"));
+
+    // Paste between A and B in the last paragraph.
+    ed.set_caret(pos(&ed, 2, 1), false);
+    ed.paste_clip(&clip).expect("paste");
+    assert_eq!(text_at(&ed, 2), "Abold world");
+    assert_eq!(text_at(&ed, 3), "SecondB");
+    let joined = ed.document().paragraph_at(2).expect("paragraph");
+    assert_eq!(joined.runs().len(), 1, "{:?}", joined.runs());
+    assert_eq!(joined.runs()[0].range, 1..5);
+    assert_eq!(joined.links().len(), 1);
+    assert_eq!(joined.links()[0].range, 6..11);
+    assert_eq!(joined.links()[0].url, "https://example.com");
+    assert_eq!(joined.notes().len(), 1);
+    assert_eq!(joined.notes()[0].offset, 5);
+    assert_eq!(joined.notes()[0].text, "Why bold");
+    // The caret sits after the pasted text, before the old tail.
+    assert_eq!(ed.selection().head, pos(&ed, 3, 6));
+
+    // One undo takes all of it back.
+    ed.undo().expect("undo");
+    assert_eq!(ed.document().paragraph_count(), 3);
+    assert_eq!(text_at(&ed, 2), "AB");
+    assert!(ed.document().paragraph_at(2).expect("p").links().is_empty());
+    ed.redo().expect("redo");
+    assert_eq!(text_at(&ed, 3), "SecondB");
+}
+
+#[test]
+fn a_clip_within_one_paragraph_pastes_with_its_look() {
+    use libertum_model::{CharFormat, Link, Run};
+    let mut source = Paragraph::with_runs(
+        BlockId(1),
+        "see docs now",
+        vec![Run {
+            range: 4..8,
+            format: CharFormat::bold(),
+        }],
+    );
+    source.set_links(vec![Link::new(4..8, "https://example.com/docs")]);
+    let mut ed = Editor::new(Document::from_paragraphs(vec![
+        source,
+        Paragraph::new(BlockId(2), "[]"),
+    ]));
+    ed.set_caret(pos(&ed, 0, 4), false);
+    ed.set_caret(pos(&ed, 0, 8), true);
+    let clip = ed.copy_clip().expect("a clip");
+    ed.set_caret(pos(&ed, 1, 1), false);
+    ed.paste_clip(&clip).expect("paste");
+    let target = ed.document().paragraph_at(1).expect("paragraph");
+    assert_eq!(target.text(), "[docs]");
+    assert_eq!(target.links()[0].range, 1..5);
+    assert_eq!(target.runs()[0].range, 1..5);
+    // A caret copies nothing.
+    ed.set_caret(pos(&ed, 1, 1), false);
+    assert!(ed.copy_clip().is_none());
+}
+
+#[test]
+fn pasting_a_clip_over_a_selection_replaces_it_and_drops_taken_bookmarks() {
+    use libertum_model::Bookmark;
+    let mut source = Paragraph::new(BlockId(1), "anchored text");
+    source.set_bookmarks(vec![Bookmark {
+        name: "spot".into(),
+        offset: 0,
+    }]);
+    let mut ed = Editor::new(Document::from_paragraphs(vec![
+        source,
+        Paragraph::new(BlockId(2), "replace me"),
+    ]));
+    ed.set_caret(pos(&ed, 0, 0), false);
+    ed.set_caret(pos(&ed, 0, 8), true);
+    let clip = ed.copy_clip().expect("a clip");
+    ed.set_caret(pos(&ed, 1, 0), false);
+    ed.set_caret(pos(&ed, 1, 7), true);
+    ed.paste_clip(&clip).expect("paste");
+    assert_eq!(text_at(&ed, 1), "anchored me");
+    // The name "spot" is already used by the first paragraph, so the copy has none.
+    assert!(
+        ed.document()
+            .paragraph_at(1)
+            .expect("p")
+            .bookmarks()
+            .is_empty()
+    );
+    assert_eq!(
+        ed.document().paragraph_at(0).expect("p").bookmarks().len(),
+        1
+    );
+}
+
+#[test]
+fn editing_a_note_body_keeps_its_formatting_and_undoes_cleanly() {
+    use libertum_model::{CharFormat, Link, Note, NoteKind, Run};
+    let mut paragraph = Paragraph::new(BlockId(1), "Body");
+    paragraph.set_notes(vec![Note::rich(
+        NoteKind::Footnote,
+        4,
+        "See Moby Dick, ch. 4.",
+        vec![Run {
+            range: 4..13,
+            format: CharFormat::bold(),
+        }],
+        vec![Link::new(0..3, "https://example.com")],
+    )]);
+    let block = paragraph.id;
+    let mut ed = Editor::new(Document::from_paragraphs(vec![paragraph]));
+    ed.set_note_at(block, 0, "See Moby Dick, ch. 4, p. 12.".to_owned())
+        .expect("edit");
+    let note = &ed.document().paragraph(block).expect("paragraph").notes()[0];
+    assert_eq!(note.text, "See Moby Dick, ch. 4, p. 12.");
+    assert_eq!(note.runs.len(), 1);
+    assert_eq!(note.runs[0].range, 4..13);
+    assert_eq!(note.links[0].range, 0..3);
+    ed.undo().expect("undo");
+    let note = &ed.document().paragraph(block).expect("paragraph").notes()[0];
+    assert_eq!(note.text, "See Moby Dick, ch. 4.");
+    assert_eq!(note.runs.len(), 1);
+}
+
+#[test]
 fn multiple_notes_and_endnotes_are_kept_on_one_paragraph() {
     let mut ed = editor(&["Notes"]);
     ed.set_caret(pos(&ed, 0, 0), false);
@@ -3087,4 +3231,45 @@ fn a_player_on_an_empty_line_uses_it_and_leaves_a_line_to_keep_typing_on() {
     assert_eq!(ed.document().paragraph_count(), 3);
     assert_eq!(text_at(&ed, 2), "");
     assert_eq!(ed.caret(), pos(&ed, 2, 0));
+}
+
+#[test]
+fn a_link_is_set_over_the_selection_and_undone() {
+    let mut ed = editor(&["read the docs today"]);
+    let before = ed.document().clone();
+    ed.set_caret(pos(&ed, 0, 9), false);
+    ed.set_caret(pos(&ed, 0, 13), true);
+    ed.set_link(" https://example.org/docs ", "Docs").unwrap();
+    let links = ed.document().paragraph_at(0).unwrap().links().to_vec();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].range, 9..13);
+    assert_eq!(links[0].url, "https://example.org/docs");
+    assert_eq!(links[0].title, "Docs");
+    // The caret inside the link finds it, and an empty address removes it.
+    ed.set_caret(pos(&ed, 0, 10), false);
+    let (_, range, text, existing) = ed.link_target().expect("target");
+    assert_eq!((range, text.as_str()), (9..13, "docs"));
+    assert!(existing.is_some());
+    ed.remove_link().unwrap();
+    assert!(ed.document().paragraph_at(0).unwrap().links().is_empty());
+    ed.undo().unwrap();
+    assert_eq!(ed.document().paragraph_at(0).unwrap().links().len(), 1);
+    ed.undo().unwrap();
+    assert!(ed.document().content_eq(&before));
+    assert!(ed.document().paragraph_at(0).unwrap().links().is_empty());
+}
+
+#[test]
+fn inserting_a_link_with_new_text_is_one_undo_step() {
+    let mut ed = editor(&["see  now"]);
+    let before = ed.document().clone();
+    ed.set_caret(pos(&ed, 0, 4), false);
+    ed.insert_link("the site", "https://example.org", "")
+        .unwrap();
+    assert_eq!(text_at(&ed, 0), "see the site now");
+    let links = ed.document().paragraph_at(0).unwrap().links().to_vec();
+    assert_eq!(links[0].range, 4..12);
+    ed.undo().unwrap();
+    assert!(ed.document().content_eq(&before));
+    assert!(ed.document().paragraph_at(0).unwrap().links().is_empty());
 }

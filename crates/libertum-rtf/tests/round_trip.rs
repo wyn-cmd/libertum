@@ -29,11 +29,7 @@ fn body(text: &str) -> Paragraph {
 }
 
 fn note(kind: NoteKind, offset: usize, text: &str) -> Note {
-    Note {
-        kind,
-        offset,
-        text: text.to_owned(),
-    }
+    Note::plain(kind, offset, text.to_owned())
 }
 
 fn cell(text: &str) -> TableCell {
@@ -1325,4 +1321,38 @@ fn reads_the_picture_and_reference_fixture() {
             "paragraph {index} anchors"
         );
     }
+}
+
+#[test]
+fn hyperlinks_round_trip_as_hyperlink_fields() {
+    use libertum_model::Link;
+    let text = "read the docs and the FAQ now, é";
+    let mut linked = paragraph(
+        text,
+        ParaProps::default(),
+        vec![Run {
+            range: 9..13,
+            format: CharFormat::bold(),
+        }],
+    );
+    let links = vec![
+        Link::new(9..13, "https://example.org/docs?a=1&b=2"),
+        Link::new(22..25, "#faq"),
+    ];
+    linked.set_links(links.clone());
+    let document = Document::from_paragraphs(vec![linked.clone()]);
+    let bytes = Rtf::new(document).to_bytes().expect("write");
+    let out = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(
+        out.contains(r#"HYPERLINK "https://example.org/docs?a=1&b=2""#),
+        "{out}"
+    );
+    assert!(out.contains(r#"HYPERLINK \\l "faq""#), "{out}");
+    let back = Rtf::parse(&bytes).expect("read");
+    let read = back.document().paragraph_at(0).expect("paragraph");
+    assert_eq!(read.text(), text);
+    assert_eq!(read.links(), links.as_slice());
+    assert_eq!(read.runs(), linked.runs());
+    let again = back.to_bytes().expect("write again");
+    assert_eq!(bytes, again, "a second save is stable");
 }

@@ -41,11 +41,19 @@ fn rich_document() -> Document {
             ..CharFormat::default()
         },
     }]);
-    body.set_notes(vec![Note {
-        kind: NoteKind::Footnote,
-        offset: 8,
-        text: "A note at the bottom.".to_owned(),
-    }]);
+    body.set_notes(vec![Note::rich(
+        NoteKind::Footnote,
+        8,
+        "A note at the bottom.",
+        vec![Run {
+            range: 2..6,
+            format: CharFormat {
+                weight: Some(700),
+                ..CharFormat::default()
+            },
+        }],
+        vec![libertum_model::Link::new(7..9, "https://example.com/note")],
+    )]);
     let mut shown = InlineImage::fitted(12, image(64, 32), 300.0);
     shown.alt = "A checker".to_owned();
     shown.name = "checker.png".to_owned();
@@ -113,6 +121,16 @@ fn a_rich_document_round_trips() {
     assert_eq!(paragraph.images()[0].media.bytes(), image(64, 32).bytes());
     assert_eq!(paragraph.images()[0].alt, "A checker");
     assert_eq!(paragraph.notes().len(), 1);
+    assert_eq!(
+        paragraph.notes()[0].runs.len(),
+        1,
+        "the note keeps its bold"
+    );
+    assert_eq!(
+        paragraph.notes()[0].links.len(),
+        1,
+        "the note keeps its link"
+    );
     assert_eq!(paragraph.cross_refs().len(), 1);
     assert!(
         read.document()
@@ -184,6 +202,19 @@ fn ruby_survives_a_round_trip() {
     let read = Native::parse(&bytes).expect("read");
     let back = read.document().paragraph_at(0).expect("the paragraph");
     assert_eq!(back.ruby(), paragraph.ruby());
+}
+
+#[test]
+fn links_survive_a_round_trip() {
+    let mut paragraph = Paragraph::new(BlockId(1), "read the docs now");
+    paragraph.set_links(vec![
+        libertum_model::Link::new(5..13, "https://example.org/docs").with_title("Docs"),
+    ]);
+    let document = Document::from_paragraphs(vec![paragraph.clone()]);
+    let bytes = Native::new(document).to_bytes().expect("save");
+    let read = Native::parse(&bytes).expect("read");
+    let back = read.document().paragraph_at(0).expect("the paragraph");
+    assert_eq!(back.links(), paragraph.links());
 }
 
 #[test]

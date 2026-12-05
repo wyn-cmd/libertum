@@ -560,9 +560,18 @@ impl<'a> Writer<'a> {
             out.push_str(&format!(
                 "<text:note text:note-class=\"{class}\" text:id=\"ftn{number}\">\
                  <text:note-citation>{number}</text:note-citation>\
-                 <text:note-body><text:p>{}</text:p></text:note-body></text:note>",
-                escape_text(&note.text)
+                 <text:note-body><text:p>"
             ));
+            if note.is_rich() {
+                // The body is written like a paragraph's text: spans, links and all.
+                let mut body =
+                    Paragraph::with_runs(BlockId(0), note.text.clone(), note.runs.clone());
+                body.set_links(note.links.clone());
+                self.write_runs(&body, out);
+            } else {
+                out.push_str(&escape_text(&note.text));
+            }
+            out.push_str("</text:p></text:note-body></text:note>");
         }
         out.push_str(if heading.is_some() {
             "</text:h>"
@@ -606,9 +615,19 @@ impl<'a> Writer<'a> {
             .map(|ruby| (clamp(ruby.range.start)..clamp(ruby.range.end), ruby))
             .filter(|(range, _)| range.start < range.end)
             .collect();
-        // Every offset where the text has to be cut: an anchor, or either end of a reference
-        // or of a ruby's base.
+        let links: Vec<(Range<usize>, &libertum_model::Link)> = paragraph
+            .links()
+            .iter()
+            .map(|link| (clamp(link.range.start)..clamp(link.range.end), link))
+            .filter(|(range, _)| range.start < range.end)
+            .collect();
+        // Every offset where the text has to be cut: an anchor, or either end of a reference,
+        // a link or a ruby's base.
         let mut cuts: Vec<usize> = anchors.iter().map(|(offset, _)| *offset).collect();
+        for (range, _) in &links {
+            cuts.push(range.start);
+            cuts.push(range.end);
+        }
         for (range, _) in &rubies {
             cuts.push(range.start);
             cuts.push(range.end);
@@ -647,11 +666,11 @@ impl<'a> Writer<'a> {
                 .copied()
                 .take_while(|cut| *cut < end)
             {
-                write_ruby_segment(out, text, at, cut, style.as_deref(), &refs, &rubies);
+                write_linked_segment(out, text, at, cut, style.as_deref(), &refs, &rubies, &links);
                 self.emit_anchors(out, &anchors, &mut next_anchor, cut);
                 at = cut;
             }
-            write_ruby_segment(out, text, at, end, style.as_deref(), &refs, &rubies);
+            write_linked_segment(out, text, at, end, style.as_deref(), &refs, &rubies, &links);
         }
         self.emit_anchors(out, &anchors, &mut next_anchor, text.len());
     }
@@ -1860,6 +1879,43 @@ fn write_text_strict(out: &mut String, text: &str) {
 enum Anchor<'a> {
     Bookmark(&'a str),
     Image(&'a InlineImage),
+}
+
+/// [`write_ruby_segment`] inside a `text:a` when a link covers the piece. A link that crosses a
+/// formatting change is written as one `text:a` per piece; the reader joins them again.
+#[allow(clippy::too_many_arguments)]
+fn write_linked_segment(
+    out: &mut String,
+    text: &str,
+    start: usize,
+    end: usize,
+    style: Option<&str>,
+    refs: &[(Range<usize>, &CrossRef)],
+    rubies: &[(Range<usize>, &libertum_model::Ruby)],
+    links: &[(Range<usize>, &libertum_model::Link)],
+) {
+    if start >= end {
+        return;
+    }
+    let link = links
+        .iter()
+        .find(|(range, _)| range.start <= start && end <= range.end)
+        .map(|(_, link)| *link);
+    let Some(link) = link else {
+        write_ruby_segment(out, text, start, end, style, refs, rubies);
+        return;
+    };
+    let title = if link.title.is_empty() {
+        String::new()
+    } else {
+        format!(" office:title=\"{}\"", escape_attr(&link.title))
+    };
+    out.push_str(&format!(
+        "<text:a xlink:type=\"simple\" xlink:href=\"{}\"{title}>",
+        escape_attr(&link.url)
+    ));
+    write_ruby_segment(out, text, start, end, style, refs, rubies);
+    out.push_str("</text:a>");
 }
 
 /// [`write_segment`] inside the `text:ruby` whose base starts or ends there: the reading comes

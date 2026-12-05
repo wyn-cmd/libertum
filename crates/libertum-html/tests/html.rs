@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use libertum_html::{Html, HtmlFlavour, LossKind, import_epub_bytes, loss_report, parse_fragment};
 use libertum_model::{
-    Align, BOLD, Block, Bookmark, CharFormat, Document, InlineImage, LineSpacing, ListItem,
-    ListStyle, Note, NoteKind, ParaFormat, ParaProps, Paragraph, Run, StyleId, VerticalAlign,
+    Align, BOLD, Block, BlockId, Bookmark, CharFormat, Document, InlineImage, LineSpacing,
+    ListItem, ListStyle, Note, NoteKind, ParaFormat, ParaProps, Paragraph, Run, StyleId,
+    VerticalAlign,
 };
 
 fn fixtures() -> PathBuf {
@@ -213,6 +214,43 @@ fn footnotes_and_bookmarks_attach_to_their_paragraph() {
     assert_eq!(p.notes()[0].text, "The note.");
     assert_eq!(p.bookmarks()[0].name, "mark");
     assert_eq!(p.bookmarks()[0].offset, "Text and more".len());
+}
+
+#[test]
+fn a_footnote_with_formatting_and_a_link_round_trips() {
+    let mut p = Paragraph::new(BlockId(1), "Body text");
+    p.set_notes(vec![Note::rich(
+        NoteKind::Footnote,
+        4,
+        "See Moby Dick online, ch. 4.",
+        vec![Run {
+            range: 4..13,
+            format: CharFormat {
+                italic: Some(true),
+                ..CharFormat::default()
+            },
+        }],
+        vec![libertum_model::Link::new(
+            14..20,
+            "https://example.com/?a=1&b=2",
+        )],
+    )]);
+    let html =
+        String::from_utf8(Html::new(Document::from_paragraphs(vec![p])).to_bytes()).expect("utf-8");
+    assert!(html.contains("<li id=\"fn-1\"><p>"), "{html}");
+    assert!(
+        html.contains("<i>Moby Dick</i>") || html.contains("<em>"),
+        "{html}"
+    );
+    let back = Html::parse(&html, None);
+    let note = &back.document().paragraphs().next().expect("p").notes()[0];
+    assert_eq!(note.text, "See Moby Dick online, ch. 4.");
+    assert_eq!(note.runs.len(), 1, "{:?}", note.runs);
+    assert_eq!(note.runs[0].range, 4..13);
+    assert_eq!(note.runs[0].format.italic, Some(true));
+    assert_eq!(note.links.len(), 1, "{:?}", note.links);
+    assert_eq!(note.links[0].range, 14..20);
+    assert_eq!(note.links[0].url, "https://example.com/?a=1&b=2");
 }
 
 #[test]
@@ -428,11 +466,11 @@ fn rich_document() -> Document {
         page_break_before: true,
         ..ParaProps::default()
     });
-    p.set_notes(vec![Note {
-        kind: NoteKind::Footnote,
-        offset: 5,
-        text: "A footnote.".into(),
-    }]);
+    p.set_notes(vec![Note::plain(
+        NoteKind::Footnote,
+        5,
+        "A footnote.".into(),
+    )]);
     p.set_bookmarks(vec![Bookmark {
         name: "here".into(),
         offset: 0,
@@ -978,4 +1016,44 @@ fn plain_html_keeps_alignment_as_the_align_attribute() {
             .any(|l| l.kind == LossKind::ParagraphFormatting),
         "alignment alone is not a loss"
     );
+}
+
+#[test]
+fn hyperlinks_round_trip_as_html_anchors() {
+    use libertum_model::Link;
+    let mut paragraph = Paragraph::with_runs(
+        libertum_model::BlockId(1),
+        "read the docs and the FAQ now",
+        vec![Run {
+            range: 9..13,
+            format: CharFormat::bold(),
+        }],
+    );
+    let links = vec![
+        Link::new(5..17, "https://example.org/docs?a=1&b=2").with_title("Docs"),
+        Link::new(22..25, "#faq"),
+    ];
+    paragraph.set_links(links.clone());
+    let doc = Document::from_paragraphs(vec![paragraph.clone()]);
+    let text = String::from_utf8(Html::new(doc).to_bytes()).expect("utf-8");
+    assert_eq!(text.matches("<a href=").count(), 2, "{text}");
+    assert!(
+        text.contains("href=\"https://example.org/docs?a=1&amp;b=2\""),
+        "{text}"
+    );
+    let back = Html::parse(&text, None);
+    let read = back.document().paragraph_at(0).expect("paragraph");
+    assert_eq!(read.text(), paragraph.text());
+    assert_eq!(read.links(), links.as_slice());
+}
+
+#[test]
+fn an_anchor_with_leading_space_inside_does_not_pull_the_space_into_the_link() {
+    let back = Html::parse(
+        "<p>go <a href=\"https://example.org\"> here</a> now</p>",
+        None,
+    );
+    let read = back.document().paragraph_at(0).expect("paragraph");
+    let link = read.links().first().expect("link");
+    assert_eq!(&read.text()[link.range.clone()], "here");
 }

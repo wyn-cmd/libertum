@@ -200,6 +200,14 @@ pub struct Ctx {
     pub pre: bool,
 }
 
+/// A footnote as read from the notes list: its text, formatting and links.
+struct NoteBody {
+    kind: NoteKind,
+    text: String,
+    runs: Vec<Run>,
+    links: Vec<libertum_model::Link>,
+}
+
 /// A paragraph being filled.
 struct Pending {
     text: String,
@@ -208,6 +216,8 @@ struct Pending {
     bookmarks: Vec<libertum_model::Bookmark>,
     /// Ruby: the base's byte range and its reading.
     ruby: Vec<libertum_model::Ruby>,
+    /// Hyperlinks (`a href`): the linked text's byte range and the address.
+    links: Vec<libertum_model::Link>,
     /// Footnote references: offset and the id of the note's text.
     note_refs: Vec<(usize, String)>,
     props: ParaProps,
@@ -228,7 +238,7 @@ pub struct Reader<'a> {
     warnings: Vec<String>,
     pending: Option<Pending>,
     /// Footnote text by element id, gathered before the walk.
-    notes: HashMap<String, (NoteKind, String)>,
+    notes: HashMap<String, NoteBody>,
     /// Elements not to walk (footnote lists, collected separately).
     skip: Vec<NodeId>,
 }
@@ -278,13 +288,81 @@ impl<'a> Reader<'a> {
                     } else {
                         NoteKind::Footnote
                     };
-                    let text = note_text(dom, li);
-                    self.notes.insert(id.to_owned(), (kind, text));
+                    let (text, runs, links) = self.note_body(li);
+                    self.notes.insert(
+                        id.to_owned(),
+                        NoteBody {
+                            kind,
+                            text,
+                            runs,
+                            links,
+                        },
+                    );
                 }
                 continue;
             }
             stack.extend(dom.children(at).iter().rev());
         }
+    }
+
+    /// A footnote's body read like any other content: the paragraphs inside the list item,
+    /// minus the back-link, joined by line breaks, with their formatting and links.
+    fn note_body(&mut self, li: NodeId) -> (String, Vec<Run>, Vec<libertum_model::Link>) {
+        let dom = self.dom;
+        let backlinks: Vec<NodeId> = dom
+            .find_all(li, "a")
+            .into_iter()
+            .filter(|&a| {
+                dom.has_class(a, "footnote-back")
+                    || dom.has_class(a, "footnote-backref")
+                    || dom.attr(a, "role") == Some("doc-backlink")
+            })
+            .collect();
+        let skipped = self.skip.len();
+        self.skip.extend(backlinks);
+        let blocks = std::mem::take(&mut self.blocks);
+        let pending = self.pending.take();
+        let next_id = self.next_id;
+        self.walk_children(li, &Ctx::default());
+        self.flush();
+        let read = std::mem::replace(&mut self.blocks, blocks);
+        self.pending = pending;
+        self.next_id = next_id;
+        self.skip.truncate(skipped);
+
+        let mut text = String::new();
+        let mut runs: Vec<Run> = Vec::new();
+        let mut links: Vec<libertum_model::Link> = Vec::new();
+        for block in &read {
+            let Block::Paragraph(paragraph) = block else {
+                continue;
+            };
+            let body = paragraph.text().trim_end();
+            if body.trim().is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            let shift = text.len();
+            text.push_str(body);
+            runs.extend(paragraph.runs().iter().filter_map(|run| {
+                let end = run.range.end.min(body.len());
+                (run.range.start < end).then(|| Run {
+                    range: run.range.start + shift..end + shift,
+                    format: run.format.clone(),
+                })
+            }));
+            links.extend(paragraph.links().iter().filter_map(|link| {
+                let end = link.range.end.min(body.len());
+                (link.range.start < end).then(|| {
+                    let mut moved = link.clone();
+                    moved.range = link.range.start + shift..end + shift;
+                    moved
+                })
+            }));
+        }
+        (text, runs, links)
     }
 
     pub fn walk_children(&mut self, id: NodeId, ctx: &Ctx) {
@@ -472,6 +550,33 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        if name == "a"
+            && let Some(href) = dom
+                .attr(id, "href")
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+        {
+            let href = href.to_owned();
+            let title = dom.attr(id, "title").unwrap_or_default().to_owned();
+            let mut inner = ctx.clone();
+            inner.char = self.char_from(id, &inner.char);
+            self.ensure(ctx);
+            let start = self.pending.as_ref().map_or(0, |p| p.text.len());
+            self.walk_children(id, &inner);
+            if let Some(p) = &mut self.pending
+                && p.text.len() > start
+                && p.text.is_char_boundary(start)
+            {
+                // Whitespace collapsed in front of the first word is not part of the link.
+                let lead = p.text[start..].len() - p.text[start..].trim_start().len();
+                let (start, end) = (start + lead, p.text.trim_end().len());
+                if start < end {
+                    p.links
+                        .push(libertum_model::Link::new(start..end, href).with_title(title));
+                }
+            }
+            return;
+        }
         let mut inner = ctx.clone();
         let format = &mut inner.char;
         match name {
@@ -596,6 +701,7 @@ impl<'a> Reader<'a> {
             images: Vec::new(),
             bookmarks: Vec::new(),
             ruby: Vec::new(),
+            links: Vec::new(),
             note_refs: Vec::new(),
             props,
             space: None,
@@ -639,6 +745,7 @@ impl<'a> Reader<'a> {
                 images: Vec::new(),
                 bookmarks: Vec::new(),
                 ruby: Vec::new(),
+                links: Vec::new(),
                 note_refs: Vec::new(),
                 props,
                 space: None,
@@ -855,15 +962,22 @@ impl<'a> Reader<'a> {
         if !p.ruby.is_empty() {
             paragraph.set_ruby(p.ruby);
         }
+        if !p.links.is_empty() {
+            paragraph.set_links(p.links);
+        }
         if !p.note_refs.is_empty() {
             let notes = p
                 .note_refs
                 .into_iter()
                 .filter_map(|(offset, target)| {
-                    self.notes.get(&target).map(|(kind, text)| Note {
-                        kind: *kind,
-                        offset,
-                        text: text.clone(),
+                    self.notes.get(&target).map(|body| {
+                        Note::rich(
+                            body.kind,
+                            offset,
+                            body.text.clone(),
+                            body.runs.clone(),
+                            body.links.clone(),
+                        )
                     })
                 })
                 .collect();
@@ -1186,34 +1300,6 @@ fn list_style(dom: &Dom, id: NodeId, name: &str) -> ListStyle {
             }
         }
     }
-}
-
-/// A footnote's text: its paragraphs joined by line breaks, without the back-link.
-fn note_text(dom: &Dom, li: NodeId) -> String {
-    let mut out = String::new();
-    let mut stack = vec![li];
-    while let Some(at) = stack.pop() {
-        if dom.is_element(at)
-            && (dom.has_class(at, "footnote-back")
-                || dom.has_class(at, "footnote-backref")
-                || dom.attr(at, "role") == Some("doc-backlink"))
-        {
-            continue;
-        }
-        match &dom.nodes[at].kind {
-            NodeKind::Text(text) => out.push_str(text),
-            NodeKind::Element { .. } if matches!(dom.name(at), "p" | "br") && !out.is_empty() => {
-                out.push('\n');
-            }
-            _ => {}
-        }
-        stack.extend(dom.children(at).iter().rev());
-    }
-    out.split('\n')
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn is_remote(src: &str) -> bool {

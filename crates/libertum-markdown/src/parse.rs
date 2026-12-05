@@ -9,7 +9,7 @@ use comrak::nodes::{AstNode, ListDelimType, ListType, NodeValue, TableAlignment}
 use comrak::{Arena, Options, parse_document};
 use libertum_formats_common::media::media_from_bytes;
 use libertum_model::{
-    Align, Block, BlockId, Borders, CharFormat, Document, InlineImage, ListItem, ListStyle,
+    Align, Block, BlockId, Borders, CharFormat, Document, InlineImage, Link, ListItem, ListStyle,
     MAX_LIST_LEVEL, Media, ParaFormat, ParaProps, Paragraph, ParagraphStyle, Run, StyleId,
     StyleSheet, Table, TableBorders, TableCell, TableRow, VerticalAlign,
 };
@@ -31,14 +31,6 @@ pub(crate) struct LinkSpan {
     pub title: String,
 }
 
-/// The links of a paragraph as they were when the file was opened.
-#[derive(Clone, Debug)]
-pub(crate) struct ParaLinks {
-    /// The paragraph text at open time; the spans index into it.
-    pub text: String,
-    pub spans: Vec<LinkSpan>,
-}
-
 /// A fenced code block as it was written, for re-serialising an edited one.
 #[derive(Clone, Debug)]
 pub(crate) struct CodeMeta {
@@ -57,7 +49,6 @@ pub(crate) struct CodeMeta {
 pub(crate) struct Hints {
     /// First number of each ordered list, by `(list group, level)`.
     pub list_starts: HashMap<(u64, u8), usize>,
-    pub links: HashMap<BlockId, ParaLinks>,
     pub code: HashMap<BlockId, CodeMeta>,
     /// The title of an image, by the target it was written with. An image's title has no
     /// place in the model, and an edited block must write it back.
@@ -422,13 +413,6 @@ impl Builder {
                             (prefix.take(), &mut block)
                         {
                             paragraph.insert_text(0, &prefix);
-                            if let Some(links) = self.hints.links.get_mut(&paragraph.id) {
-                                links.text = paragraph.text().to_owned();
-                                for span in &mut links.spans {
-                                    span.range = span.range.start + prefix.len()
-                                        ..span.range.end + prefix.len();
-                                }
-                            }
                         }
                         out.push(block);
                     }
@@ -495,15 +479,17 @@ impl Builder {
             images,
             links,
         } = buffer;
-        let original = (!links.is_empty()).then(|| text.clone());
         let mut paragraph = self.paragraph(text, runs, props);
         if !images.is_empty() {
             paragraph.set_images(images);
         }
-        if let Some(text) = original {
-            self.hints
-                .links
-                .insert(paragraph.id, ParaLinks { text, spans: links });
+        if !links.is_empty() {
+            paragraph.set_links(
+                links
+                    .into_iter()
+                    .map(|span| Link::new(span.range, span.url).with_title(span.title))
+                    .collect(),
+            );
         }
         paragraph
     }
@@ -999,10 +985,6 @@ fn inline_text<'a>(
                 inline_text(child, &strike, out, cx);
             }
             NodeValue::Link(link) => {
-                cx.warn(
-                    "a hyperlink is shown as its text; its address is kept when the paragraph is saved as Markdown"
-                        .to_owned(),
-                );
                 let images_before = out.images.len();
                 let start = out.text.len();
                 inline_text(child, &current, out, cx);

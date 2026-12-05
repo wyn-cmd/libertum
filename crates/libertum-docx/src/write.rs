@@ -12,8 +12,8 @@ use std::sync::Arc;
 use libertum_formats_common::toc::LIBERTUM_TOC_TAG;
 use libertum_model::{
     Align, Block, BlockId, CharFormat, CrossRefKind, Document, InlineImage, LineSpacing, ListStyle,
-    Media, NoteKind, Orientation, PageSetup, ParaFormat, Paragraph, Section, StyleId, StyleSheet,
-    TabStopKind, Table, TableStyle, VerticalAlign,
+    Media, Note, NoteKind, Orientation, PageSetup, ParaFormat, Paragraph, Section, StyleId,
+    StyleSheet, TabStopKind, Table, TableStyle, VerticalAlign,
 };
 
 use crate::package::Package;
@@ -34,6 +34,7 @@ const PIC_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
 const MEDIA_PREFIX: &str = "word/media/lbt-";
 /// Relationship ids Libertum gives its picture relationships.
 const IMAGE_REL_PREFIX: &str = "rIdImg";
+const LINK_REL_PREFIX: &str = "rIdLnk";
 const EMU_PER_POINT: f32 = 12_700.0;
 const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 
@@ -77,7 +78,7 @@ pub(crate) fn build(
     if document.sections.iter().any(|s| s.page_colour.is_some()) {
         header_edits.require_display_background();
     }
-    let (document_part, media) =
+    let (document_part, media, link_parts) =
         document_xml(document, &extras, &note_ids, &table_styles, toc_pages);
     let mut styles_part = styles_xml(
         &document.styles,
@@ -100,6 +101,7 @@ pub(crate) fn build(
             // Pictures written by an earlier save are replaced by the current set.
             package.remove_prefix(MEDIA_PREFIX);
             strip_image_relationships(&mut package);
+            strip_link_relationships(&mut package);
             package.set_text("word/document.xml", document_part);
             package.set_text("word/styles.xml", styles_part);
             match &numbering_part {
@@ -130,6 +132,7 @@ pub(crate) fn build(
         ),
     };
     add_media(&mut package, &media);
+    add_links(&mut package, &link_parts);
     header_edits.apply(&mut package);
     crate::headers::set_language2(
         &mut package,
@@ -335,14 +338,29 @@ struct MediaPart {
     media: Arc<Media>,
 }
 
+/// A hyperlink target to write as an external relationship.
+struct LinkPart {
+    rel_id: String,
+    url: String,
+}
+
 /// Removes the picture relationships an earlier save wrote (their parts were removed with
 /// the `word/media/lbt-` prefix). Other producers' relationships stay.
 fn strip_image_relationships(package: &mut Package) {
+    strip_relationships(package, IMAGE_REL_PREFIX);
+}
+
+/// Removes the hyperlink relationships an earlier save wrote.
+fn strip_link_relationships(package: &mut Package) {
+    strip_relationships(package, LINK_REL_PREFIX);
+}
+
+fn strip_relationships(package: &mut Package, prefix: &str) {
     let name = "word/_rels/document.xml.rels";
     let Some(text) = package.text(name) else {
         return;
     };
-    let marker = format!("Id=\"{IMAGE_REL_PREFIX}");
+    let marker = format!("Id=\"{prefix}");
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     while let Some(start) = rest.find("<Relationship ") {
@@ -391,6 +409,32 @@ fn add_media(package: &mut Package, media: &[MediaPart]) {
                 ),
             ),
         }
+    }
+}
+
+/// Adds the external relationships the document's hyperlinks refer to.
+fn add_links(package: &mut Package, links: &[LinkPart]) {
+    if links.is_empty() {
+        return;
+    }
+    let mut relationships = String::new();
+    for link in links {
+        relationships.push_str(&format!(
+            "<Relationship Id=\"{}\" Type=\"{REL_TYPE}/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
+            link.rel_id,
+            escape_attr(&link.url)
+        ));
+    }
+    let name = "word/_rels/document.xml.rels";
+    match package.text(name) {
+        Some(text) => {
+            let insert = format!("{relationships}</Relationships>");
+            package.set_text(name, text.replacen("</Relationships>", &insert, 1));
+        }
+        None => package.set_text(
+            name,
+            format!("{XML_DECL}<Relationships xmlns=\"{REL_NS}\">{relationships}</Relationships>"),
+        ),
     }
 }
 
@@ -466,8 +510,8 @@ fn empty_numbering_xml() -> String {
 #[derive(Default)]
 struct NoteIds {
     ids: HashMap<(BlockId, usize), u32>,
-    footnotes: Vec<(u32, String)>,
-    endnotes: Vec<(u32, String)>,
+    footnotes: Vec<(u32, Note)>,
+    endnotes: Vec<(u32, Note)>,
 }
 
 fn note_ids(document: &Document) -> NoteIds {
@@ -480,13 +524,13 @@ fn note_ids(document: &Document) -> NoteIds {
                 NoteKind::Footnote => {
                     let id = next_footnote;
                     next_footnote += 1;
-                    note_ids.footnotes.push((id, note.text.clone()));
+                    note_ids.footnotes.push((id, note.clone()));
                     id
                 }
                 NoteKind::Endnote => {
                     let id = next_endnote;
                     next_endnote += 1;
-                    note_ids.endnotes.push((id, note.text.clone()));
+                    note_ids.endnotes.push((id, note.clone()));
                     id
                 }
             };
@@ -503,7 +547,7 @@ fn note_names(kind: NoteKind) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-fn notes_part(kind: NoteKind, notes: &[(u32, String)]) -> Option<String> {
+fn notes_part(kind: NoteKind, notes: &[(u32, Note)]) -> Option<String> {
     if notes.is_empty() {
         return None;
     }
@@ -512,7 +556,7 @@ fn notes_part(kind: NoteKind, notes: &[(u32, String)]) -> Option<String> {
 
 /// A note part with Word's separator and continuation-separator entries and one plain-text
 /// paragraph per note.
-fn notes_part_xml(kind: NoteKind, notes: &[(u32, String)]) -> String {
+fn notes_part_xml(kind: NoteKind, notes: &[(u32, Note)]) -> String {
     let (root, item, reference) = note_names(kind);
     let mut out = String::with_capacity(512 + notes.len() * 128);
     out.push_str(XML_DECL);
@@ -530,15 +574,84 @@ fn notes_part_xml(kind: NoteKind, notes: &[(u32, String)]) -> String {
         "0",
         "continuationSeparator",
     ));
-    for (id, text) in notes {
+    for (id, note) in notes {
         out.push_str(&format!(
             "<w:{item} w:id=\"{id}\"><w:p>\
              <w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:{reference}/></w:r>{}\
              </w:p></w:{item}>",
-            run_xml(text, &CharFormat::default())
+            note_body_xml(note)
         ));
     }
     out.push_str(&format!("</w:{root}>"));
+    out
+}
+
+/// A note body: its runs with their formatting, and each link as a `HYPERLINK` field (a note
+/// part has no relationships of its own to point a `w:hyperlink` at). Link text is drawn in
+/// the link colour and underlined so Word shows it as a link too; the reader takes that off.
+fn note_body_xml(note: &Note) -> String {
+    let text = note.text.as_str();
+    if !note.is_rich() {
+        return run_xml(text, &CharFormat::default());
+    }
+    let clamp = |x: usize| {
+        let mut x = x.min(text.len());
+        while x > 0 && !text.is_char_boundary(x) {
+            x -= 1;
+        }
+        x
+    };
+    let mut cuts = vec![0, text.len()];
+    for run in &note.runs {
+        cuts.push(clamp(run.range.start));
+        cuts.push(clamp(run.range.end));
+    }
+    for link in &note.links {
+        cuts.push(clamp(link.range.start));
+        cuts.push(clamp(link.range.end));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = String::new();
+    let mut open: Option<usize> = None;
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let link = note
+            .links
+            .iter()
+            .position(|l| clamp(l.range.start) <= start && end <= clamp(l.range.end));
+        if open != link {
+            if open.is_some() {
+                out.push_str("</w:fldSimple>");
+            }
+            if let Some(index) = link {
+                let l = &note.links[index];
+                let instruction = match l.bookmark() {
+                    Some(name) => format!("HYPERLINK \\l \"{name}\""),
+                    None => format!("HYPERLINK \"{}\"", l.url),
+                };
+                out.push_str(&format!(
+                    "<w:fldSimple w:instr=\"{}\">",
+                    escape_attr(&instruction)
+                ));
+            }
+            open = link;
+        }
+        let mut format = note
+            .runs
+            .iter()
+            .find(|r| clamp(r.range.start) <= start && end <= clamp(r.range.end))
+            .map(|r| r.format.clone())
+            .unwrap_or_default();
+        if link.is_some() {
+            format.colour = Some(libertum_model::LINK_COLOUR);
+            format.underline = Some(true);
+        }
+        out.push_str(&run_xml(&text[start..end], &format));
+    }
+    if open.is_some() {
+        out.push_str("</w:fldSimple>");
+    }
     out
 }
 
@@ -585,6 +698,8 @@ struct Counters {
     bookmarks: u32,
     drawings: u32,
     media: Vec<MediaPart>,
+    /// External hyperlink targets, one relationship per distinct address.
+    links: Vec<LinkPart>,
     /// Lower-case names of bookmarks that a text cross-reference points at. Their bookmark
     /// runs to the end of its paragraph, so Word's own refresh of a `REF` field shows the
     /// paragraph text, as the model says it does.
@@ -615,11 +730,25 @@ impl Counters {
             bookmarks: 0,
             drawings: 0,
             media: Vec::new(),
+            links: Vec::new(),
             text_targets,
             toc_targets,
             toc_pages: toc_pages.iter().map(|(id, page)| (id.0, *page)).collect(),
             controls: 0,
         }
+    }
+
+    /// The relationship id for an external address, registering it on first use.
+    fn link_rel(&mut self, url: &str) -> String {
+        if let Some(part) = self.links.iter().find(|part| part.url == url) {
+            return part.rel_id.clone();
+        }
+        let rel_id = format!("{LINK_REL_PREFIX}{}", self.links.len() + 1);
+        self.links.push(LinkPart {
+            rel_id: rel_id.clone(),
+            url: url.to_owned(),
+        });
+        rel_id
     }
 
     /// The relationship id for `media`, registering a part for it on first use.
@@ -651,7 +780,7 @@ fn document_xml(
     note_ids: &NoteIds,
     table_styles: &TableStyles,
     toc_pages: &HashMap<BlockId, u32>,
-) -> (String, Vec<MediaPart>) {
+) -> (String, Vec<MediaPart>, Vec<LinkPart>) {
     let paragraphs: Vec<&Paragraph> = document
         .body()
         .iter()
@@ -744,7 +873,7 @@ fn document_xml(
         out.push_str(&sect_pr(section, &extra));
     }
     out.push_str("</w:body></w:document>");
-    (out, ids.media)
+    (out, ids.media, ids.links)
 }
 
 /// A table block (`w:tbl`): grid, borders, header rows, cell fills and cell paragraphs.
@@ -890,13 +1019,16 @@ fn paragraph_xml(
         /// A reading over the text up to the matching `RubyEnd`.
         RubyBegin(&'a str),
         RubyEnd,
+        /// A hyperlink over the text up to the matching `LinkEnd`.
+        LinkBegin(&'a libertum_model::Link),
+        LinkEnd,
     }
     /// Closing a field comes before anything else at its offset and opening one after, so
     /// adjacent references never nest and a picture at a boundary stays outside the field.
     fn priority(anchor: &Anchor<'_>) -> u8 {
         match anchor {
-            Anchor::FieldEnd | Anchor::RubyEnd => 0,
-            Anchor::FieldBegin(_) | Anchor::RubyBegin(_) => 2,
+            Anchor::FieldEnd | Anchor::RubyEnd | Anchor::LinkEnd => 0,
+            Anchor::FieldBegin(_) | Anchor::RubyBegin(_) | Anchor::LinkBegin(_) => 2,
             _ => 1,
         }
     }
@@ -929,6 +1061,24 @@ fn paragraph_xml(
                 escape_text(reading)
             ),
             Anchor::RubyEnd => "</w:rubyBase></w:ruby></w:r>".to_owned(),
+            Anchor::LinkBegin(link) => {
+                let tip = if link.title.is_empty() {
+                    String::new()
+                } else {
+                    format!(" w:tooltip=\"{}\"", escape_attr(&link.title))
+                };
+                match link.bookmark() {
+                    Some(name) => format!(
+                        "<w:hyperlink w:anchor=\"{}\"{tip} w:history=\"1\">",
+                        escape_attr(name)
+                    ),
+                    None => format!(
+                        "<w:hyperlink r:id=\"{}\"{tip} w:history=\"1\">",
+                        ids.link_rel(&link.url)
+                    ),
+                }
+            }
+            Anchor::LinkEnd => "</w:hyperlink>".to_owned(),
         }
     }
     let mut anchors: Vec<(usize, Anchor)> = references
@@ -968,6 +1118,15 @@ fn paragraph_xml(
         anchors.push((start, Anchor::RubyBegin(ruby.text.as_str())));
         anchors.push((end, Anchor::RubyEnd));
     }
+    for link in paragraph.links() {
+        let end = link.range.end.min(text.len());
+        let start = link.range.start.min(end);
+        if start == end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        anchors.push((start, Anchor::LinkBegin(link)));
+        anchors.push((end, Anchor::LinkEnd));
+    }
     anchors.sort_by_key(|(offset, anchor)| (*offset, priority(anchor)));
     let mut pending_ends: Vec<u32> = Vec::new();
     let mut next_anchor = 0usize;
@@ -999,18 +1158,55 @@ fn paragraph_xml(
             out.push_str(&run_xml(&text[position..end], format));
         }
     };
+    // The formatted stretches and the gaps between them, with link text in the link colour
+    // and underlined so Word shows it as a link too (the reader takes that look off again).
+    let mut stretches: Vec<(usize, usize, CharFormat)> = Vec::new();
     let mut position = 0usize;
     for run in paragraph.runs() {
         let start = run.range.start.min(text.len());
         let end = run.range.end.min(text.len());
         if start > position {
-            emit(position, start, &CharFormat::default(), &mut out);
+            stretches.push((position, start, CharFormat::default()));
         }
-        emit(start, end, &run.format, &mut out);
+        stretches.push((start, end, run.format.clone()));
         position = position.max(end);
     }
     if position < text.len() {
-        emit(position, text.len(), &CharFormat::default(), &mut out);
+        stretches.push((position, text.len(), CharFormat::default()));
+    }
+    let link_ranges: Vec<std::ops::Range<usize>> = paragraph
+        .links()
+        .iter()
+        .map(|link| link.range.start.min(text.len())..link.range.end.min(text.len()))
+        .collect();
+    for (start, end, format) in stretches {
+        if link_ranges.is_empty() {
+            emit(start, end, &format, &mut out);
+            continue;
+        }
+        let mut cuts = vec![start, end];
+        for range in &link_ranges {
+            cuts.extend(
+                [range.start, range.end]
+                    .into_iter()
+                    .filter(|c| *c > start && *c < end),
+            );
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let linked = link_ranges
+                .iter()
+                .any(|range| range.start <= pair[0] && pair[1] <= range.end);
+            if linked {
+                let mut styled = format.clone();
+                styled.colour = Some(libertum_model::LINK_COLOUR);
+                styled.underline = Some(true);
+                emit(pair[0], pair[1], &styled, &mut out);
+            } else {
+                emit(pair[0], pair[1], &format, &mut out);
+            }
+        }
     }
     // Anchors at the very end of the paragraph.
     while let Some((_, anchor)) = anchors.get(next_anchor) {

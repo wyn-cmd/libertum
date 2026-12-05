@@ -14,7 +14,7 @@ use libertum_formats_common::media::media_from_bytes;
 use libertum_formats_common::toc::TOC_REBUILT_WARNING;
 use libertum_model::{
     Align, Block, BlockId, Bookmark, BorderSides, Borders, CharFormat, CrossRef, CrossRefKind,
-    Document, InlineImage, Ligatures, LineSpacing, ListItem, ListStyle, MAX_LIST_LEVEL,
+    Document, InlineImage, Ligatures, LineSpacing, Link, ListItem, ListStyle, MAX_LIST_LEVEL,
     MIN_TABLE_COLUMN_PT, Media, Note, NoteKind, Orientation, PaperSize, ParaFormat, ParaProps,
     Paragraph, ParagraphStyle, Ruby, Run, Section, StyleId, StyleSheet, TabStop, TabStopKind,
     TabStops, Table, TableBorders, TableCell, TableRow, TableStyle, VerticalAlign,
@@ -42,7 +42,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Parsed, DocxError> {
     let mut warnings = Vec::new();
     let styles = parse_styles(package.text("word/styles.xml").as_deref(), &mut warnings)?;
     let numbering = parse_numbering(package.text("word/numbering.xml").as_deref());
-    let notes = parse_notes(&package, &mut warnings)?;
+    let notes = parse_notes(&package, &styles, &mut warnings)?;
     let images = Images::new(&package, &document_xml);
     let body = parse_body(
         &document_xml,
@@ -503,20 +503,27 @@ fn list_style(format: &str) -> ListStyle {
 
 // ------------------------------------------------------------------ notes
 
+/// A note body as read: its text with formatting and links.
+#[derive(Default)]
+struct NoteBody {
+    text: String,
+    runs: Vec<Run>,
+    links: Vec<Link>,
+}
+
 /// Note bodies by their DOCX id, one table per kind. Separator entries are dropped.
 #[derive(Default)]
 struct Notes {
-    footnotes: HashMap<u32, String>,
-    endnotes: HashMap<u32, String>,
+    footnotes: HashMap<u32, NoteBody>,
+    endnotes: HashMap<u32, NoteBody>,
 }
 
 impl Notes {
-    fn text(&self, kind: NoteKind, id: u32) -> Option<&str> {
+    fn body(&self, kind: NoteKind, id: u32) -> Option<&NoteBody> {
         match kind {
             NoteKind::Footnote => self.footnotes.get(&id),
             NoteKind::Endnote => self.endnotes.get(&id),
         }
-        .map(String::as_str)
     }
 }
 
@@ -527,7 +534,11 @@ fn note_kind_name(kind: NoteKind) -> &'static str {
     }
 }
 
-fn parse_notes(package: &Package, warnings: &mut Vec<String>) -> Result<Notes, DocxError> {
+fn parse_notes(
+    package: &Package,
+    styles: &Styles,
+    warnings: &mut Vec<String>,
+) -> Result<Notes, DocxError> {
     let mut notes = Notes::default();
     for kind in [NoteKind::Footnote, NoteKind::Endnote] {
         let Some(part) = note_part(package, kind) else {
@@ -536,7 +547,8 @@ fn parse_notes(package: &Package, warnings: &mut Vec<String>) -> Result<Notes, D
         let Some(text) = package.text(&part) else {
             continue;
         };
-        let parsed = parse_note_part(&text, &part, kind, warnings)?;
+        let links = package.part_hyperlinks(&part);
+        let parsed = parse_note_part(&text, &part, kind, styles, &links, warnings)?;
         match kind {
             NoteKind::Footnote => notes.footnotes = parsed,
             NoteKind::Endnote => notes.endnotes = parsed,
@@ -559,8 +571,10 @@ fn parse_note_part(
     xml_text: &str,
     part: &str,
     kind: NoteKind,
+    styles: &Styles,
+    hyperlinks: &HashMap<String, String>,
     warnings: &mut Vec<String>,
-) -> Result<HashMap<u32, String>, DocxError> {
+) -> Result<HashMap<u32, NoteBody>, DocxError> {
     let root = xml::parse(xml_text, part)?;
     let element = match kind {
         NoteKind::Footnote => "footnote",
@@ -580,78 +594,197 @@ fn parse_note_part(
         if id < 1 {
             continue;
         }
-        let (text, rich) = note_body(note);
-        if rich {
+        let (body, lossy) = read_note_body(note, styles, hyperlinks);
+        if lossy {
             warnings.push(format!(
-                "a {} with formatting or several paragraphs was flattened to plain text",
+                "a {} with several paragraphs, a table or a picture was flattened to plain text",
                 note_kind_name(kind)
             ));
         }
         if let Ok(id) = u32::try_from(id) {
-            notes.insert(id, text);
+            notes.insert(id, body);
         }
     }
     Ok(notes)
 }
 
-/// A note body as plain text, plus whether anything beyond plain text was dropped.
-fn note_body(note: &XmlNode) -> (String, bool) {
-    let mut text = String::new();
-    let mut rich = false;
-    let mut has_reference = false;
+/// Where a note body is being read: the text so far and whether the automatic marker was seen.
+struct NoteReader<'a> {
+    styles: &'a Styles,
+    hyperlinks: &'a HashMap<String, String>,
+    body: NoteBody,
+    lossy: bool,
+    /// Word puts a space after the automatic note marker; it is not part of the note.
+    after_marker: bool,
+}
+
+impl NoteReader<'_> {
+    fn push(&mut self, text: &str, format: &CharFormat) {
+        let text = match self.after_marker && self.body.text.is_empty() {
+            true => text.strip_prefix(' ').unwrap_or(text),
+            false => text,
+        };
+        if text.is_empty() {
+            return;
+        }
+        let start = self.body.text.len();
+        self.body.text.push_str(text);
+        self.body.runs.push(Run {
+            range: start..self.body.text.len(),
+            format: format.clone(),
+        });
+    }
+
+    fn run(&mut self, run: &XmlNode) {
+        if run
+            .elements()
+            .any(|e| matches!(e.name.as_str(), "footnoteRef" | "endnoteRef"))
+        {
+            self.after_marker = true;
+            return;
+        }
+        let direct = run.child("rPr").map(parse_char_format).unwrap_or_default();
+        let styled = run
+            .child("rPr")
+            .and_then(|rpr| rpr.child("rStyle"))
+            .and_then(|style| style.attr("val"))
+            .and_then(|id| self.styles.char_styles.get(id))
+            .cloned()
+            .unwrap_or_default();
+        let format = merge_char(&styled, &direct);
+        for child in run.elements() {
+            match child.name.as_str() {
+                "t" => self.push(&child.text(), &format),
+                "tab" => self.push("\t", &format),
+                "br" | "cr" => self.push(" ", &format),
+                "noBreakHyphen" => self.push("\u{2011}", &format),
+                "drawing" | "pict" | "object" | "delText" => self.lossy = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// The runs inside a link or field, then a link over what they added.
+    fn linked(&mut self, container: &XmlNode, url: Option<String>) {
+        let start = self.body.text.len();
+        for child in container.elements() {
+            if child.name.as_str() == "r" {
+                self.run(child);
+            }
+        }
+        let end = self.body.text.len();
+        if let Some(url) = url.filter(|url| !url.trim().is_empty())
+            && start < end
+        {
+            let title = container.attr("tooltip").unwrap_or_default();
+            self.body
+                .links
+                .push(Link::new(start..end, url).with_title(title));
+            for run in &mut self.body.runs {
+                if run.range.start >= start && run.range.end <= end {
+                    strip_link_look(&mut run.format);
+                }
+            }
+        }
+    }
+
+    fn paragraph(&mut self, paragraph: &XmlNode) {
+        for child in paragraph.elements() {
+            match child.name.as_str() {
+                "r" => self.run(child),
+                "hyperlink" => {
+                    let url = child
+                        .attr("id")
+                        .and_then(|id| self.hyperlinks.get(id).cloned())
+                        .or_else(|| {
+                            child
+                                .attr("anchor")
+                                .filter(|name| !name.to_ascii_lowercase().starts_with("_toc"))
+                                .map(|name| format!("#{name}"))
+                        });
+                    self.linked(child, url);
+                }
+                "fldSimple" => {
+                    let url = hyperlink_instruction(child.attr("instr").unwrap_or_default());
+                    if url.is_none() {
+                        self.lossy = true;
+                    }
+                    self.linked(child, url);
+                }
+                "smartTag" | "ins" | "customXml" => {
+                    self.lossy = true;
+                    self.linked(child, None);
+                }
+                "del" => self.lossy = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// The text of anything the model cannot hold structurally, kept as plain text.
+    fn plain_text(&mut self, node: &XmlNode) {
+        for child in node.elements() {
+            if child.name.as_str() == "t" {
+                let text = child.text();
+                self.push(&text, &CharFormat::default());
+            } else {
+                self.plain_text(child);
+            }
+        }
+    }
+}
+
+/// The address a `HYPERLINK` field instruction points at: `HYPERLINK "url"`, or
+/// `HYPERLINK \l "bookmark"` for a place in the document (stored as `#bookmark`).
+fn hyperlink_instruction(instruction: &str) -> Option<String> {
+    let trimmed = instruction.trim();
+    let rest = trimmed.strip_prefix("HYPERLINK")?;
+    let quoted = rest.split('"').nth(1)?.to_owned();
+    if quoted.is_empty() {
+        return None;
+    }
+    if rest.contains("\\l") {
+        Some(format!("#{quoted}"))
+    } else {
+        Some(quoted)
+    }
+}
+
+/// A note body with its formatting and links, and whether anything beyond that was dropped
+/// (several paragraphs, tables, pictures, tracked changes).
+fn read_note_body(
+    note: &XmlNode,
+    styles: &Styles,
+    hyperlinks: &HashMap<String, String>,
+) -> (NoteBody, bool) {
+    let mut reader = NoteReader {
+        styles,
+        hyperlinks,
+        body: NoteBody::default(),
+        lossy: false,
+        after_marker: false,
+    };
     let mut paragraphs = 0usize;
     for child in note.elements() {
         match child.name.as_str() {
             "p" => {
                 paragraphs += 1;
                 if paragraphs > 1 {
-                    rich = true;
-                    if !text.is_empty() && !text.ends_with(' ') {
-                        text.push(' ');
+                    reader.lossy = true;
+                    if !reader.body.text.is_empty() && !reader.body.text.ends_with(' ') {
+                        reader.push(" ", &CharFormat::default());
                     }
                 }
-                collect_note_text(child, &mut text, &mut rich, &mut has_reference);
+                reader.paragraph(child);
             }
-            "tbl" | "sdt" | "customXml" => {
-                rich = true;
-                collect_note_text(child, &mut text, &mut rich, &mut has_reference);
+            "tbl" | "sdt" => {
+                reader.lossy = true;
+                reader.plain_text(child);
             }
             _ => {}
         }
     }
-    // Word puts a leading space after the automatic note marker; it is not part of the note.
-    if has_reference && let Some(stripped) = text.strip_prefix(' ') {
-        text = stripped.to_owned();
-    }
-    (text, rich)
-}
-
-fn collect_note_text(node: &XmlNode, out: &mut String, rich: &mut bool, has_reference: &mut bool) {
-    for child in node.elements() {
-        match child.name.as_str() {
-            "t" => out.push_str(&child.text()),
-            "tab" => out.push('\t'),
-            "br" | "cr" => out.push(' '),
-            "noBreakHyphen" => out.push('\u{2011}'),
-            "softHyphen" | "instrText" | "pPr" => {}
-            "footnoteRef" | "endnoteRef" => *has_reference = true,
-            "del" | "delText" | "drawing" | "pict" | "object" => *rich = true,
-            "hyperlink" | "smartTag" | "fldSimple" | "ins" => {
-                *rich = true;
-                collect_note_text(child, out, rich, has_reference);
-            }
-            "rPr" => {
-                // A note marker's style is not formatting the model would lose.
-                if child
-                    .elements()
-                    .any(|element| !matches!(element.name.as_str(), "rStyle" | "vertAlign"))
-                {
-                    *rich = true;
-                }
-            }
-            _ => collect_note_text(child, out, rich, has_reference),
-        }
-    }
+    (reader.body, reader.lossy)
 }
 
 // ------------------------------------------------------------------ pictures and fields
@@ -672,6 +805,8 @@ struct Images<'a> {
     /// Lower-case names of the bookmarks `REF` and `PAGEREF` fields point at. Such a bookmark
     /// is kept even when Word hides it (`_Ref...`), or the reference would lose its target.
     ref_targets: HashSet<String>,
+    /// External hyperlink relationship ids and their addresses.
+    hyperlinks: HashMap<String, String>,
 }
 
 impl<'a> Images<'a> {
@@ -687,6 +822,12 @@ impl<'a> Images<'a> {
             parts,
             decoded: RefCell::new(HashMap::new()),
             ref_targets: collect_ref_targets(document_xml),
+            hyperlinks: package
+                .document_relationships()
+                .into_iter()
+                .filter(|relationship| relationship.kind.ends_with("/hyperlink"))
+                .map(|relationship| (relationship.id, relationship.target))
+                .collect(),
         }
     }
 
@@ -1266,6 +1407,7 @@ struct Segment {
     images: Vec<InlineImage>,
     cross_refs: Vec<CrossRef>,
     ruby: Vec<Ruby>,
+    links: Vec<Link>,
     starts_page: bool,
 }
 
@@ -1279,6 +1421,7 @@ impl Segment {
             images: Vec::new(),
             cross_refs: Vec::new(),
             ruby: Vec::new(),
+            links: Vec::new(),
             starts_page,
         }
     }
@@ -1530,7 +1673,56 @@ fn parse_paragraph(
                 }
             }
             "bookmarkEnd" => {}
-            "hyperlink" | "smartTag" | "customXml" => {
+            "hyperlink" => {
+                // Word's own table of contents links to `_Toc` bookmarks; Libertum rebuilds
+                // that list, so those are not kept as links.
+                let url = child
+                    .attr("id")
+                    .and_then(|id| images.hyperlinks.get(id).cloned())
+                    .or_else(|| {
+                        child
+                            .attr("anchor")
+                            .filter(|name| !name.to_ascii_lowercase().starts_with("_toc"))
+                            .map(|name| format!("#{name}"))
+                    })
+                    .filter(|url| !url.trim().is_empty());
+                let index = segments.len() - 1;
+                let start = segments[index].text.len();
+                for run in child.children_named("r") {
+                    parse_run(
+                        run,
+                        styles,
+                        &mut segments,
+                        notes,
+                        images,
+                        &mut field,
+                        warnings,
+                    )?;
+                }
+                match url {
+                    Some(url) if segments.len() - 1 == index => {
+                        let end = segments[index].text.len();
+                        if start < end {
+                            let title = child.attr("tooltip").unwrap_or_default();
+                            segments[index]
+                                .links
+                                .push(Link::new(start..end, url).with_title(title));
+                            // The link look Word draws (blue, underlined) belongs to the
+                            // link, not to the text, so it comes off the runs.
+                            for run in &mut segments[index].runs {
+                                if run.range.start >= start && run.range.end <= end {
+                                    strip_link_look(&mut run.format);
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        warnings.push("a hyperlink was flattened to text".to_owned());
+                    }
+                }
+            }
+            "smartTag" | "customXml" => {
                 for run in child.children_named("r") {
                     parse_run(
                         run,
@@ -1592,6 +1784,7 @@ fn parse_paragraph(
             images,
             cross_refs,
             ruby,
+            links,
             starts_page,
         } = segment;
         let mut para = Paragraph::with_runs(BlockId(0), text, runs);
@@ -1613,9 +1806,23 @@ fn parse_paragraph(
         if !ruby.is_empty() {
             para.set_ruby(ruby);
         }
+        if !links.is_empty() {
+            para.set_links(links);
+        }
         paragraphs.push(para);
     }
     Ok((paragraphs, sect))
+}
+
+/// Takes off the look of Word's Hyperlink style: blue (Word's, or plain 0000FF) and underlined.
+fn strip_link_look(format: &mut CharFormat) {
+    let blue = |c: [u8; 4]| c[..3] == libertum_model::LINK_COLOUR[..3] || c[..3] == [0, 0, 255];
+    if format.colour.is_some_and(blue) {
+        format.colour = None;
+    }
+    if format.underline == Some(true) {
+        format.underline = None;
+    }
 }
 
 fn parse_run(
@@ -1747,16 +1954,18 @@ fn parse_run(
                     NoteKind::Endnote
                 };
                 let id = child.attr("id").and_then(|value| value.parse::<u32>().ok());
-                let text = id.and_then(|id| notes.text(kind, id));
-                match (id.is_some(), text) {
-                    (true, Some(text)) => {
+                let body = id.and_then(|id| notes.body(kind, id));
+                match (id.is_some(), body) {
+                    (true, Some(body)) => {
                         if let Some(segment) = segments.last_mut() {
                             let offset = segment.text.len();
-                            segment.notes.push(Note {
+                            segment.notes.push(Note::rich(
                                 kind,
                                 offset,
-                                text: text.to_owned(),
-                            });
+                                body.text.clone(),
+                                body.runs.clone(),
+                                body.links.clone(),
+                            ));
                         }
                     }
                     _ => warnings.push(format!(

@@ -40,7 +40,7 @@ struct Writer<'a> {
     baseline: Baseline,
     full: bool,
     out: String,
-    /// Notes in document order: kind is endnote, text.
+    /// Notes in document order: kind is endnote, body as HTML.
     notes: Vec<(bool, String)>,
 }
 
@@ -346,6 +346,10 @@ impl Writer<'_> {
             cuts.push(r.range.end);
         }
         cuts.extend(p.notes().iter().map(|n| n.offset));
+        for l in p.links() {
+            cuts.push(l.range.start);
+            cuts.push(l.range.end);
+        }
         cuts.retain(|&c| c <= text.len() && text.is_char_boundary(c));
         cuts.sort_unstable();
         cuts.dedup();
@@ -355,10 +359,9 @@ impl Writer<'_> {
                 self.image(image);
             }
             for note in p.notes().iter().filter(|n| n.offset == at) {
-                self.notes.push((
-                    note.kind == libertum_model::NoteKind::Endnote,
-                    note.text.clone(),
-                ));
+                let body = self.note_body(note, base);
+                self.notes
+                    .push((note.kind == libertum_model::NoteKind::Endnote, body));
                 let n = self.notes.len();
                 let _ = write!(
                     self.out,
@@ -377,6 +380,21 @@ impl Writer<'_> {
                 .find(|r| r.range.start <= at && at < r.range.end)
                 .map(|r| style_char.apply(&r.format))
                 .unwrap_or_else(|| style_char.clone());
+            for l in p
+                .links()
+                .iter()
+                .filter(|l| l.range.start == at && l.range.end > at)
+            {
+                self.out.push_str("<a href=\"");
+                escape_attr(&l.url, &mut self.out);
+                self.out.push('"');
+                if !l.title.is_empty() {
+                    self.out.push_str(" title=\"");
+                    escape_attr(&l.title, &mut self.out);
+                    self.out.push('"');
+                }
+                self.out.push('>');
+            }
             // A reading goes in `ruby` around its base; `rp` holds the brackets a browser
             // without ruby support shows.
             for _ in p.ruby().iter().filter(|r| r.range.start == at) {
@@ -388,7 +406,38 @@ impl Writer<'_> {
                 escape_text(&r.text, &mut self.out);
                 self.out.push_str("</rt><rp>)</rp></ruby>");
             }
+            for _ in p
+                .links()
+                .iter()
+                .filter(|l| l.range.end == next && l.range.start < next)
+            {
+                self.out.push_str("</a>");
+            }
         }
+    }
+
+    /// A note's body as HTML: plain text escaped, or formatted text and links written the way a
+    /// paragraph's are.
+    fn note_body(&mut self, note: &libertum_model::Note, base: StyleId) -> String {
+        if !note.is_rich() {
+            let mut out = String::new();
+            for (index, line) in note.text.split('\n').enumerate() {
+                if index > 0 {
+                    out.push_str("<br>");
+                }
+                escape_text(line, &mut out);
+            }
+            return out;
+        }
+        let mut body = Paragraph::with_runs(
+            libertum_model::BlockId(0),
+            note.text.clone(),
+            note.runs.clone(),
+        );
+        body.set_links(note.links.clone());
+        let saved = std::mem::take(&mut self.out);
+        self.inline(&body, base);
+        std::mem::replace(&mut self.out, saved)
     }
 
     fn bookmarks_at(&mut self, p: &Paragraph, at: usize) {
@@ -574,21 +623,14 @@ impl Writer<'_> {
         self.out
             .push_str("<section class=\"footnotes\">\n<hr>\n<ol>\n");
         let notes = std::mem::take(&mut self.notes);
-        for (index, (endnote, text)) in notes.iter().enumerate() {
+        for (index, (endnote, body)) in notes.iter().enumerate() {
             let n = index + 1;
             let _ = write!(self.out, "<li id=\"fn-{n}\"");
             if *endnote {
                 self.out.push_str(" data-kind=\"endnote\"");
             }
             self.out.push_str("><p>");
-            let mut first = true;
-            for line in text.split('\n') {
-                if !first {
-                    self.out.push_str("<br>");
-                }
-                first = false;
-                escape_text(line, &mut self.out);
-            }
+            self.out.push_str(body);
             let _ = writeln!(
                 self.out,
                 " <a href=\"#fnref-{n}\" class=\"footnote-back\">\u{21a9}</a></p></li>"

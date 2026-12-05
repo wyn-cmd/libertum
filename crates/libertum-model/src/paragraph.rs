@@ -8,6 +8,7 @@ use std::ops::Range;
 use crate::bookmark::Bookmark;
 use crate::field::DateTimeField;
 use crate::format::{CharFormat, ParaFormat, StyleId};
+use crate::link::Link;
 use crate::lists::ListItem;
 use crate::media::{CrossRef, InlineImage};
 use crate::note::{Note, NoteKind};
@@ -154,6 +155,10 @@ pub struct Paragraph {
     /// Sorted by start, non-overlapping, never empty.
     #[serde(default)]
     ruby: Vec<Ruby>,
+    /// Hyperlinks over ranges of this paragraph's text. Sorted by start, non-overlapping,
+    /// never empty, each with an address.
+    #[serde(default)]
+    links: Vec<Link>,
 }
 
 impl Paragraph {
@@ -170,6 +175,7 @@ impl Paragraph {
             cross_refs: Vec::new(),
             date_fields: Vec::new(),
             ruby: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -197,6 +203,9 @@ impl Paragraph {
 
     /// Replaces the notes and returns the old list.
     pub fn set_notes(&mut self, mut notes: Vec<Note>) -> Vec<Note> {
+        for note in &mut notes {
+            note.normalise();
+        }
         notes.sort_by_key(|note| note.offset);
         self.version += 1;
         std::mem::replace(&mut self.notes, notes)
@@ -316,6 +325,26 @@ impl Paragraph {
             .find(|r| r.range.start <= offset && offset < r.range.end)
     }
 
+    /// Hyperlinks in this paragraph, sorted by start.
+    pub fn links(&self) -> &[Link] {
+        &self.links
+    }
+
+    /// Replaces the links and returns the old list. Ranges are clamped to the text and snapped
+    /// to character boundaries; empty ranges, links with no address and overlaps are dropped.
+    pub fn set_links(&mut self, links: Vec<Link>) -> Vec<Link> {
+        let links = normalise_links(&self.text, links);
+        self.version += 1;
+        std::mem::replace(&mut self.links, links)
+    }
+
+    /// The link whose text covers byte `offset`, if any.
+    pub fn link_at(&self, offset: usize) -> Option<&Link> {
+        self.links
+            .iter()
+            .find(|l| l.range.start <= offset && offset < l.range.end)
+    }
+
     /// The first bookmark with `name` (Word names are case-insensitive).
     pub fn bookmark(&self, name: &str) -> Option<&Bookmark> {
         self.bookmarks
@@ -340,11 +369,7 @@ impl Paragraph {
             .map(|note| note.text.clone());
         self.notes.retain(|note| note.kind != NoteKind::Footnote);
         if let Some(text) = note {
-            self.notes.push(Note {
-                kind: NoteKind::Footnote,
-                offset: 0,
-                text,
-            });
+            self.notes.push(Note::plain(NoteKind::Footnote, 0, text));
         }
         self.notes.sort_by_key(|note| note.offset);
         self.version += 1;
@@ -396,6 +421,7 @@ impl Paragraph {
             && self.cross_refs == other.cross_refs
             && self.date_fields == other.date_fields
             && self.ruby == other.ruby
+            && self.links == other.links
     }
 
     /// Inserts `text` at byte offset `at`, keeping runs consistent, and bumps the version.
@@ -451,6 +477,7 @@ impl Paragraph {
         }
         grow_or_move_date_fields(&mut self.date_fields, at, n);
         grow_or_move_ruby(&mut self.ruby, at, n);
+        grow_or_move_links(&mut self.links, at, n);
         self.version += 1;
     }
 
@@ -723,6 +750,10 @@ impl Paragraph {
             r.range = moved(r.range.start)..moved(r.range.end);
         }
         self.ruby.retain(|r| r.range.start < r.range.end);
+        for l in &mut self.links {
+            l.range = moved(l.range.start)..moved(l.range.end);
+        }
+        self.links.retain(|l| l.range.start < l.range.end);
         self.version += 1;
         (removed, removed_runs)
     }
@@ -840,6 +871,26 @@ impl Paragraph {
             }
         }
         self.ruby = head_ruby;
+        // A link cut by the split stays a link on both sides.
+        let mut head_links = Vec::new();
+        let mut tail_links = Vec::new();
+        for l in std::mem::take(&mut self.links) {
+            if l.range.end <= at {
+                head_links.push(l);
+            } else if l.range.start >= at {
+                let mut l = l;
+                l.range = l.range.start - at..l.range.end - at;
+                tail_links.push(l);
+            } else {
+                let mut tail = l.clone();
+                tail.range = 0..l.range.end - at;
+                let mut head = l;
+                head.range.end = at;
+                head_links.push(head);
+                tail_links.push(tail);
+            }
+        }
+        self.links = head_links;
         Paragraph {
             id: new_id,
             version: 0,
@@ -852,6 +903,7 @@ impl Paragraph {
             cross_refs: tail_refs,
             date_fields: tail_fields,
             ruby: tail_ruby,
+            links: tail_links,
         }
     }
 
@@ -890,6 +942,12 @@ impl Paragraph {
             r.range = r.range.start + boundary..r.range.end + boundary;
         }
         self.ruby.extend(other.ruby);
+        for l in &mut other.links {
+            l.range = l.range.start + boundary..l.range.end + boundary;
+        }
+        self.links.extend(other.links);
+        // The two halves of a link cut by a split join again when the address matches.
+        self.links = merge_adjacent_links(std::mem::take(&mut self.links));
         self.runs.append(&mut other.runs);
         self.runs = normalise_runs(self.text.len(), std::mem::take(&mut self.runs));
         self.version += 1;
@@ -961,7 +1019,7 @@ impl Block {
 
 /// Puts runs in normal form: clamped to `len`, sorted, without empty ranges or empty
 /// formats, and with touching runs of equal format merged.
-fn normalise_runs(len: usize, mut runs: Vec<Run>) -> Vec<Run> {
+pub(crate) fn normalise_runs(len: usize, mut runs: Vec<Run>) -> Vec<Run> {
     for run in &mut runs {
         run.range.end = run.range.end.min(len);
     }
@@ -1042,6 +1100,57 @@ fn normalise_ruby(text: &str, mut ruby: Vec<Ruby>) -> Vec<Ruby> {
             continue;
         }
         out.push(r);
+    }
+    out
+}
+
+/// Keeps links inside the text, sorted and non-overlapping, each with an address.
+fn normalise_links(text: &str, mut links: Vec<Link>) -> Vec<Link> {
+    let len = text.len();
+    for l in &mut links {
+        let start = floor_char_boundary(text, l.range.start.min(len));
+        let end = ceil_char_boundary(text, l.range.end.min(len).max(start));
+        l.range = start..end;
+    }
+    links.retain(|l| l.range.start < l.range.end && !l.url.trim().is_empty());
+    links.sort_by_key(|l| l.range.start);
+    let mut out: Vec<Link> = Vec::with_capacity(links.len());
+    for l in links {
+        if let Some(last) = out.last()
+            && l.range.start < last.range.end
+        {
+            continue;
+        }
+        out.push(l);
+    }
+    merge_adjacent_links(out)
+}
+
+/// Text typed inside a link grows it; text at either edge stays outside.
+fn grow_or_move_links(links: &mut [Link], at: usize, n: usize) {
+    for l in links {
+        if at <= l.range.start {
+            l.range.start += n;
+            l.range.end += n;
+        } else if at < l.range.end {
+            l.range.end += n;
+        }
+    }
+}
+
+/// Joins neighbouring links with the same address and title into one.
+fn merge_adjacent_links(links: Vec<Link>) -> Vec<Link> {
+    let mut out: Vec<Link> = Vec::with_capacity(links.len());
+    for l in links {
+        if let Some(last) = out.last_mut()
+            && last.range.end == l.range.start
+            && last.url == l.url
+            && last.title == l.title
+        {
+            last.range.end = l.range.end;
+        } else {
+            out.push(l);
+        }
     }
     out
 }
