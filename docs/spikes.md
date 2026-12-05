@@ -34,7 +34,7 @@ The text after a tab is measured with `Cursor::from_byte_index(..).geometry(..)`
 **Cost** (release, this machine, single run):
 
 - 1,000 paragraphs with three tabs, 4 passes each: 69.5 µs per paragraph.
-- 5,000 paragraphs with three tabs: 588 ms, against 137 ms for the same text laid out once with zero-width boxes — **4.3×** the single-pass cost.
+- 5,000 paragraphs with three tabs: 588 ms, against 137 ms for the same text laid out once with zero-width boxes, **4.3×** the single-pass cost.
 - The cost grows with passes: left tabs fix about one tab per pass, so a paragraph with `k` tabs takes up to `k + 1` passes; right/centre/decimal converge in 2 passes.
 
 Only paragraphs containing a tab need this, so typing stays cheap (one paragraph, ~70 µs on top of a 0.3 ms layout), but full pagination of a table-heavy document (every paragraph with tabs) would pay the 4×. The two levers are: compute all left-tab widths in one pass by projecting `x` forward across the tabs already solved on the same line (the trace shows each pass fixes exactly one tab), and measure right/centre/decimal segment widths once in a separate mini-layout (independent of the box widths), which removes their second pass.

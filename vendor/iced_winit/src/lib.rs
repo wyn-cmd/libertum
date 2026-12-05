@@ -45,6 +45,29 @@ pub mod frame_cap {
 
     /// Frames per second; 0 means no ceiling.
     static MAX_FPS: AtomicU32 = AtomicU32::new(0);
+    /// Set while the window is not in front: redraws are held to one a second (Libertum patch).
+    static BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Puts the window on, or takes it off, the one-frame-a-second idle rate.
+    pub fn set_background(background: bool) {
+        BACKGROUND.store(background, Ordering::Relaxed);
+    }
+
+    /// The display's refresh rate in millihertz, 0 when unknown (Libertum patch).
+    static DISPLAY_MILLIHERTZ: AtomicU32 = AtomicU32::new(0);
+
+    /// Records the display's refresh rate in millihertz (`None` if the platform does not say).
+    pub fn set_display_millihertz(millihertz: Option<u32>) {
+        DISPLAY_MILLIHERTZ.store(millihertz.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// The display's refresh rate in frames per second, if the platform reported one.
+    pub fn display_fps() -> Option<f32> {
+        match DISPLAY_MILLIHERTZ.load(Ordering::Relaxed) {
+            0 => None,
+            mhz => Some(mhz as f32 / 1000.0),
+        }
+    }
 
     /// Sets the ceiling, or removes it with `None`. Takes effect from the next redraw.
     pub fn set_max_fps(fps: Option<u32>) {
@@ -57,6 +80,9 @@ pub mod frame_cap {
     /// it, so it lands a little before or after the nominal time, and a strict comparison
     /// would drop every second frame on a display whose rate equals the cap.
     pub fn min_interval() -> Option<Duration> {
+        if BACKGROUND.load(Ordering::Relaxed) {
+            return Some(Duration::from_millis(900));
+        }
         match MAX_FPS.load(Ordering::Relaxed) {
             0 => None,
             fps => Some(Duration::from_secs_f64(0.9 / f64::from(fps))),
@@ -1034,7 +1060,21 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
-                                window.last_present = Some(Instant::now());
+                                let now = Instant::now();
+                                // The refresh rate is asked for about once a second: reading
+                                // the monitor on every frame would be wasted work.
+                                if window
+                                    .last_present
+                                    .is_none_or(|last| now.duration_since(last).as_millis() > 1000)
+                                {
+                                    frame_cap::set_display_millihertz(
+                                        window
+                                            .raw
+                                            .current_monitor()
+                                            .and_then(|m| m.refresh_rate_millihertz()),
+                                    );
+                                }
+                                window.last_present = Some(now);
                             }
                             Err(error) => match error {
                                 compositor::SurfaceError::OutOfMemory => {

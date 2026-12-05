@@ -1,13 +1,12 @@
-"""Generates tests/fixtures/odt/rich.odt with odfpy.
-
-The fixture is deliberately written by a different implementation (odfpy follows the ODF 1.2
-schema) so libertum-odt's importer is tested against foreign XML rather than only against its
-own writer. Regenerate it with:
-
-    py -3 tools/make_odt_fixture.py
-
-It needs odfpy (`py -3 -m pip install odfpy`).
-"""
+# Generates tests/fixtures/odt/rich.odt with odfpy.
+#
+# The fixture is deliberately written by a different implementation (odfpy follows the ODF 1.2
+# schema) so libertum-odt's importer is tested against foreign XML rather than only against its
+# own writer. Regenerate it with:
+#
+#     py -3 tools/make_odt_fixture.py
+#
+# It needs odfpy (`py -3 -m pip install odfpy`).
 
 from pathlib import Path
 

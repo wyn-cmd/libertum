@@ -566,6 +566,8 @@ pub struct CanvasProps {
     pub paper: Option<[u8; 4]>,
     /// Caret rectangle in page coordinates, drawn as an overlay (never baked into the bitmap).
     pub caret: Option<CaretRect>,
+    /// The caret's weight and slant, following the text typed there.
+    pub caret_style: CaretStyle,
     /// Selection highlight rectangles in page coordinates.
     pub selection: Vec<SelectionRect>,
     /// The text Find found last, in page coordinates: drawn in a stronger colour over the
@@ -605,6 +607,93 @@ pub struct CanvasProps {
     /// Shared cache for the page-strip metrics, so a draw or a pointer event does not
     /// rebuild the document's page-sized vectors.
     pub metrics_cache: Arc<MetricsCache>,
+}
+
+/// Thickness of the caret bar in logical pixels, and of a bold one.
+const CARET_THICKNESS: f32 = 1.5;
+const CARET_THICKNESS_BOLD: f32 = 2.5;
+
+/// The quads (bounds in logical pixels, opacity) that draw the caret in `rect`.
+///
+/// - Upright text: one bar.
+/// - Bold text: a heavier bar.
+/// - Italic text: a bar leaning right by the style's angle. A quad cannot be sheared, so it
+///   is drawn one *physical* pixel row at a time, each row shifted to the right place, with the
+///   pixels at either end of a row partly covered where the edge falls inside them. That gives
+///   the smooth edge of a slanted line at the display's own resolution, not a staircase.
+/// - Vertical text, where lines run down the page: a bar across the column, horizontal and
+///   never slanted.
+///
+/// `sf` is the number of physical pixels to a logical pixel.
+fn caret_quads(
+    rect: Rectangle,
+    sf: f32,
+    style: CaretStyle,
+    vertical: bool,
+) -> Vec<(Rectangle, f32)> {
+    let thickness = if style.bold {
+        CARET_THICKNESS_BOLD
+    } else {
+        CARET_THICKNESS
+    };
+    if vertical {
+        let bar = Rectangle::new(rect.position(), Size::new(rect.width, thickness));
+        return vec![(bar, 1.0)];
+    }
+    let tan = style.slant_deg.clamp(0.0, 30.0).to_radians().tan();
+    if tan <= 0.0 {
+        let bar = Rectangle::new(rect.position(), Size::new(thickness, rect.height));
+        return vec![(bar, 1.0)];
+    }
+    let sf = sf.max(0.1);
+    // Everything below is in physical pixels, then divided back.
+    let width = thickness * sf;
+    let x_base = rect.x * sf;
+    let y_top = (rect.y * sf).round();
+    let rows = ((rect.height * sf).round() as usize).max(1);
+    // The lean pivots near the baseline (three quarters of the way down), as italic text does.
+    let pivot = rows as f32 * 0.75;
+    let mut quads = Vec::with_capacity(rows * 2);
+    for row in 0..rows {
+        let start = x_base + (pivot - (row as f32 + 0.5)) * tan;
+        let end = start + width;
+        let first = start.floor();
+        let last = end.floor();
+        let y = (y_top + row as f32) / sf;
+        let mut put = |from: f32, to: f32, alpha: f32| {
+            if to > from && alpha > 0.0 {
+                quads.push((
+                    Rectangle::new(
+                        Point::new(from / sf, y),
+                        Size::new((to - from) / sf, 1.0 / sf),
+                    ),
+                    alpha,
+                ));
+            }
+        };
+        if first == last {
+            // Inside one pixel: partly covered.
+            put(first, first + 1.0, end - start);
+        } else {
+            put(first, first + 1.0, first + 1.0 - start);
+            put(first + 1.0, last, 1.0);
+            put(last, last + 1.0, end - last);
+        }
+    }
+    quads
+}
+
+/// The slant used for the caret when italic is on but the text before it is upright, so the
+/// angle of the italic text to come is not known yet: the usual synthetic oblique.
+pub const FALLBACK_SLANT_DEG: f32 = 14.0;
+
+/// How the caret is drawn to match the text typed at it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaretStyle {
+    /// Bold text: a heavier bar.
+    pub bold: bool,
+    /// Italic text: how far the bar leans to the right, in degrees (0 upright).
+    pub slant_deg: f32,
 }
 
 /// Where a music player stands.
@@ -1686,13 +1775,22 @@ where
                 )
                 && rect.intersects(&bounds)
             {
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle::new(rect.position(), Size::new(1.5, rect.height)),
-                        ..Quad::default()
-                    },
-                    palette.primary.strong.color,
-                );
+                let colour = palette.primary.strong.color;
+                for (bounds, alpha) in caret_quads(
+                    rect,
+                    m.sf,
+                    self.props.caret_style,
+                    self.props.composition_vertical,
+                ) {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds,
+                            snap: false,
+                            ..Quad::default()
+                        },
+                        colour.scale_alpha(alpha),
+                    );
+                }
             }
 
             // Vertical text: the composition runs down the column from the caret, a character to
@@ -2005,6 +2103,7 @@ mod tests {
             source: view.source.clone(),
             paper: None,
             caret,
+            caret_style: CaretStyle::default(),
             selection: Vec::new(),
             find: Vec::new(),
             spell: Vec::new(),
@@ -2296,5 +2395,79 @@ mod wheel_tests {
         // One update cannot jump the zoom; the same limits apply as for pixel wheel deltas.
         assert_eq!(pinch_zoom_factor(10.0), 1.25);
         assert_eq!(pinch_zoom_factor(-10.0), 0.8);
+    }
+
+    /// The area a set of caret quads covers (opacity times area), in physical pixels.
+    fn covered(quads: &[(Rectangle, f32)], sf: f32) -> f32 {
+        quads
+            .iter()
+            .map(|(r, alpha)| r.width * sf * r.height * sf * alpha)
+            .sum()
+    }
+
+    #[test]
+    fn a_leaning_caret_has_one_row_per_physical_pixel_and_keeps_its_weight() {
+        let rect = Rectangle::new(Point::new(100.0, 50.0), Size::new(1.0, 20.0));
+        for sf in [1.0_f32, 1.5, 2.0] {
+            let style = CaretStyle {
+                bold: false,
+                slant_deg: 14.0,
+            };
+            let quads = caret_quads(rect, sf, style, false);
+            let rows = (20.0 * sf).round();
+            // Each row's coverage adds up to the bar's width however its edges fall.
+            let expected = CARET_THICKNESS * sf * rows;
+            assert!(
+                (covered(&quads, sf) - expected).abs() < 0.01 * expected,
+                "sf {sf}: {} against {expected}",
+                covered(&quads, sf)
+            );
+            // The top of the bar leans right of its foot.
+            let top = quads.first().expect("rows").0.x;
+            let foot = quads.last().expect("rows").0.x;
+            assert!(top > foot, "sf {sf}");
+            // Rows are one physical pixel tall.
+            assert!((quads[0].0.height * sf - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn bold_widens_the_bar_and_both_widens_the_lean() {
+        let rect = Rectangle::new(Point::new(10.0, 10.0), Size::new(1.0, 16.0));
+        let plain = caret_quads(rect, 1.0, CaretStyle::default(), false);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].0.width, CARET_THICKNESS);
+        let bold = CaretStyle {
+            bold: true,
+            slant_deg: 0.0,
+        };
+        assert_eq!(
+            caret_quads(rect, 1.0, bold, false)[0].0.width,
+            CARET_THICKNESS_BOLD
+        );
+        let both = CaretStyle {
+            bold: true,
+            slant_deg: 14.0,
+        };
+        let quads = caret_quads(rect, 1.0, both, false);
+        assert!(
+            (covered(&quads, 1.0) - CARET_THICKNESS_BOLD * 16.0).abs() < 0.2,
+            "{}",
+            covered(&quads, 1.0)
+        );
+    }
+
+    #[test]
+    fn in_vertical_text_the_caret_is_a_horizontal_bar_whatever_the_style() {
+        // As the layout reports it there: wide across the column, thin along it.
+        let rect = Rectangle::new(Point::new(40.0, 30.0), Size::new(18.0, 1.0));
+        let style = CaretStyle {
+            bold: true,
+            slant_deg: 14.0,
+        };
+        let quads = caret_quads(rect, 2.0, style, true);
+        assert_eq!(quads.len(), 1, "never slanted");
+        assert_eq!(quads[0].0.width, 18.0);
+        assert_eq!(quads[0].0.height, CARET_THICKNESS_BOLD);
     }
 }

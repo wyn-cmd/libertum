@@ -1,4 +1,4 @@
-# Libertum — Implementation Plan
+# Libertum: Implementation Plan
 
 Libertum is a cross-platform (Windows, macOS, Linux) desktop word processor written in Rust. It is built for long-form writing, such as books and documents of several hundred pages, and must stay responsive on modest hardware. It edits DOCX and ODT natively and has a WYSIWYG Markdown mode. The interface follows Apple Pages: the document canvas sits on the left and a collapsible formatting sidebar on the right.
 
@@ -338,7 +338,7 @@ WYSIWYG Markdown editing in the same editor was chosen. The known risk is that r
 
 Each phase should end with a working, runnable app. Keep commits small. Do not start a phase until the previous phase's acceptance criteria pass.
 
-### Phase 0 — Foundations and risk spikes
+### Phase 0: Foundations and risk spikes
 
 - Create the workspace skeleton, CI (fmt, clippy `-D warnings`, test on all three OSes), and a basic Iced window with a toolbar, empty canvas and collapsible sidebar.
 - **Spike A, rendering:** shape 500 pages of generated text with parley, rasterise visible pages with tiny-skia + swash, and display them in an Iced canvas widget with scrolling and zoom. Measure the budgets in §2.
@@ -349,7 +349,7 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 
 ✅ Acceptance: scrolling 500 generated pages at 60 fps on the min-spec target in CPU mode, GPU mode working on a capable machine, and the spike report is written.
 
-### Phase 1 — Model and plain-text editing
+### Phase 1: Model and plain-text editing
 
 - Build `libertum-model` (blocks, paragraphs, operations, transactions, undo/redo) and `libertum-editor` (cursor, selection, movement, typing, deletion, clipboard as plain text).
 - Add paragraph layout caching and the basic pagination engine (fixed A4/Letter page, no headers or footers yet), with incremental re-pagination.
@@ -357,7 +357,7 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 
 ✅ Acceptance: typing in the middle of the 1,000-page corpus meets the keystroke budget, undo/redo works across 1,000 steps, and the proptest suite passes.
 
-### Phase 2 — Rich formatting and the sidebar
+### Phase 2: Rich formatting and the sidebar
 
 - Add the style sheet and style resolution, character and paragraph properties, and lists.
 - Build the full Format tab of the sidebar, bound to the selection with mixed-state display, plus keyboard shortcuts for bold, italic and the rest.
@@ -365,20 +365,20 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 
 ✅ Acceptance: every Format tab control works on a selection spanning multiple paragraphs, and undo restores the formatting exactly.
 
-### Phase 3 — DOCX core
+### Phase 3: DOCX core
 
 - Import and export of core text: styles, runs, paragraphs, lists, page breaks, and the preserved-parts mechanism.
 - Open and save from the file menu (`rfd`), track dirty state, and prompt to save on close.
 
 ✅ Acceptance: the fixture round-trip tests pass, exported files open in Word and LibreOffice without repair prompts, and a 500-page DOCX meets the open/save budgets.
 
-### Phase 4 — ODT core
+### Phase 4: ODT core
 
 - Same scope as Phase 3, for ODT.
 
 ✅ Acceptance: same as Phase 3, using LibreOffice as the reference.
 
-### Phase 5 — Page layout
+### Phase 5: Page layout
 
 - Sections, page size, margins and orientation; headers and footers (first, odd, even); page-number fields; columns.
 - Build the Document tab in the sidebar.
@@ -388,9 +388,9 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 
 ✅ Acceptance: page layout fixtures render with the same page count as LibreOffice ±2%. This is an estimate-level target, because font metrics differ between engines.
 
-### Phase 6 — Book features
+### Phase 6: Book features
 
-> Pulled forward (2026-11-10, at the maintainer's request): a **tables** slice is implemented — `Block::Table`, row-based pagination with repeated header rows, cell editing and a Table menu, plus DOCX round-trip. See `docs/decisions.md`. Footnotes, endnotes, bookmarks, images and table styles remain.
+> Pulled forward (2026-11-10, at the maintainer's request): a **tables** slice is implemented: `Block::Table`, row-based pagination with repeated header rows, cell editing and a Table menu, plus DOCX round-trip. See `docs/decisions.md`. Footnotes, endnotes, bookmarks, images and table styles remain.
 >
 > Audited 2026-11-11 (third pass): **done.** The navigation slice, tables/TOC, footnotes/endnotes, bookmarks with cross-references, inline images and named table styles are in, with DOCX, ODT and RTF import/export for each. Table rows split across pages (unless kept together) with repeated header rows, and merged cells can be merged and split. The acceptance run is 343 pages with 200 footnotes, a 10-entry TOC, 20 images, 10 bookmarks, 2 cross-references and a banded table spanning four pages with one split row; see `docs/STATUS.md`.
 
@@ -403,20 +403,20 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 
 ✅ Acceptance (met 2026-11-11, `novel_notes_acceptance`): a 300-page novel fixture with 200 footnotes, a table of contents and images opens, edits and saves within budget, and round-trips cleanly.
 
-### Phase 7 — Markdown mode
+### Phase 7: Markdown mode
 
 - Build `libertum-markdown` as described in §7: continuous view, mode-aware sidebar, and source-span preservation.
 
 ✅ Acceptance: the byte-identical no-edit round-trip passes on every fixture, and edited files keep their detected conventions.
 
-### Phase 7b — RTF
+### Phase 7b: RTF
 
 - Build `libertum-rtf` as described in §6.5: tokeniser, model mapping, writer and the raw-token preservation of unknown destinations.
 - Enable Open…/Save As for `.rtf` and add `.rtf` to the home screen's Open filter. Independent of the Markdown phase; schedule it once the DOCX and ODT paths exist.
 
 ✅ Acceptance: every `.rtf` fixture round-trips with no edit, exported files open in Word, LibreOffice and Pages without a repair prompt, and a 500-page RTF opens within the §2 budgets.
 
-### Phase 8 — Polish
+### Phase 8: Polish
 
 > Done 2026-11-11: find and replace, autosave with crash recovery, recent files, the Settings window, drag and drop, right-click context menus and the accessibility audit. The native `.lbtd` format specified in `docs/format-libertum-native.md` was built alongside it (worth its own line in the next release notes).
 
@@ -425,7 +425,7 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 - Optional, if time permits: spellcheck (evaluate the `spellbook` crate with Hunspell dictionaries, and check its licence first) and PDF export.
 - An accessibility pass: keyboard reachability of every sidebar control. Screen-reader support depends on Iced's accessibility status at the time, so record what is and isn't possible.
 
-### Phase 9 — CI, packaging, release
+### Phase 9: CI, packaging, release
 
 > Partly done 2026-11-12: the CI matrix (Windows, macOS Apple Silicon and Intel, Linux) runs fmt, clippy, the tests and a release build, uploads each platform's build, and packs a Windows installer. The installer is a small dependency-free program of our own (`crates/libertum-installer`) that carries the program and runs `packaging/windows/install.ps1` (per-user install, Start menu and desktop shortcuts, "Open with" registration for `.lbtd`, `.odt`, `.docx`, `.rtf` and `.md`, an uninstaller); `cargo-dist` and an MSI were not needed for that. Linux has a `.deb` and an `.rpm` from `packaging/linux/build-packages.sh` (binary, desktop entry, icon, the `.lbtd` MIME type and the licence notices; built and installed by CI on Ubuntu 24.04), and `cargo-dist` was again not needed. Release 0.1.3 is on GitHub, built by CI from `main`, with the `.dmg`/`.app` bundle and its macOS document types, the AppImage, the performance regression job and the LibreOffice page-count job all in place. Still open: signing and notarisation (out of scope, as below), and installing the `.rpm` on a real RPM distribution.
 
@@ -435,7 +435,7 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 - Code signing and notarisation are **out of scope**: no certificate authority will issue one for this project, so installers ship unsigned and the documentation says so (Windows SmartScreen needs "More info" → "Run anyway" the first time).
 - Add a performance regression job that runs the criterion benches against the previous release.
 
-### Phase 10 — Document stitching (post-v1, priority 1)
+### Phase 10: Document stitching (post-v1, priority 1)
 
 > Done 2026-11-12 (`crates/libertum-app/src/stitch.rs`; home screen Stitch… or View > Stitch Documents…): order, section per source, styles matched by name and remapped, list groups renumbered, one table of contents rebuilt from every chapter, clashing bookmarks renamed with their references, built in one pass (three 150-page files in under 50 ms). Not done: style matching by formatting, the "number continuously" choice, the output-format choice in the dialog (the stitched book is a new unsaved document, saved in any format), and the summary of changes.
 
@@ -445,10 +445,10 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 - **Safety:** stitch into a new file (or an explicit "Replace current document" choice), keep each source untouched, and show a summary of what will change. Fixtures for same/different styles, section starts, lists and TOC.
 - **Acceptance:** stitch three documents in a chosen order and the combined book opens with the expected block order, styles, chapter order and TOC; undo is not needed because stitching is a new document.
 
-### Phase 11 — Chapter HTML export and local tag suggestions (post-v1, priority 2)
+### Phase 11: Chapter HTML export and local tag suggestions (post-v1, priority 2)
 
 - **Chapter selection:** the writer sets the chapter heading level (for example Heading 1) and chooses *latest chapter* or a range from a start heading to the heading before the next heading of that level. Settings persist in the document/settings.
-- **HTML for AO3:** export a fragment (not a full page) with only the markup AO3 accepts — paragraphs, `em`, `strong`, `blockquote`, `ul`/`ol`/`li`, headings, horizontal rules and line breaks — with correct escaping and no page furniture. Copy-to-clipboard is the primary action; Save as `.html` is secondary.
+- **HTML for AO3:** export a fragment (not a full page) with only the markup AO3 accepts (paragraphs, `em`, `strong`, `blockquote`, `ul`/`ol`/`li`, headings, horizontal rules and line breaks) with correct escaping and no page furniture. Copy-to-clipboard is the primary action; Save as `.html` is secondary.
 - **Tags:** a local tag vocabulary stored in settings; BM25 (or another local ranking method) scores the chapter text against tag names, and the writer reviews/edits the suggested tags. No network call and no automatic tagging: the writer stays in control. Tag rules (rating, warning, fandom, relationship, character, freeform) are kept separate.
 - **Acceptance:** a fixture book exports the expected chapter only; the fragment pastes into AO3's HTML editor with correct emphasis, lists, headings and quotation marks; tag suggestions are deterministic and explainable.
 
@@ -456,7 +456,7 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 
 
 
-### Phase 12 — Proofreading mode and AO3 sync (post-v1, priority 3)
+### Phase 12: Proofreading mode and AO3 sync (post-v1, priority 3)
 
 - **Local first:** a proofreading mode that opens a local document, tracks pending edits and can compare a revised chapter with the version last synced.
 - **AO3 connection:** AO3 has no official public API. Any sync must be a user-initiated, documented workflow (for example importing an author's own downloaded draft/HTML or a browser-assisted session), must never store passwords or session cookies in plain text, and must respect AO3's terms, rate limits and robots policy. The app must work fully offline; a sync failure never loses a local edit.
