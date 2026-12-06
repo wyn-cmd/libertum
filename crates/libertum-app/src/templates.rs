@@ -275,14 +275,26 @@ fn formatted(id: u64, text: &str, format: CharFormat, props: ParaProps) -> Parag
 /// indent, page numbers top right; the title and byline centred, then the first chapter
 /// heading (centred, bold, body size) and an empty body paragraph.
 //
-// TODO(Phase 5): the running header text (surname / short title) beside the page number.
+// Running header uses the surname and short title since the full title is too long for the margin.
 fn manuscript(page: PageSetup) -> NewDocument {
+    let header_text = {
+        let join = |surname: &str, short_title: &str, title: &str| -> String {
+            if surname.is_empty() || short_title.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{}/{}", surname, short_title)
+            }
+        };
+        join(page.surname.trim(), page.short_title.trim(), page.title.trim())
+    };
     let options = LayoutOptions {
         font_preference: serif_fonts(&[]),
         base_size_pt: MANUSCRIPT_SIZE_PT,
         ..LayoutOptions::default()
     };
     let mut styles = StyleSheet::with_defaults("Times New Roman", MANUSCRIPT_SIZE_PT);
+    styles.header_text = header_text.into();
+    styles.page_numbers = PageNumberAlignment::Right.into();
     styles.para_defaults.space_after_pt = 0.0;
     styles.para_defaults.line_spacing = LineSpacing::Multiple(2.0);
     restyle(
