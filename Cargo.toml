@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -16,6 +16,7 @@ libertum-render = { path = "crates/libertum-render" }
 libertum-docx = { path = "crates/libertum-docx" }
 libertum-odt = { path = "crates/libertum-odt" }
 libertum-rtf = { path = "crates/libertum-rtf" }
+libertum-doc = { path = "crates/libertum-doc" }
 libertum-formats-common = { path = "crates/libertum-formats-common" }
 libertum-native = { path = "crates/libertum-native" }
 libertum-library = { path = "crates/libertum-library" }

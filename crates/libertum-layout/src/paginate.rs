@@ -8,8 +8,9 @@ use parley::editing::Cursor;
 use parley::layout::Affinity;
 
 use libertum_model::{
-    Align, DEFAULT_CELL_MARGIN_PT, Document, HeaderFooter, HeadersFooters, HfKind, HfVariant,
-    PageNumberHorizontal, PageNumberVertical, PageNumbering, ResolvedChar, Section, TableBorders,
+    Align, CharFormat, DEFAULT_CELL_MARGIN_PT, Document, HeaderFooter, HeadersFooters, HfKind,
+    HfVariant, PageNumberHorizontal, PageNumberVertical, PageNumbering, ResolvedChar, Section,
+    TableBorders,
 };
 
 use crate::engine::{Engine, EngineStats, FontReport, LayoutOptions, ParagraphLayout};
@@ -846,10 +847,16 @@ impl LayoutState {
 
     /// A layout snapshot for one line of header or footer text, in the document's default
     /// character formatting.
-    fn furniture_snapshot(&self, id: u64, text: &str, align: Align) -> ParagraphSnapshot {
+    fn furniture_snapshot(
+        &self,
+        id: u64,
+        text: &str,
+        align: Align,
+        format: &CharFormat,
+    ) -> ParagraphSnapshot {
         let mut snap = ParagraphSnapshot::new(id, text);
-        snap.version = self.furniture_version(text, align);
-        snap.base = Some(self.furniture_style.clone());
+        snap.version = self.furniture_version(text, align, format);
+        snap.base = Some(self.furniture_style_for(format));
         snap.align = align;
         snap.space_before_pt = 0.0;
         snap.space_after_pt = 0.0;
@@ -857,18 +864,52 @@ impl LayoutState {
     }
 
     /// Cache version of a furniture layout: everything that changes its shaping.
-    fn furniture_version(&self, text: &str, align: Align) -> u64 {
+    fn furniture_version(&self, text: &str, align: Align, format: &CharFormat) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut h);
         align.hash(&mut h);
+        format!("{format:?}").hash(&mut h);
         self.furniture_epoch.hash(&mut h);
         h.finish()
     }
 
+    /// The furniture style with a header's own character formatting over it.
+    fn furniture_style_for(&self, format: &CharFormat) -> SpanStyle {
+        if *format == CharFormat::default() {
+            return self.furniture_style.clone();
+        }
+        let mut style = self.furniture_style.clone();
+        if let Some(family) = &format.family {
+            style.family = Some(family.clone());
+        }
+        if let Some(size) = format.size_pt {
+            style.font_size = size;
+        }
+        if let Some(weight) = format.weight {
+            style.weight = weight;
+        }
+        if let Some(italic) = format.italic {
+            style.italic = italic;
+        }
+        if let Some(underline) = format.underline {
+            style.underline = underline;
+        }
+        if let Some(colour) = format.colour {
+            style.color = colour;
+        }
+        style
+    }
+
     /// Height of `text` laid out at `width`, points, with page fields shown as four digits.
-    fn measure_furniture(&mut self, text: &str, align: Align, width: f32) -> f32 {
+    fn measure_furniture(
+        &mut self,
+        text: &str,
+        align: Align,
+        format: &CharFormat,
+        width: f32,
+    ) -> f32 {
         let text = measurement_text(text);
-        let snap = self.furniture_snapshot(FURNITURE_ID_BASE, &text, align);
+        let snap = self.furniture_snapshot(FURNITURE_ID_BASE, &text, align, format);
         lock(&self.engine)
             .metrics(&snap, width)
             .heights
@@ -959,7 +1000,7 @@ impl LayoutState {
                     if hf.is_empty() {
                         continue;
                     }
-                    let height = self.measure_furniture(&hf.text, hf.align, width);
+                    let height = self.measure_furniture(&hf.text, hf.align, &hf.char, width);
                     let distance = section.header_footer_distance(kind);
                     match kind {
                         HfKind::Header => top = top.max(distance + height),
@@ -1719,7 +1760,8 @@ impl LayoutState {
             (width * 0.8, 0.0)
         };
         let sized = |id: u64, size: f32| {
-            let mut snap = self.furniture_snapshot(id, &watermark.text, Align::Start);
+            let mut snap =
+                self.furniture_snapshot(id, &watermark.text, Align::Start, &CharFormat::default());
             let colour = [0, 0, 0, 255];
             snap.base = Some(SpanStyle {
                 weight: libertum_model::BOLD,
@@ -2067,8 +2109,9 @@ impl LayoutState {
                 continue;
             }
             let id = self.furniture_id(pg.section, kind, variant);
-            let snap = self.furniture_snapshot(id, &text, hf.align);
-            let layout = lock(&self.engine).full(&snap, sheet.content_width());
+            let snap = self.furniture_snapshot(id, &text, hf.align, &hf.char);
+            let indent = hf.indent_left_pt;
+            let layout = lock(&self.engine).full(&snap, (sheet.content_width() - indent).max(36.0));
             let distance = self.section(pg.section).header_footer_distance(kind);
             let y = match kind {
                 HfKind::Header => distance,
@@ -2077,7 +2120,7 @@ impl LayoutState {
             out.push(Decoration::Text {
                 layout,
                 text,
-                x: sheet.margins.left,
+                x: sheet.margins.left + indent,
                 y,
                 sheet: on_sheet,
             });
@@ -2208,7 +2251,7 @@ impl LayoutState {
         width: f32,
         spans: Vec<(std::ops::Range<usize>, SpanStyle)>,
     ) -> Arc<ParagraphLayout> {
-        let mut snap = self.furniture_snapshot(id, text, Align::Start);
+        let mut snap = self.furniture_snapshot(id, text, Align::Start, &CharFormat::default());
         snap.base = Some(style);
         snap.version = {
             use std::hash::{Hash, Hasher};

@@ -74,21 +74,26 @@ pub enum PageTheme {
 
 /// The most frames per second the window is redrawn at while scrolling or typing. It can only
 /// lower the rate: the display's refresh rate still applies, so 90 does nothing on a 60 Hz screen.
+/// `Auto` starts at 60 and climbs to the display's refresh rate while the machine holds each
+/// step (see `autocap`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameCap {
+    /// Also what a file saved when this was "no limit" loads as.
     #[default]
-    Unlimited,
+    #[serde(alias = "unlimited")]
+    Auto,
     Fps30,
     Fps60,
     Fps90,
 }
 
 impl FrameCap {
-    /// The ceiling in frames per second, or `None` for no ceiling.
+    /// The fixed ceiling in frames per second, or `None` for no ceiling. `Auto` has no fixed
+    /// ceiling: it is chosen at run time by `autocap::AutoCap`.
     pub fn max_fps(self) -> Option<u32> {
         match self {
-            Self::Unlimited => None,
+            Self::Auto => None,
             Self::Fps30 => Some(30),
             Self::Fps60 => Some(60),
             Self::Fps90 => Some(90),
@@ -216,6 +221,10 @@ pub struct Settings {
     /// Clients the writer chose "Always allow" for, by the name they announce. The name is the
     /// client's own claim; the bearer token is what keeps strangers out.
     pub mcp_trusted_clients: Vec<String>,
+    /// The secret MCP clients send, kept between launches so a tool connected once keeps
+    /// working. Made on first use; `None` (or an invalid value) means make a new one. Stored in
+    /// the settings file, which is readable only by the user on Linux and macOS.
+    pub mcp_token: Option<String>,
     /// Programs the writer saved to run as MCP servers from the tool runner.
     pub mcp_servers: Vec<McpServerConfig>,
     /// Most memory one recipe script may hold, in megabytes (developer mode). 512 MB by default.
@@ -439,7 +448,7 @@ impl Default for Settings {
             show_performance: false,
             antialiasing: true,
             page_previews: false,
-            frame_cap: FrameCap::Unlimited,
+            frame_cap: FrameCap::Auto,
             render_tier: None,
             page_quality: PageQuality::Auto,
             page_theme: PageTheme::Document,
@@ -465,6 +474,7 @@ impl Default for Settings {
             mcp_enabled: false,
             mcp_allow_edits: false,
             mcp_trusted_clients: Vec::new(),
+            mcp_token: None,
             mcp_servers: Vec::new(),
             script_memory_mb: default_script_memory_mb(),
             script_total_memory_mb: default_script_total_memory_mb(),
@@ -564,7 +574,7 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, self.to_toml()?)?;
+        write_private(path, self.to_toml()?.as_bytes())?;
         Ok(())
     }
 
@@ -591,6 +601,28 @@ impl Settings {
         };
         (settings, Some(path))
     }
+}
+
+/// Writes `contents` to `path` so that only the user can read it (mode 0600 on Linux and
+/// macOS). The settings hold the MCP token, which lets a program that has it edit documents.
+#[cfg(unix)]
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // A file that already existed keeps its old mode through `mode`, so set it as well.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, contents)
 }
 
 #[cfg(test)]
@@ -664,14 +696,16 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_cap_defaults_to_none_and_survives_a_save() {
+    fn the_frame_cap_defaults_to_auto_and_survives_a_save() {
         assert_eq!(Settings::default().frame_cap.max_fps(), None);
         let old = Settings::from_toml("theme = \"dark\"").expect("parse");
         assert_eq!(
             old.frame_cap,
-            FrameCap::Unlimited,
+            FrameCap::Auto,
             "an older file has no frame_cap"
         );
+        let old = Settings::from_toml("frame_cap = \"unlimited\"").expect("parse");
+        assert_eq!(old.frame_cap, FrameCap::Auto, "no limit became Auto");
         for (cap, fps) in [
             (FrameCap::Fps30, 30),
             (FrameCap::Fps60, 60),
@@ -684,6 +718,13 @@ mod tests {
             let back = Settings::from_toml(&saved.to_toml().expect("save")).expect("load");
             assert_eq!(back.frame_cap.max_fps(), Some(fps));
         }
+        let saved = Settings {
+            frame_cap: FrameCap::Auto,
+            ..Settings::default()
+        };
+        let back = Settings::from_toml(&saved.to_toml().expect("save")).expect("load");
+        assert_eq!(back.frame_cap, FrameCap::Auto);
+        assert_eq!(back.frame_cap.max_fps(), None);
     }
 
     #[test]
@@ -747,6 +788,7 @@ mod tests {
             mcp_enabled: true,
             mcp_allow_edits: true,
             mcp_trusted_clients: vec!["Example Editor".to_owned()],
+            mcp_token: Some("t".repeat(40)),
             mcp_servers: vec![McpServerConfig {
                 name: "Notes".to_owned(),
                 command_line: "npx -y some-server".to_owned(),
@@ -1049,5 +1091,24 @@ mcp_allow_edits = true
         original.save_to(&path).expect("save");
         assert_eq!(Settings::load_from(&path).expect("load"), original);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_settings_file_is_readable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("libertum-settings-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        std::fs::create_dir_all(&dir).expect("dir");
+        // A file that already exists with a looser mode is tightened too.
+        std::fs::write(&path, "x").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        Settings::default().save_to(&path).expect("save");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

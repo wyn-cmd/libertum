@@ -8,6 +8,7 @@ mod client;
 mod host;
 mod protocol;
 mod server;
+pub mod stdio;
 pub mod tools;
 
 pub use client::{
@@ -16,7 +17,11 @@ pub use client::{
 };
 pub use host::{ChannelHost, Host, Pending, channel};
 pub use protocol::{
-    ClientInfo, DocumentInfo, FormatPatch, Heading, HostError, HostResult, Position, Reply,
-    Request, SearchMatch, SearchResults, SelectionInfo, StyleInfo, TextSlice,
+    ClientInfo, DocumentInfo, FormatPatch, HeaderFooterPatch, Heading, HfPart, HfWhich, HostError,
+    HostResult, ListKind, Orient, PagePatch, Paper, ParaAlign, ParaPatch, Position, Reply, Request,
+    SearchMatch, SearchResults, SelectionInfo, StyleInfo, TextSlice, Vertical,
 };
-pub use server::{DEFAULT_PORT, ENDPOINT_PATH, RunningServer, ServerError};
+pub use server::{
+    DEFAULT_PORT, ENDPOINT_PATH, MIN_TOKEN_CHARS, RunningServer, ServerError, new_token,
+    token_is_valid,
+};

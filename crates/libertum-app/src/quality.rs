@@ -13,8 +13,9 @@
 //! | more than 20% below | [`Tier::Half`] |
 //! | more than 30% below | [`Tier::Third`] |
 //!
-//! The limit is the lower of the frame cap and the display's refresh rate; when neither is known
-//! it is the best rate seen so far. The rate is sampled over [`WINDOW`] of continuous scrolling.
+//! The limit is the rate the frame cap actually delivers on the display (see
+//! [`deliverable_fps`]), or the display's refresh rate with no cap; when neither is known it is
+//! the best rate seen so far. The rate is sampled over [`WINDOW`] of continuous scrolling.
 //!
 //! Going down takes [`SLOW_WINDOWS`] slow samples in a row. Going back up takes
 //! [`Governor::up_after`] samples in a row within [`NEAR_LIMIT_FPS`] of the limit, so a slow
@@ -136,6 +137,62 @@ pub fn raster_scale(scale: f32) -> f32 {
     }
 }
 
+/// Measures the frame rate over windows of continuous scrolling.
+#[derive(Debug, Clone, Default)]
+pub struct Sampler {
+    window_start: Option<Instant>,
+    last_frame: Option<Instant>,
+    frames: u32,
+}
+
+impl Sampler {
+    /// Forgets the sample in progress (the scroll stopped, or something else was busy).
+    pub fn pause(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Records a frame; returns the rate in frames per second when a window has just closed.
+    pub fn frame(&mut self, now: Instant) -> Option<f32> {
+        if let Some(last) = self.last_frame
+            && now.saturating_duration_since(last) > PAUSE
+        {
+            self.pause();
+        }
+        self.last_frame = Some(now);
+        let Some(start) = self.window_start else {
+            self.window_start = Some(now);
+            self.frames = 0;
+            return None;
+        };
+        self.frames += 1;
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < WINDOW {
+            return None;
+        }
+        let rate = self.frames as f32 / elapsed.as_secs_f32();
+        self.window_start = Some(now);
+        self.frames = 0;
+        Some(rate)
+    }
+}
+
+/// The rate a frame cap of `cap` actually delivers on a display refreshing at `display` Hz.
+///
+/// A frame goes out on a vsync, and the cap holds back any frame sooner than 90% of its interval
+/// after the last, so the rate is the display's divided by a whole number: 90 on a 144 Hz screen
+/// lands on every second vsync (72), 60 on 144 Hz on every third (48). Without a known display
+/// the cap is taken at its word.
+pub fn deliverable_fps(cap: u32, display: Option<f32>) -> f32 {
+    let cap = cap.max(1) as f32;
+    match display.filter(|hz| *hz > 1.0) {
+        Some(hz) => {
+            let vsyncs = (hz * 0.9 / cap - 1e-3).ceil().max(1.0);
+            hz / vsyncs
+        }
+        None => cap,
+    }
+}
+
 /// What a sample changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Update {
@@ -147,9 +204,7 @@ pub struct Update {
 pub struct Governor {
     tier: Tier,
     calibrated: bool,
-    window_start: Option<Instant>,
-    last_frame: Option<Instant>,
-    frames: u32,
+    sampler: Sampler,
     /// Windows still to drop after a change of tier.
     settle: u32,
     /// Windows in a row slower than the tier allows.
@@ -172,9 +227,7 @@ impl Governor {
         Self {
             tier: saved.unwrap_or_default(),
             calibrated: saved.is_some(),
-            window_start: None,
-            last_frame: None,
-            frames: 0,
+            sampler: Sampler::default(),
             settle: 0,
             slow: 0,
             stable: 0,
@@ -205,39 +258,18 @@ impl Governor {
         self.up_after = UP_AFTER;
         self.probing = false;
         self.best = 0.0;
-        self.window_start = None;
-        self.last_frame = None;
+        self.sampler.pause();
     }
 
     /// Forgets the sample in progress (the scroll stopped, or something else was busy).
     pub fn pause(&mut self) {
-        self.window_start = None;
-        self.last_frame = None;
-        self.frames = 0;
+        self.sampler.pause();
     }
 
     /// Records a frame drawn while the view was scrolling. `limit` is the most frames per second
     /// the frame cap and the display allow, if either is known.
     pub fn frame(&mut self, now: Instant, limit: Option<f32>) -> Option<Update> {
-        if let Some(last) = self.last_frame
-            && now.saturating_duration_since(last) > PAUSE
-        {
-            self.pause();
-        }
-        self.last_frame = Some(now);
-        let Some(start) = self.window_start else {
-            self.window_start = Some(now);
-            self.frames = 0;
-            return None;
-        };
-        self.frames += 1;
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed < WINDOW {
-            return None;
-        }
-        let rate = self.frames as f32 / elapsed.as_secs_f32();
-        self.window_start = Some(now);
-        self.frames = 0;
+        let rate = self.sampler.frame(now)?;
         self.window(rate, limit)
     }
 
@@ -321,6 +353,20 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_cap_delivers_the_display_divided_by_a_whole_number() {
+        assert_eq!(deliverable_fps(90, Some(144.0)), 72.0);
+        assert_eq!(deliverable_fps(60, Some(144.0)), 48.0);
+        assert_eq!(deliverable_fps(72, Some(144.0)), 72.0);
+        assert_eq!(deliverable_fps(144, Some(144.0)), 144.0);
+        assert_eq!(deliverable_fps(60, Some(120.0)), 60.0);
+        assert_eq!(deliverable_fps(60, Some(90.0)), 45.0);
+        assert_eq!(deliverable_fps(90, Some(90.0)), 90.0);
+        assert_eq!(deliverable_fps(90, Some(60.0)), 60.0);
+        assert_eq!(deliverable_fps(30, Some(60.0)), 30.0);
+        assert_eq!(deliverable_fps(60, None), 60.0);
     }
 
     #[test]

@@ -12,6 +12,7 @@
 //! of header text is left to the format importers: they can set [`HeaderFooter::align`] and a
 //! later revision can add runs without changing this shape.
 
+use crate::format::CharFormat;
 use crate::paragraph::Align;
 
 /// Which page of a section a header or footer belongs to.
@@ -48,6 +49,23 @@ pub struct HeaderFooter {
     pub text: String,
     /// Alignment across the text area (left, centre, right, justify).
     pub align: Align,
+    /// Font, size, weight and colour of the whole text, over the document's defaults. Empty
+    /// for a header that takes the defaults. Set by importers (`.doc`); not written to DOCX
+    /// or ODT yet.
+    #[serde(skip_serializing_if = "char_is_default")]
+    pub char: CharFormat,
+    /// Where the text starts, points from the left margin (negative is outside it). Set by
+    /// the `.doc` importer for a header drawn as a text box; zero for every other header.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub indent_left_pt: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn char_is_default(format: &CharFormat) -> bool {
+    *format == CharFormat::default()
 }
 
 impl HeaderFooter {
@@ -56,6 +74,8 @@ impl HeaderFooter {
         Self {
             text: text.into(),
             align: Align::Start,
+            char: CharFormat::default(),
+            indent_left_pt: 0.0,
         }
     }
 

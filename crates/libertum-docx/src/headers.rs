@@ -140,6 +140,7 @@ fn extract(root: &XmlNode) -> HeaderFooter {
     HeaderFooter {
         text,
         align: align.unwrap_or_default(),
+        ..HeaderFooter::default()
     }
 }
 

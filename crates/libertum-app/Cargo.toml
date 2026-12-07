@@ -21,6 +21,7 @@ libertum-render = { workspace = true }
 libertum-docx = { workspace = true }
 libertum-odt = { workspace = true }
 libertum-markdown = { workspace = true }
+libertum-doc = { workspace = true }
 libertum-rtf = { workspace = true }
 libertum-native = { workspace = true }
 libertum-library = { workspace = true }

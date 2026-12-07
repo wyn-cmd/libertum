@@ -1658,6 +1658,7 @@ impl<'a> Reader<'a> {
         let header = HeaderFooter {
             text: builder.text,
             align: builder.align,
+            ..HeaderFooter::default()
         };
         let set = if kind == HfKind::Header {
             &mut self.section.headers

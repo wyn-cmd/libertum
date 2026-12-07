@@ -53,12 +53,20 @@ impl ServerHandler for LibertumServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("libertum", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Libertum is a word processor. These tools read the documents open in it and, \
+                "Libertum is a word processor. These tools read the document open in it and, \
                  only when the writer has turned on Allow edits and approved this app, change \
-                 them (insert_text, replace_range, format_range, set_paragraph_style). \
-                 Paragraphs are numbered from 0 and offsets are UTF-8 byte offsets within a \
-                 paragraph. Read first, then edit: paragraph numbers shift when paragraphs are \
-                 added or removed, and every edit is one undo step for the writer.",
+                 it. Text: insert_text, replace_range. Character formatting: format_range (bold, \
+                 italic, underline, strikethrough, font, size, colour, highlight, superscript, \
+                 subscript, letter spacing). Paragraphs: set_paragraph_style (headings and other \
+                 styles from get_styles), format_paragraphs (alignment, indents, spacing, line \
+                 spacing, page break before), set_list. Links: set_link. Page: set_page_setup, \
+                 set_header_footer. To check the result, read with read_text, get_format and \
+                 get_page_layout. Tables cannot be edited with these tools. list_documents shows the file \
+                 format: Markdown and plain text keep little formatting, and headers, footers \
+                 and page setup only exist in formats with pages. Paragraphs are \
+                 numbered from 0 and offsets are UTF-8 byte offsets within a paragraph. Read \
+                 first, then edit: paragraph numbers shift when paragraphs are added or \
+                 removed, and every edit is one undo step for the writer.",
             )
     }
 
@@ -130,8 +138,21 @@ fn tool_list() -> Vec<Tool> {
         .collect()
 }
 
+/// The fewest characters a token may have.
+pub const MIN_TOKEN_CHARS: usize = 32;
+
+/// Whether `token` is acceptable as the server's secret: long enough and plain printable
+/// characters, so it can sit in a header.
+pub fn token_is_valid(token: &str) -> bool {
+    token.len() >= MIN_TOKEN_CHARS
+        && token.len() <= 200
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// A random 256-bit token as 64 hex digits.
-fn new_token() -> Result<String, ServerError> {
+pub fn new_token() -> Result<String, ServerError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| ServerError::Token(error.to_string()))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -176,10 +197,22 @@ impl RunningServer {
     /// Start listening on `127.0.0.1:port` (`0` picks a free port). Fails if the port is taken
     /// or the thread cannot start; nothing keeps running in that case.
     pub fn start(host: Arc<dyn Host>, port: u16) -> Result<Self, ServerError> {
+        Self::start_with_token(host, port, new_token()?)
+    }
+
+    /// Like [`start`](Self::start), with a token the caller keeps (so a client configured once
+    /// keeps working after a restart). A token that is not [`token_is_valid`] is refused.
+    pub fn start_with_token(
+        host: Arc<dyn Host>,
+        port: u16,
+        token: String,
+    ) -> Result<Self, ServerError> {
+        if !token_is_valid(&token) {
+            return Err(ServerError::Token("the saved token is not valid".into()));
+        }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
-        let token = new_token()?;
         let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
 
         let secret: Arc<str> = Arc::from(token.as_str());
@@ -374,7 +407,12 @@ mod tests {
                 "insert_text",
                 "replace_range",
                 "format_range",
-                "set_paragraph_style"
+                "set_paragraph_style",
+                "format_paragraphs",
+                "set_list",
+                "set_header_footer",
+                "set_page_setup",
+                "set_link"
             ]
         );
     }
