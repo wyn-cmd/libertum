@@ -1,4 +1,4 @@
-//! Maps a parsed Word 97–2003 document onto the model.
+//! Maps a parsed Word 97-2003 document onto the model.
 
 use std::sync::Arc;
 

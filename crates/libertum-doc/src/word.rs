@@ -1,4 +1,4 @@
-//! The structures of a Word 97–2003 document: the file information block, the piece table that
+//! The structures of a Word 97-2003 document: the file information block, the piece table that
 //! locates the text, the formatting pages, the style sheet, fonts, sections and the
 //! header and footer stories. See [MS-DOC].
 
@@ -8,7 +8,7 @@ use crate::cfb::Cfb;
 pub enum DocError {
     #[error(transparent)]
     Container(#[from] crate::cfb::CfbError),
-    #[error("this is not a Word 97–2003 document")]
+    #[error("this is not a Word 97-2003 document")]
     NotWord,
     #[error("the document is protected with a password")]
     Encrypted,

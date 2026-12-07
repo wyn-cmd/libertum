@@ -1,4 +1,4 @@
-//! Prints what a Word 97–2003 file holds: `cargo run -p libertum-doc --example dump -- file.doc`.
+//! Prints what a Word 97-2003 file holds: `cargo run -p libertum-doc --example dump -- file.doc`.
 use libertum_doc::{sprm, word};
 
 fn main() {

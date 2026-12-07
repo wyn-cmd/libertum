@@ -182,7 +182,7 @@ enum Format {
     Html,
     /// EPUB: imported as a new, unsaved document (never written back).
     Epub,
-    /// Word 97–2003 (`.doc`): imported as a new, unsaved document (never written back).
+    /// Word 97-2003 (`.doc`): imported as a new, unsaved document (never written back).
     Doc,
 }
 

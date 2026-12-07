@@ -1,4 +1,4 @@
-//! A reader for the OLE compound file container that holds a Word 97–2003 document.
+//! A reader for the OLE compound file container that holds a Word 97-2003 document.
 //!
 //! Only reading, and only what a `.doc` needs: the header, the sector chains (FAT and mini FAT)
 //! and the directory, so a named stream can be pulled out as bytes.
