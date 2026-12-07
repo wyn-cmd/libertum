@@ -16,12 +16,13 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, unbounded};
 
 use libertum_editor::{DocPosition, EditorError, SearchOptions, matches_in};
 use libertum_mcp::{
-    ChannelHost, DocumentInfo, FormatPatch, Heading, HostError, HostResult, Pending, Position,
-    Reply, Request, RunningServer, SearchMatch, SearchResults, SelectionInfo, StyleInfo, TextSlice,
+    ChannelHost, DocumentInfo, Heading, HostError, HostResult, Pending, Position, Reply, Request,
+    RunningServer, SearchMatch, SearchResults, SelectionInfo, StyleInfo, TextSlice,
 };
-use libertum_model::{CharFormat, StyleId};
+use libertum_model::StyleId;
 
 use crate::docview::DocView;
+use crate::mcp_format;
 use crate::strings as s;
 
 /// How long the server waits for the UI thread before telling the client Libertum is busy.
@@ -61,7 +62,23 @@ pub fn answer(request: &Request, view: Option<&DocView>, meta: &DocMeta<'_>) -> 
         Request::ListDocuments => unreachable!("handled above"),
         Request::ReplaceRange { .. }
         | Request::FormatRange { .. }
-        | Request::SetParagraphStyle { .. } => unreachable!("edits are refused above"),
+        | Request::SetParagraphStyle { .. }
+        | Request::FormatParagraphs { .. }
+        | Request::SetList { .. }
+        | Request::SetHeaderFooter { .. }
+        | Request::SetPageSetup { .. }
+        | Request::SetLink { .. } => unreachable!("edits are refused above"),
+        Request::GetFormat {
+            start_paragraph,
+            count,
+            ..
+        } => Ok(mcp_format::get_format(
+            document,
+            id,
+            *start_paragraph,
+            *count,
+        )),
+        Request::GetPageLayout { .. } => Ok(mcp_format::get_page_layout(document, id)),
         Request::ReadText {
             start_paragraph,
             count,
@@ -229,7 +246,7 @@ pub fn apply_edit(request: &Request, view: Option<&mut DocView>) -> HostResult {
             start, end, format, ..
         } => {
             let (from, to) = (resolve(view, *start)?, resolve(view, *end)?);
-            let patch = char_format(*format);
+            let patch = mcp_format::char_format(format);
             view.edit(|editor| editor.format_range(from, to, &patch))
                 .map_err(host_error)?;
             format!(
@@ -249,6 +266,86 @@ pub fn apply_edit(request: &Request, view: Option<&mut DocView>) -> HostResult {
                 .map_err(host_error)?;
             format!("Gave paragraph {paragraph} the style \"{name}\"")
         }
+        Request::FormatParagraphs {
+            first_paragraph,
+            last_paragraph,
+            patch,
+            ..
+        } => {
+            check_paragraphs(view, *first_paragraph, *last_paragraph)?;
+            let format = mcp_format::para_format(patch);
+            let page_break = patch.page_break_before;
+            view.edit(|editor| {
+                editor.format_paragraphs_at(*first_paragraph, *last_paragraph, &format, page_break)
+            })
+            .map_err(host_error)?;
+            format!(
+                "Changed the formatting of {}",
+                paragraphs_phrase(*first_paragraph, *last_paragraph)
+            )
+        }
+        Request::SetList {
+            first_paragraph,
+            last_paragraph,
+            list,
+            ..
+        } => {
+            check_paragraphs(view, *first_paragraph, *last_paragraph)?;
+            let style = mcp_format::model_list(*list);
+            view.edit(|editor| editor.set_list_at(*first_paragraph, *last_paragraph, style))
+                .map_err(host_error)?;
+            match style {
+                Some(_) => format!(
+                    "Made {} a list",
+                    paragraphs_phrase(*first_paragraph, *last_paragraph)
+                ),
+                None => format!(
+                    "Took {} out of lists",
+                    paragraphs_phrase(*first_paragraph, *last_paragraph)
+                ),
+            }
+        }
+        Request::SetHeaderFooter {
+            section,
+            part,
+            which,
+            patch,
+            ..
+        } => {
+            let edit = mcp_format::header_footer_edit(patch);
+            let (kind, variant) = (
+                mcp_format::model_part(*part),
+                mcp_format::model_variant(*which),
+            );
+            view.edit(|editor| editor.edit_header_footer(*section, kind, variant, &edit))
+                .map_err(host_error)?;
+            format!(
+                "Changed the {} of section {section}",
+                match part {
+                    libertum_mcp::HfPart::Header => "header",
+                    libertum_mcp::HfPart::Footer => "footer",
+                }
+            )
+        }
+        Request::SetPageSetup { patch, .. } => {
+            let current = view.editor().page_setup();
+            let setup = mcp_format::page_setup(current, patch);
+            view.edit(|editor| editor.set_page_setup(setup))
+                .map_err(host_error)?;
+            "Changed the page setup".to_owned()
+        }
+        Request::SetLink {
+            start, end, url, ..
+        } => {
+            let (from, to) = (resolve(view, *start)?, resolve(view, *end)?);
+            view.edit(|editor| editor.set_link_at(from, to, url))
+                .map_err(host_error)?;
+            if url.is_empty() {
+                format!("Removed the link from {} to {}", place(*start), place(*end))
+            } else {
+                format!("Linked the text from {} to {}", place(*start), place(*end))
+            }
+        }
         _ => return Err(HostError::Other("that is not an edit".into())),
     };
     Ok(Reply::Edited {
@@ -257,19 +354,26 @@ pub fn apply_edit(request: &Request, view: Option<&mut DocView>) -> HostResult {
     })
 }
 
-fn char_format(patch: FormatPatch) -> CharFormat {
-    CharFormat {
-        weight: patch.bold.map(|bold| {
-            if bold {
-                libertum_model::BOLD
-            } else {
-                libertum_model::REGULAR
-            }
-        }),
-        italic: patch.italic,
-        underline: patch.underline,
-        strikethrough: patch.strikethrough,
-        ..CharFormat::default()
+/// Checks that `first..=last` are paragraphs of the document.
+fn check_paragraphs(view: &DocView, first: usize, last: usize) -> Result<(), HostError> {
+    if last < first {
+        return Err(HostError::Other(
+            "the last paragraph is before the first".into(),
+        ));
+    }
+    for paragraph in [first, last] {
+        if view.document().paragraph_at(paragraph).is_none() {
+            return Err(no_such_paragraph(view, paragraph));
+        }
+    }
+    Ok(())
+}
+
+fn paragraphs_phrase(first: usize, last: usize) -> String {
+    if first == last {
+        format!("paragraph {first}")
+    } else {
+        format!("paragraphs {first} to {last}")
     }
 }
 
@@ -366,7 +470,7 @@ pub fn describe(request: &Request, view: Option<&DocView>) -> EditSummary {
         Request::FormatRange {
             start, end, format, ..
         } => {
-            let parts: Vec<String> = [
+            let mut parts: Vec<String> = [
                 ("bold", format.bold),
                 ("italic", format.italic),
                 ("underline", format.underline),
@@ -377,6 +481,33 @@ pub fn describe(request: &Request, view: Option<&DocView>) -> EditSummary {
                 value.map(|on| format!("{name} {}", if on { "on" } else { "off" }))
             })
             .collect();
+            if let Some(family) = &format.font_family {
+                parts.push(format!("font {}", shorten(family, 60)));
+            }
+            if let Some(size) = format.font_size_pt {
+                parts.push(format!("size {size} pt"));
+            }
+            if let Some([r, g, b]) = format.colour {
+                parts.push(format!("colour #{r:02X}{g:02X}{b:02X}"));
+            }
+            match format.highlight {
+                Some(Some([r, g, b])) => parts.push(format!("highlight #{r:02X}{g:02X}{b:02X}")),
+                Some(None) => parts.push("highlight off".to_owned()),
+                None => {}
+            }
+            if let Some(vertical) = format.vertical {
+                parts.push(
+                    match vertical {
+                        libertum_mcp::Vertical::Normal => "normal position",
+                        libertum_mcp::Vertical::Superscript => "superscript",
+                        libertum_mcp::Vertical::Subscript => "subscript",
+                    }
+                    .to_owned(),
+                );
+            }
+            if let Some(spacing) = format.letter_spacing_pt {
+                parts.push(format!("letter spacing {spacing} pt"));
+            }
             EditSummary {
                 action: span(s::MCP_EDIT_FORMAT, start, end),
                 detail: parts.join(", "),
@@ -387,6 +518,139 @@ pub fn describe(request: &Request, view: Option<&DocView>) -> EditSummary {
         } => EditSummary {
             action: format!("{} {} {paragraph}", s::MCP_EDIT_STYLE, s::MCP_EDIT_AT),
             detail: format!("{} {}", s::MCP_EDIT_STYLE_NAMED, shorten(style, 80)),
+        },
+        Request::FormatParagraphs {
+            first_paragraph,
+            last_paragraph,
+            patch,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if let Some(align) = patch.align {
+                parts.push(format!(
+                    "align {}",
+                    mcp_format::align_name(mcp_format::model_align(align))
+                ));
+            }
+            for (name, value) in [
+                ("left indent", patch.indent_left_pt),
+                ("right indent", patch.indent_right_pt),
+                ("first-line indent", patch.first_line_indent_pt),
+                ("space before", patch.space_before_pt),
+                ("space after", patch.space_after_pt),
+            ] {
+                if let Some(pt) = value {
+                    parts.push(format!("{name} {pt} pt"));
+                }
+            }
+            if let Some(multiple) = patch.line_spacing {
+                parts.push(format!("line spacing {multiple}"));
+            }
+            for (name, value) in [
+                ("keep with next", patch.keep_with_next),
+                ("keep together", patch.keep_together),
+                ("page break before", patch.page_break_before),
+            ] {
+                if let Some(on) = value {
+                    parts.push(format!("{name} {}", if on { "on" } else { "off" }));
+                }
+            }
+            EditSummary {
+                action: format!(
+                    "{} ({})",
+                    s::MCP_EDIT_PARAGRAPHS,
+                    paragraphs_phrase(*first_paragraph, *last_paragraph)
+                ),
+                detail: parts.join(", "),
+            }
+        }
+        Request::SetList {
+            first_paragraph,
+            last_paragraph,
+            list,
+            ..
+        } => EditSummary {
+            action: format!(
+                "{} ({})",
+                s::MCP_EDIT_LIST,
+                paragraphs_phrase(*first_paragraph, *last_paragraph)
+            ),
+            detail: match list {
+                libertum_mcp::ListKind::None => "no list".to_owned(),
+                libertum_mcp::ListKind::Bullet => "bulleted".to_owned(),
+                libertum_mcp::ListKind::Numbered => "numbered".to_owned(),
+                libertum_mcp::ListKind::Lettered => "lettered".to_owned(),
+                libertum_mcp::ListKind::Outline => "outline".to_owned(),
+            },
+        },
+        Request::SetHeaderFooter {
+            section,
+            part,
+            patch,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if let Some(text) = &patch.text {
+                parts.push(format!("{} {}", s::MCP_EDIT_NEW_TEXT, shorten(text, 200)));
+            }
+            if let Some(align) = patch.align {
+                parts.push(format!(
+                    "align {}",
+                    mcp_format::align_name(mcp_format::model_align(align))
+                ));
+            }
+            for (name, value) in [
+                ("shown", patch.enabled),
+                ("different first page", patch.different_first),
+                ("different odd and even", patch.different_even_odd),
+            ] {
+                if let Some(on) = value {
+                    parts.push(format!("{name} {}", if on { "on" } else { "off" }));
+                }
+            }
+            EditSummary {
+                action: format!(
+                    "{} {section}",
+                    match part {
+                        libertum_mcp::HfPart::Header => s::MCP_EDIT_HEADER,
+                        libertum_mcp::HfPart::Footer => s::MCP_EDIT_FOOTER,
+                    }
+                ),
+                detail: parts.join("\n"),
+            }
+        }
+        Request::SetPageSetup { patch, .. } => {
+            let mut parts = Vec::new();
+            if let Some(paper) = patch.paper {
+                parts.push(format!("paper {paper:?}"));
+            }
+            if let Some(orientation) = patch.orientation {
+                parts.push(format!("{orientation:?}"));
+            }
+            for (name, value) in [
+                ("top margin", patch.margin_top_pt),
+                ("right margin", patch.margin_right_pt),
+                ("bottom margin", patch.margin_bottom_pt),
+                ("left margin", patch.margin_left_pt),
+            ] {
+                if let Some(pt) = value {
+                    parts.push(format!("{name} {pt} pt"));
+                }
+            }
+            EditSummary {
+                action: s::MCP_EDIT_PAGE.to_owned(),
+                detail: parts.join(", "),
+            }
+        }
+        Request::SetLink {
+            start, end, url, ..
+        } => EditSummary {
+            action: span(s::MCP_EDIT_LINK, start, end),
+            detail: if url.is_empty() {
+                "remove the link".to_owned()
+            } else {
+                shorten(url, 300)
+            },
         },
         _ => EditSummary {
             action: String::new(),
@@ -510,8 +774,9 @@ pub struct McpService {
 }
 
 impl McpService {
-    /// Start the server on the default port, or on any free port if that one is taken.
-    pub fn start() -> Result<Self, libertum_mcp::ServerError> {
+    /// Start the server with `token` on the default port, or on any free port if that one is
+    /// taken.
+    pub fn start(token: &str) -> Result<Self, libertum_mcp::ServerError> {
         let (host, receiver): (Arc<ChannelHost>, _) =
             libertum_mcp::channel(ANSWER_TIMEOUT, EDIT_TIMEOUT);
         // Tests run in parallel, and each starts its own server: on the one default port they would
@@ -522,14 +787,15 @@ impl McpService {
         } else {
             libertum_mcp::DEFAULT_PORT
         };
-        let server = match RunningServer::start(host.clone(), first_port) {
-            Ok(server) => server,
-            Err(libertum_mcp::ServerError::Bind(error)) => {
-                tracing::info!(%error, "the default MCP port is busy; using a free one");
-                RunningServer::start(host, 0)?
-            }
-            Err(error) => return Err(error),
-        };
+        let server =
+            match RunningServer::start_with_token(host.clone(), first_port, token.to_owned()) {
+                Ok(server) => server,
+                Err(libertum_mcp::ServerError::Bind(error)) => {
+                    tracing::info!(%error, "the default MCP port is busy; using a free one");
+                    RunningServer::start_with_token(host, 0, token.to_owned())?
+                }
+                Err(error) => return Err(error),
+            };
         let feed = McpFeed {
             id: NEXT_FEED_ID.fetch_add(1, Ordering::Relaxed),
             receiver: Arc::new(Mutex::new(Some(receiver))),
@@ -548,6 +814,64 @@ impl McpService {
     pub fn token(&self) -> &str {
         self.server.token()
     }
+
+    /// The command that adds this server to Claude Code.
+    pub fn claude_code_command(&self) -> String {
+        claude_code_command(&self.url(), self.token())
+    }
+
+    /// A `mcpServers` entry for clients that connect to a web address with a header (Claude
+    /// Code's `.mcp.json`, Cursor and others).
+    pub fn json_config(&self) -> String {
+        json_config(&self.url(), self.token())
+    }
+
+    /// A `claude_desktop_config.json` entry that starts `libertum --mcp-stdio`. It holds no
+    /// token and no address (the program reads both from Libertum's own files), so it stays
+    /// right across restarts, a busy port and a new token.
+    pub fn desktop_config(&self) -> String {
+        let program = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "libertum".to_owned());
+        desktop_config(&program)
+    }
+}
+
+/// The file, next to `settings.toml`, where the running Libertum writes the address its server
+/// listens on, so `libertum --mcp-stdio` finds it even when the usual port was busy.
+pub const ENDPOINT_FILE: &str = "mcp-endpoint.txt";
+
+/// The name the server goes by in a client's list.
+const SERVER_NAME: &str = "libertum";
+
+fn claude_code_command(url: &str, token: &str) -> String {
+    format!(
+        "claude mcp add --transport http {SERVER_NAME} {url} --header \"Authorization: Bearer {token}\""
+    )
+}
+
+fn json_config(url: &str, token: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            SERVER_NAME: {
+                "type": "http",
+                "url": url,
+                "headers": { "Authorization": format!("Bearer {token}") }
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
+/// Claude Desktop starts programs rather than calling web addresses, so it starts Libertum
+/// itself in its bridge mode (`--mcp-stdio`).
+fn desktop_config(program: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            SERVER_NAME: { "command": program, "args": ["--mcp-stdio"] }
+        }
+    }))
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -760,5 +1084,331 @@ mod tests {
         let context = context_around(&text, start, start + 6);
         assert!(context.contains("needle"));
         assert!(context.len() < text.len());
+    }
+
+    #[test]
+    fn the_connection_snippets_carry_the_address_and_token() {
+        let url = "http://127.0.0.1:49821/mcp";
+        let token = "abc123";
+        let command = claude_code_command(url, token);
+        assert_eq!(
+            command,
+            "claude mcp add --transport http libertum http://127.0.0.1:49821/mcp --header \"Authorization: Bearer abc123\""
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&json_config(url, token)).expect("valid JSON");
+        let entry = &json["mcpServers"]["libertum"];
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], url);
+        assert_eq!(entry["headers"]["Authorization"], "Bearer abc123");
+        let config = desktop_config("/opt/Libertum/libertum");
+        assert!(
+            !config.contains(token),
+            "the Desktop config holds no secret"
+        );
+        let json: serde_json::Value = serde_json::from_str(&config).expect("valid JSON");
+        let entry = &json["mcpServers"]["libertum"];
+        assert_eq!(entry["command"], "/opt/Libertum/libertum");
+        assert_eq!(entry["args"], serde_json::json!(["--mcp-stdio"]));
+    }
+
+    #[test]
+    fn a_saved_token_survives_a_restart_of_the_server() {
+        let token = libertum_mcp::new_token().expect("token");
+        let first = McpService::start(&token).expect("start");
+        assert_eq!(first.token(), token);
+        drop(first);
+        let second = McpService::start(&token).expect("start");
+        assert_eq!(second.token(), token);
+        assert!(
+            McpService::start("short").is_err(),
+            "a weak token is refused"
+        );
+    }
+
+    fn position_at(paragraph: usize, offset: usize) -> Position {
+        Position { paragraph, offset }
+    }
+
+    fn details(view: &DocView, request: Request) -> serde_json::Value {
+        let Ok(Reply::Details(value)) = answer(&request, Some(view), &meta()) else {
+            panic!("details");
+        };
+        value
+    }
+
+    #[test]
+    fn character_formatting_is_applied_and_reported() {
+        let mut v = view(&["Hello world"]);
+        let format = libertum_mcp::FormatPatch {
+            bold: Some(true),
+            font_family: Some("Georgia".into()),
+            font_size_pt: Some(18.0),
+            colour: Some([0xC0, 0, 0]),
+            vertical: Some(libertum_mcp::Vertical::Superscript),
+            ..Default::default()
+        };
+        let request = Request::FormatRange {
+            document: None,
+            start: position_at(0, 0),
+            end: position_at(0, 5),
+            format,
+        };
+        apply_edit(&request, Some(&mut v)).expect("formatted");
+        let report = details(
+            &v,
+            Request::GetFormat {
+                document: None,
+                start_paragraph: 0,
+                count: 5,
+            },
+        );
+        let run = &report["paragraphs"][0]["runs"][0];
+        assert_eq!(run["text"], "Hello");
+        assert_eq!(run["bold"], true);
+        assert_eq!(run["font_family"], "Georgia");
+        assert_eq!(run["font_size_pt"], 18.0);
+        assert_eq!(run["colour"], "#C00000");
+        assert_eq!(run["vertical"], "superscript");
+        // One undo step takes all of it back.
+        assert!(v.undo().expect("undo"));
+        let report = details(
+            &v,
+            Request::GetFormat {
+                document: None,
+                start_paragraph: 0,
+                count: 1,
+            },
+        );
+        assert_eq!(report["paragraphs"][0]["runs"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn paragraph_formatting_lists_and_links_are_applied_to_the_right_paragraphs() {
+        let mut v = view(&["one", "two", "three"]);
+        apply_edit(
+            &Request::FormatParagraphs {
+                document: None,
+                first_paragraph: 0,
+                last_paragraph: 1,
+                patch: libertum_mcp::ParaPatch {
+                    align: Some(libertum_mcp::ParaAlign::Centre),
+                    space_after_pt: Some(12.0),
+                    line_spacing: Some(2.0),
+                    page_break_before: Some(true),
+                    ..Default::default()
+                },
+            },
+            Some(&mut v),
+        )
+        .expect("formatted");
+        apply_edit(
+            &Request::SetList {
+                document: None,
+                first_paragraph: 1,
+                last_paragraph: 2,
+                list: libertum_mcp::ListKind::Numbered,
+            },
+            Some(&mut v),
+        )
+        .expect("listed");
+        apply_edit(
+            &Request::SetLink {
+                document: None,
+                start: position_at(2, 0),
+                end: position_at(2, 5),
+                url: "https://example.com".into(),
+            },
+            Some(&mut v),
+        )
+        .expect("linked");
+        let report = details(
+            &v,
+            Request::GetFormat {
+                document: None,
+                start_paragraph: 0,
+                count: 3,
+            },
+        );
+        let p = &report["paragraphs"];
+        assert_eq!(p[0]["align"], "centre");
+        assert_eq!(p[1]["align"], "centre");
+        assert_eq!(p[2]["align"], "left");
+        assert_eq!(p[0]["space_after_pt"], 12.0);
+        assert_eq!(p[0]["line_spacing"]["multiple"], 2.0);
+        assert_eq!(p[0]["page_break_before"], true);
+        assert_eq!(p[2]["page_break_before"], false);
+        assert!(p[0]["list"].is_null());
+        assert_eq!(p[1]["list"]["kind"], "numbered");
+        assert_eq!(p[2]["list"]["kind"], "numbered");
+        assert_eq!(p[2]["links"][0]["url"], "https://example.com");
+        // Taking paragraph 2 out of the list leaves 1 in it.
+        apply_edit(
+            &Request::SetList {
+                document: None,
+                first_paragraph: 2,
+                last_paragraph: 2,
+                list: libertum_mcp::ListKind::None,
+            },
+            Some(&mut v),
+        )
+        .expect("unlisted");
+        let report = details(
+            &v,
+            Request::GetFormat {
+                document: None,
+                start_paragraph: 1,
+                count: 2,
+            },
+        );
+        assert_eq!(report["paragraphs"][0]["list"]["kind"], "numbered");
+        assert!(report["paragraphs"][1]["list"].is_null());
+        // A bad paragraph or link range is an error and changes nothing.
+        let before = v.document().paragraph_at(0).cloned();
+        assert!(
+            apply_edit(
+                &Request::FormatParagraphs {
+                    document: None,
+                    first_paragraph: 0,
+                    last_paragraph: 9,
+                    patch: libertum_mcp::ParaPatch {
+                        align: Some(libertum_mcp::ParaAlign::Right),
+                        ..Default::default()
+                    },
+                },
+                Some(&mut v),
+            )
+            .is_err()
+        );
+        assert_eq!(v.document().paragraph_at(0).cloned(), before);
+        assert!(
+            apply_edit(
+                &Request::SetLink {
+                    document: None,
+                    start: position_at(0, 0),
+                    end: position_at(1, 1),
+                    url: "https://example.com".into(),
+                },
+                Some(&mut v),
+            )
+            .is_err(),
+            "a link cannot span paragraphs"
+        );
+    }
+
+    #[test]
+    fn headers_footers_and_the_page_are_edited_and_reported() {
+        let mut v = view(&["one"]);
+        apply_edit(
+            &Request::SetHeaderFooter {
+                document: None,
+                section: 0,
+                part: libertum_mcp::HfPart::Header,
+                which: libertum_mcp::HfWhich::Default,
+                patch: libertum_mcp::HeaderFooterPatch {
+                    text: Some("My Book".into()),
+                    align: Some(libertum_mcp::ParaAlign::Centre),
+                    ..Default::default()
+                },
+            },
+            Some(&mut v),
+        )
+        .expect("header");
+        apply_edit(
+            &Request::SetHeaderFooter {
+                document: None,
+                section: 0,
+                part: libertum_mcp::HfPart::Footer,
+                which: libertum_mcp::HfWhich::First,
+                patch: libertum_mcp::HeaderFooterPatch {
+                    text: Some("Title page".into()),
+                    ..Default::default()
+                },
+            },
+            Some(&mut v),
+        )
+        .expect("first-page footer");
+        apply_edit(
+            &Request::SetPageSetup {
+                document: None,
+                patch: libertum_mcp::PagePatch {
+                    paper: Some(libertum_mcp::Paper::Letter),
+                    orientation: Some(libertum_mcp::Orient::Landscape),
+                    margin_left_pt: Some(54.0),
+                    ..Default::default()
+                },
+            },
+            Some(&mut v),
+        )
+        .expect("page");
+        let layout = details(&v, Request::GetPageLayout { document: None });
+        assert_eq!(layout["page"]["paper"], "letter");
+        assert_eq!(layout["page"]["orientation"], "landscape");
+        assert_eq!(layout["page"]["margin_left_pt"], 54.0);
+        assert_eq!(layout["page"]["margin_top_pt"], 72.0);
+        let section = &layout["sections"][0];
+        assert_eq!(section["header"]["default"]["text"], "My Book");
+        assert_eq!(section["header"]["default"]["align"], "centre");
+        assert_eq!(section["footer"]["first"]["text"], "Title page");
+        assert_eq!(
+            section["footer"]["different_first_page"], true,
+            "text in the first-page variant turns that variant on"
+        );
+        // A section that does not exist is an error.
+        assert!(
+            apply_edit(
+                &Request::SetHeaderFooter {
+                    document: None,
+                    section: 7,
+                    part: libertum_mcp::HfPart::Header,
+                    which: libertum_mcp::HfWhich::Default,
+                    patch: libertum_mcp::HeaderFooterPatch {
+                        text: Some("x".into()),
+                        ..Default::default()
+                    },
+                },
+                Some(&mut v),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_approval_prompt_describes_the_new_edits() {
+        let v = view(&["one", "two"]);
+        let summary = describe(
+            &Request::FormatParagraphs {
+                document: None,
+                first_paragraph: 0,
+                last_paragraph: 1,
+                patch: libertum_mcp::ParaPatch {
+                    align: Some(libertum_mcp::ParaAlign::Right),
+                    space_after_pt: Some(6.0),
+                    ..Default::default()
+                },
+            },
+            Some(&v),
+        );
+        assert!(
+            summary.action.contains("paragraphs 0 to 1"),
+            "{}",
+            summary.action
+        );
+        assert!(summary.detail.contains("align right"), "{}", summary.detail);
+        assert!(
+            summary.detail.contains("space after 6 pt"),
+            "{}",
+            summary.detail
+        );
+        let summary = describe(
+            &Request::SetLink {
+                document: None,
+                start: position_at(0, 0),
+                end: position_at(0, 3),
+                url: "https://example.com".into(),
+            },
+            Some(&v),
+        );
+        assert_eq!(summary.detail, "https://example.com");
     }
 }

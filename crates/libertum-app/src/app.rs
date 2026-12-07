@@ -182,6 +182,8 @@ enum Format {
     Html,
     /// EPUB: imported as a new, unsaved document (never written back).
     Epub,
+    /// Word 97-2003 (`.doc`): imported as a new, unsaved document (never written back).
+    Doc,
 }
 
 impl Format {
@@ -194,6 +196,7 @@ impl Format {
             Some(s::EXT_NATIVE) => Format::Native,
             Some(s::EXT_HTML | "htm" | "xhtml") => Format::Html,
             Some(s::EXT_EPUB) => Format::Epub,
+            Some(s::EXT_DOC) => Format::Doc,
             _ => Format::Docx,
         }
     }
@@ -253,6 +256,7 @@ impl Format {
             Format::Native => s::EXT_NATIVE,
             Format::Html => s::EXT_HTML,
             Format::Epub => s::EXT_EPUB,
+            Format::Doc => s::EXT_DOC,
         }
     }
 }
@@ -312,6 +316,17 @@ impl FileContext {
                 let (document, warnings) =
                     libertum_html::import_epub(path).map_err(|error| error.to_string())?;
                 Ok((Self::Html(Html::new(document.clone())), document, warnings))
+            }
+            Format::Doc => {
+                let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                let imported = libertum_doc::import(&bytes).map_err(|error| error.to_string())?;
+                let document = imported.document;
+                // Held as Word so it opens paged; it is never written back (see `imported`).
+                Ok((
+                    Self::Docx(Docx::new(document.clone())),
+                    document,
+                    imported.warnings,
+                ))
             }
         }
     }
@@ -471,7 +486,7 @@ impl FileContext {
     /// A fresh package for a new document in `format`.
     fn new(format: Format, document: Document) -> Self {
         match format {
-            Format::Docx => Self::Docx(Docx::new(document)),
+            Format::Docx | Format::Doc => Self::Docx(Docx::new(document)),
             Format::Odt => Self::Odt(Odt::new(document)),
             Format::Markdown => Self::Markdown(Markdown::new(document)),
             Format::Rtf => Self::Rtf(Rtf::new(document)),
@@ -879,6 +894,10 @@ pub enum Message {
     McpRequest(mcp::McpRequest),
     /// Copy the MCP server's token to the clipboard (Settings).
     CopyMcpToken,
+    CopyMcpClaudeCode,
+    CopyMcpJson,
+    CopyMcpDesktop,
+    ResetMcpToken,
     /// Developer mode on or off (Settings). Turning it off also turns MCP off.
     SetDevMode(bool),
     /// MCP connectors on or off (Settings); only reachable while developer mode is on.
@@ -1741,6 +1760,10 @@ pub struct App {
     fps: crate::fps::FrameCounter,
     /// Picks how sharp pages are rastered from the frame rate while scrolling.
     quality: crate::quality::Governor,
+    /// Picks the frame rate limit while it is on Auto.
+    auto_cap: crate::autocap::AutoCap,
+    /// Measures the frame rate for `auto_cap`.
+    cap_sampler: crate::quality::Sampler,
     /// The right-click menu, if one is open.
     context_menu: Option<ContextMenuState>,
     /// Distance a mouse wheel has asked for that the view has not travelled yet, physical
@@ -1930,6 +1953,8 @@ impl App {
             stitch_sources: Vec::new(),
             fps: crate::fps::FrameCounter::default(),
             quality: crate::quality::Governor::new(saved_tier),
+            auto_cap: crate::autocap::AutoCap::default(),
+            cap_sampler: crate::quality::Sampler::default(),
             context_menu: None,
         };
         // The dictionary loads in the background now, not on the first check.
@@ -1955,13 +1980,44 @@ impl App {
         app
     }
 
+    /// Writes the address of the running server next to the settings, for `--mcp-stdio`.
+    fn write_mcp_endpoint(&self, url: &str) {
+        if let Some(path) = &self.settings_path
+            && let Err(error) = std::fs::write(path.with_file_name(mcp::ENDPOINT_FILE), url)
+        {
+            tracing::warn!(%error, "could not write the MCP address file");
+        }
+    }
+
+    fn remove_mcp_endpoint(&self) {
+        if let Some(path) = &self.settings_path {
+            let _ = std::fs::remove_file(path.with_file_name(mcp::ENDPOINT_FILE));
+        }
+    }
+
     /// Start or stop the MCP server so it matches the settings: running only while developer
     /// mode and MCP are both on.
     fn sync_mcp(&mut self) {
         if self.settings.mcp_active() {
             if self.mcp.is_none() {
-                match mcp::McpService::start() {
+                let token = match self.settings.mcp_token.clone() {
+                    Some(token) if libertum_mcp::token_is_valid(&token) => token,
+                    _ => match libertum_mcp::new_token() {
+                        Ok(token) => {
+                            self.settings.mcp_token = Some(token.clone());
+                            self.save_settings();
+                            token
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not make an MCP token");
+                            self.mcp_error = Some(error.to_string());
+                            return;
+                        }
+                    },
+                };
+                match mcp::McpService::start(&token) {
                     Ok(service) => {
+                        self.write_mcp_endpoint(&service.url());
                         self.mcp = Some(service);
                         self.mcp_error = None;
                     }
@@ -1974,6 +2030,7 @@ impl App {
         } else {
             // Dropping the service closes the port and ends its threads.
             self.mcp = None;
+            self.remove_mcp_endpoint();
             self.mcp_error = None;
             self.mcp_session_trusted.clear();
             // The runner is part of MCP: its program stops with it.
@@ -2116,7 +2173,11 @@ impl App {
     ) -> (Self, Task<Message>) {
         crate::docview::set_antialias(settings.antialiasing);
         crate::docview::set_previews(settings.page_previews);
-        iced_winit::frame_cap::set_max_fps(settings.frame_cap.max_fps());
+        // Auto starts at 60; the display is not known yet.
+        iced_winit::frame_cap::set_max_fps(match settings.frame_cap {
+            FrameCap::Auto => Some(crate::autocap::AutoCap::default().cap(None)),
+            cap => cap.max_fps(),
+        });
         crate::quality::set_tier(
             settings
                 .render_tier
@@ -2152,7 +2213,9 @@ impl App {
                         Format::Native if view.as_ref().is_some_and(|view| view.pageless) => {
                             DocView::open_pageless(document)
                         }
-                        Format::Native | Format::Odt | Format::Docx => DocView::open(document),
+                        Format::Native | Format::Odt | Format::Docx | Format::Doc => {
+                            DocView::open(document)
+                        }
                     };
                     tasks.push(Task::run(events, Message::Doc));
                     let restored = Self::restore_caret(&mut doc, view.as_ref());
@@ -3353,21 +3416,25 @@ impl App {
             .doc
             .as_ref()
             .is_some_and(|doc| doc.source.pages.is_complete());
+        if !scrolling || !ready || !self.window_focused || self.state.sidebar_animating() {
+            self.quality.pause();
+            self.cap_sampler.pause();
+            return;
+        }
+        if self.settings.frame_cap == FrameCap::Auto
+            && let Some(rate) = self.cap_sampler.frame(now)
+            && self
+                .auto_cap
+                .window(rate, iced_winit::frame_cap::display_fps())
+        {
+            self.apply_frame_cap();
+            // The limit just changed: the sharpness sample in progress mixes two limits.
+            self.quality.pause();
+        }
         if self.settings.page_quality == PageQuality::Sharp {
             return;
         }
-        if !scrolling || !ready || !self.window_focused || self.state.sidebar_animating() {
-            self.quality.pause();
-            return;
-        }
-        // The lower of the frame cap and the display's refresh rate, when either is known.
-        let limit = [
-            self.settings.frame_cap.max_fps().map(|fps| fps as f32),
-            iced_winit::frame_cap::display_fps(),
-        ]
-        .into_iter()
-        .flatten()
-        .reduce(f32::min);
+        let limit = self.frame_limit();
         let Some(update) = self.quality.frame(now, limit) else {
             return;
         };
@@ -3378,6 +3445,30 @@ impl App {
             self.save_settings();
         }
         self.refresh_view();
+    }
+
+    /// Gives the window its frame cap: the chosen one, or Auto's current step.
+    fn apply_frame_cap(&self) {
+        let cap = match self.settings.frame_cap {
+            FrameCap::Auto => Some(self.auto_cap.cap(iced_winit::frame_cap::display_fps())),
+            cap => cap.max_fps(),
+        };
+        iced_winit::frame_cap::set_max_fps(cap);
+    }
+
+    /// The most frames per second the window can deliver now, when known: what the frame cap
+    /// leaves of the display's refresh rate (see `quality::deliverable_fps`), or the refresh rate
+    /// itself with no cap.
+    fn frame_limit(&self) -> Option<f32> {
+        let display = iced_winit::frame_cap::display_fps();
+        let cap = match self.settings.frame_cap {
+            FrameCap::Auto => Some(self.auto_cap.cap(display)),
+            cap => cap.max_fps(),
+        };
+        match cap {
+            Some(cap) => Some(crate::quality::deliverable_fps(cap, display)),
+            None => display,
+        }
     }
 
     fn refresh_view(&mut self) {
@@ -4447,6 +4538,7 @@ impl App {
                     s::EXT_HTML,
                     "htm",
                     s::EXT_EPUB,
+                    s::EXT_DOC,
                 ],
             )
             .add_filter(s::FILE_FILTER_NATIVE, &[s::EXT_NATIVE])
@@ -4456,6 +4548,7 @@ impl App {
             .add_filter(s::FILE_FILTER_RTF, &[s::EXT_RTF])
             .add_filter(s::FILE_FILTER_HTML, &[s::EXT_HTML, "htm"])
             .add_filter(s::FILE_FILTER_EPUB, &[s::EXT_EPUB])
+            .add_filter(s::FILE_FILTER_DOC, &[s::EXT_DOC])
             .set_title(s::FILE_OPEN_TITLE)
             .pick_file()
         else {
@@ -4592,7 +4685,8 @@ impl App {
         let view = context.view();
         // An EPUB or an AO3 download is imported: it opens as a new, unsaved document, so the
         // original file is never rewritten in Libertum's own HTML.
-        let imported = Format::for_path(&path) == Format::Epub || context.is_ao3();
+        let imported =
+            matches!(Format::for_path(&path), Format::Epub | Format::Doc) || context.is_ao3();
         let mut document = document;
         self.apply_remembered_language(&mut document, &path, context.format());
         let (mut doc, events) = match context.format() {
@@ -4605,7 +4699,7 @@ impl App {
             Format::Native if view.as_ref().is_some_and(|view| view.pageless) => {
                 DocView::open_pageless(document)
             }
-            Format::Native | Format::Odt | Format::Docx => DocView::open(document),
+            Format::Native | Format::Odt | Format::Docx | Format::Doc => DocView::open(document),
         };
         // A table of contents another program wrote comes in as a placeholder; fill it from
         // the headings now, without an undo step, so it is right before the first edit.
@@ -6542,7 +6636,9 @@ impl App {
             }
             Message::SetFrameCap(cap) => {
                 self.settings.frame_cap = cap;
-                iced_winit::frame_cap::set_max_fps(cap.max_fps());
+                self.auto_cap.reset();
+                self.cap_sampler.pause();
+                self.apply_frame_cap();
                 // A new limit is a new target: look for the sharpest tier that holds it.
                 self.quality.reset();
                 crate::quality::set_tier(self.quality.tier());
@@ -6584,6 +6680,30 @@ impl App {
                 if let Some(service) = &self.mcp {
                     return iced::clipboard::write(service.token().to_owned());
                 }
+            }
+            Message::CopyMcpClaudeCode => {
+                if let Some(service) = &self.mcp {
+                    return iced::clipboard::write(service.claude_code_command());
+                }
+            }
+            Message::CopyMcpJson => {
+                if let Some(service) = &self.mcp {
+                    return iced::clipboard::write(service.json_config());
+                }
+            }
+            Message::CopyMcpDesktop => {
+                if let Some(service) = &self.mcp {
+                    return iced::clipboard::write(service.desktop_config());
+                }
+            }
+            Message::ResetMcpToken => {
+                // A new token cuts off every tool that had the old one. Stopping the server
+                // first frees its port for the new one.
+                self.settings.mcp_token = None;
+                self.mcp = None;
+                self.mcp_session_trusted.clear();
+                self.sync_mcp();
+                self.save_settings();
             }
             Message::SetSpellLanguage(language) => {
                 self.settings.spellcheck_language = language;
@@ -8555,7 +8675,7 @@ impl App {
             .as_deref()
             .map(Format::for_path)
             .or_else(|| self.file_context.as_ref().map(FileContext::format))
-            .filter(|format| *format != Format::Epub)
+            .filter(|format| !matches!(format, Format::Epub | Format::Doc))
             .unwrap_or_else(|| Format::from_settings(&self.settings))
     }
 
@@ -10096,7 +10216,7 @@ impl App {
                 t,
                 Look::Raised,
                 &[
-                    (FrameCap::Unlimited, Content::Label(s::FRAME_CAP_UNLIMITED)),
+                    (FrameCap::Auto, Content::Label(s::FRAME_CAP_AUTO)),
                     (FrameCap::Fps30, Content::Label(s::FRAME_CAP_30)),
                     (FrameCap::Fps60, Content::Label(s::FRAME_CAP_60)),
                     (FrameCap::Fps90, Content::Label(s::FRAME_CAP_90)),
@@ -10395,20 +10515,35 @@ impl App {
                         }
                     }
                     if let Some(service) = &self.mcp {
+                        let copy = |label: &'static str, message: Message| {
+                            button(text(label).size(13).wrapping(Wrapping::None))
+                                .padding([6, 14])
+                                .style(move |_, status| controls::flat(t, status))
+                                .on_press(message)
+                        };
                         developer = developer
                             .push(controls::caption(
                                 t,
                                 format!("{} {}", s::SETTINGS_MCP_ADDRESS, service.url()),
                             ))
+                            .push(controls::caption(t, s::SETTINGS_MCP_CONNECT_HINT))
                             .push(
-                                button(
-                                    text(s::SETTINGS_MCP_COPY_TOKEN)
-                                        .size(13)
-                                        .wrapping(Wrapping::None),
-                                )
-                                .padding([6, 14])
-                                .style(move |_, status| controls::flat(t, status))
-                                .on_press(Message::CopyMcpToken),
+                                row![
+                                    copy(
+                                        s::SETTINGS_MCP_COPY_CLAUDE_CODE,
+                                        Message::CopyMcpClaudeCode
+                                    ),
+                                    copy(s::SETTINGS_MCP_COPY_DESKTOP, Message::CopyMcpDesktop),
+                                ]
+                                .spacing(8),
+                            )
+                            .push(
+                                row![
+                                    copy(s::SETTINGS_MCP_COPY_JSON, Message::CopyMcpJson),
+                                    copy(s::SETTINGS_MCP_COPY_TOKEN, Message::CopyMcpToken),
+                                    copy(s::SETTINGS_MCP_RESET_TOKEN, Message::ResetMcpToken),
+                                ]
+                                .spacing(8),
                             );
                     }
                     developer = developer

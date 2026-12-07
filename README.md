@@ -5,11 +5,11 @@
 Libertum is a desktop word processor for long manuscripts. It runs on Windows, macOS and
 Linux, and it is written in Rust.
 
-It opens and saves ODT and DOCX directly, reads and writes RTF, Markdown and HTML, imports EPUB
-and AO3 downloads, and keeps its own format (`.lbtd`) for documents that need more than the
-interchange formats can hold. The window follows Pages: the page sits on the left and the
-inspector on the right, with the Format and Document buttons switching between the formatting
-and document panes.
+It opens and saves ODT and DOCX directly, reads and writes RTF, Markdown and HTML, imports EPUB,
+Word 97-2003 (`.doc`) and AO3 downloads, and keeps its own format (`.lbtd`) for documents that need
+more than the interchange formats can hold. The window follows Pages: the page sits on the left
+and the inspector on the right, with the Format and Document buttons switching between the
+formatting and document panes.
 
 The largest test document is a 343-page novel with footnotes, images, a table of contents and
 cross-references.
@@ -25,20 +25,21 @@ cross-references.
   page and even page variants, page numbers, text watermarks, booklet view, page thumbnails,
   full screen and zoom, including a trackpad pinch on Wayland and macOS. There is also a
   pageless mode that shows the document as one long column.
-- Scrolling and power: Settings has a frame rate limit (no limit, or 30, 60 and 90 fps), a page
-  theme (Document, Sepia or Dark, which changes only what you see and never the file), and an
-  optional **Save power when scrolling fast** switch that shows soft pages during a fling and
-  draws the sharp ones when you slow down. The first and last two pages, and the pages of
-  chapter headings and contents entries, stay cached, so a jump or a scroll-bar drag lands on
-  a drawn page.
+- Scrolling and power: Settings has a frame rate limit (Auto, or 30, 60 or 90 fps; Auto starts at
+  60 and works up to the screen's refresh rate while the computer keeps up), a page theme
+  (Document, Sepia or Dark, which changes only what you see and never the file), and an optional
+  **Save power when scrolling fast** switch that shows soft pages during a fling and draws the
+  sharp ones when you slow down. The first and last two pages, and the pages of chapter headings
+  and contents entries, stay cached, so a jump or a scroll-bar drag lands on a drawn page.
 - Page colour: White, nine soft tints or any hex colour, shown in both themes and kept in
   Libertum, Word, OpenDocument, HTML and PDF files.
 - Long documents: a table of contents that updates itself, footnotes and endnotes, bookmarks
   and cross-references, inline images, and tables that split across pages with repeating header
   rows and editable merged cells.
-- Files: ODT, DOCX, RTF, Markdown, HTML and `.lbtd`, plus EPUB and AO3 downloads imported as
-  new documents, with find and replace, autosave and crash recovery, recent files, drag and
-  drop, right-click menus, a settings window, version history and a library view.
+- Files: ODT, DOCX, RTF, Markdown, HTML and `.lbtd`, plus EPUB, Word 97-2003 (`.doc`) and AO3
+  downloads imported as new documents, with find and replace, autosave and crash recovery,
+  recent files, drag and drop, right-click menus, a settings window, version history and a
+  library view.
 - Chapters: **Insert > Chapter from File…** and **Chapter from Copied HTML** add a chapter
   after the caret as one undo step.
 - Templates: Blank, Manuscript and Book are built in. Add your own from an ODT, DOCX or
@@ -147,8 +148,104 @@ macOS bundle and disk image are built by `packaging/macos/build-app.sh` on a Mac
 Settings has a **Show performance overlay** switch that draws frame rate and frame time in the
 top-right corner while it is on. It is off by default. The window redraws every frame while the
 overlay is shown, so turn it off after measuring. Settings also has a **Frame rate limit** (no
-limit, or 30, 60 and 90 fps) for quieter scrolling and typing. It can only lower the rate: the
-screen's refresh rate still applies, so 90 does nothing on a 60 Hz screen.
+limit, Auto by default, or 30, 60 or 90 fps) for quieter scrolling and typing. It can only lower
+the rate: the screen's refresh rate still applies, so 90 does nothing on a 60 Hz screen. Auto
+starts at 60 and, while scrolling holds within 2 fps of what the current step delivers, tries the
+next one: half the refresh rate where that is above 60 (72 on 144 Hz), then the refresh rate
+itself (90, 120, 144). A step that does not hold is undone and retried after a longer wait.
+
+## Connecting an AI assistant (MCP)
+
+Libertum can run a small MCP server so an AI assistant such as Claude can read the document you
+have open and, if you allow it, edit it. It is off by default and listens on this computer only.
+
+### Turn it on
+
+1. Open Settings and switch on **Developer mode**, then **MCP connectors**.
+2. To let the assistant make changes, switch on **Allow edits**. Without it the assistant can
+   only read.
+3. The first time each assistant tries to edit, Libertum asks you: **Allow this session**, **Always
+   allow** or **Deny**. Every edit is one step that Undo takes back.
+
+Settings then shows the address (normally `http://127.0.0.1:49821/mcp`) and buttons that copy what
+each assistant needs. The token is made once and kept in `settings.toml` (readable only by you on
+Linux and macOS), so an assistant you connect once keeps working after Libertum restarts.
+**New token** replaces it and disconnects every assistant. If port 49821 is busy Libertum picks
+another, and the buttons then copy the address in use.
+
+### Claude Code
+
+Press **Copy Claude Code command** in Settings and paste it into a terminal. It looks like this:
+
+```
+claude mcp add --transport http libertum http://127.0.0.1:49821/mcp --header "Authorization: Bearer <token>"
+```
+
+Then ask Claude about or to change the open document. `claude mcp list` should show
+`libertum ... Connected`. Checked against Claude Code 2.1.337 on Linux.
+
+### Other tools that connect to a web address (Cursor, VS Code, and so on)
+
+Press **Copy JSON config** and paste the result into the tool's MCP settings (for Claude Code's
+project file, `.mcp.json`). It is an `mcpServers` entry with `"type": "http"`, the address and an
+`Authorization` header. Tools that cannot send a header cannot connect.
+
+### Claude Desktop
+
+Claude Desktop starts a program and talks to it over standard input and output, so Libertum
+includes that program: `libertum --mcp-stdio` forwards to the Libertum that is running. Nothing
+else to install (no Node).
+
+1. Start Libertum with **Developer mode** and **MCP connectors** on (see above).
+2. Press **Copy Claude Desktop config** in Settings.
+3. In Claude Desktop open Settings > Developer > Edit Config, merge the copied `mcpServers` entry
+   into `claude_desktop_config.json`, save, and restart Claude Desktop.
+
+The entry is just the path of the Libertum program and `--mcp-stdio`. It holds no token and no
+address: the bridge reads the token from Libertum's `settings.toml` and the address from
+`mcp-endpoint.txt` beside it, so it keeps working after a restart, a busy port or a new token.
+Libertum must be running when Claude Desktop starts the bridge; if it is not, the assistant is
+told to open Libertum. The path is the one Libertum is running from, so press the button again if
+you move or reinstall it.
+
+The same command works for any assistant that starts MCP programs:
+
+```
+claude mcp add libertum -- /path/to/libertum --mcp-stdio
+```
+
+Checked: Claude Code connects through the bridge (`claude mcp list` shows Connected), and an edit
+and a read-back worked through it against the running app. **Not checked: Claude Desktop itself**
+(not installed where this was built); Claude Desktop's config location and menu names may differ
+by version.
+
+### Claude on the web (claude.ai)
+
+It cannot connect. Claude on the web reaches connectors from Anthropic's servers, which cannot
+see `127.0.0.1` on your computer, and Libertum's server is deliberately not reachable from
+outside. Putting it on the internet through a tunnel would let anyone who learns the token edit
+your documents, and web connectors expect a sign-in flow that Libertum does not implement, so
+this is not supported.
+
+### What an assistant can do
+
+| Need | Tools |
+|---|---|
+| Look | `list_documents`, `read_text`, `search_text`, `get_selection`, `get_outline`, `get_styles`, `get_format`, `get_page_layout` |
+| Text | `insert_text`, `replace_range` (an empty replacement deletes; a newline starts a paragraph) |
+| Characters | `format_range`: bold, italic, underline, strikethrough, font, size, colour, highlight, superscript or subscript, letter spacing |
+| Paragraphs | `set_paragraph_style` (headings and other styles), `format_paragraphs` (alignment, indents, spacing, line spacing, keep with next, keep together, page break before), `set_list` (bullets, numbers, letters, outline) |
+| Links | `set_link` (http, https and mailto only) |
+| Page | `set_header_footer` (text with `{page}` and `{pages}`, alignment, show or hide, different first page, different odd and even), `set_page_setup` (paper, orientation, margins) |
+
+Paragraphs are numbered from 0 and offsets are UTF-8 byte offsets inside a paragraph. The
+assistant should read first and edit after, because paragraph numbers shift when paragraphs are
+added or removed.
+
+Limits: the tools do not read or edit tables, images, footnotes or comments, and cannot create,
+open or save a document, so open the document first and save it yourself. Markdown and plain text
+keep little of this formatting when saved; headers, footers and page setup belong to the formats
+that have pages (DOCX, ODT, RTF, Libertum). `list_documents` shows the format of the open file.
 
 ### Environment variables
 
@@ -173,6 +270,7 @@ The full list is in `CONTRIBUTING.md`.
 | `crates/libertum-layout` | Text shaping (parley), line breaking, pagination |
 | `crates/libertum-render` | Page rendering: tiny-skia on the CPU, optionally vello on the GPU |
 | `crates/libertum-editor` | Cursor, selection, typing, formatting commands, find and replace |
+| `crates/libertum-doc` | Word 97-2003 `.doc` import (read only) |
 | `crates/libertum-docx`, `-odt`, `-rtf`, `-markdown`, `-html`, `-native` | Format import and export |
 | `crates/libertum-diff` | Paragraph and word comparison for Compare with Posted |
 | `crates/libertum-export` | Chapter splitting, AO3 HTML, EPUB and plain text |

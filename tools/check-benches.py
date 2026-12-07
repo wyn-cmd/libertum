@@ -37,7 +37,9 @@ def human(ns: float) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Compare two criterion baselines and fail on a regression"
+    )
     parser.add_argument("root", nargs="?", default="target/criterion")
     parser.add_argument("--base", default="base")
     parser.add_argument("--head", default="head")

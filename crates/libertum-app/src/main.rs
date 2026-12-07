@@ -6,6 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod autocap;
 mod bench;
 mod canvas;
 mod docview;
@@ -20,6 +21,7 @@ mod linked;
 mod macos_icon;
 mod macros;
 mod mcp;
+mod mcp_format;
 mod mcp_runner;
 mod pagetheme;
 mod palm;
@@ -228,7 +230,62 @@ fn limit_malloc_arenas() -> bool {
     unsafe { libc::mallopt(libc::M_ARENA_MAX, MALLOC_ARENAS) == 1 }
 }
 
+/// `libertum --mcp-stdio`: the program an assistant that speaks MCP over standard input and
+/// output (Claude Desktop) starts. It forwards to the Libertum that is running, and opens no
+/// window. Standard output carries only protocol messages, so it runs before logging starts.
+fn mcp_stdio_main() -> i32 {
+    let mut url = None;
+    let mut args = std::env::args().skip(2);
+    while let Some(arg) = args.next() {
+        if arg == "--url" {
+            url = args.next();
+        }
+    }
+    let (settings, settings_path) = Settings::load_or_default();
+    let token = std::env::var("LIBERTUM_MCP_TOKEN")
+        .ok()
+        .filter(|t| libertum_mcp::token_is_valid(t))
+        .or(settings
+            .mcp_token
+            .filter(|t| libertum_mcp::token_is_valid(t)));
+    let Some(token) = token else {
+        eprintln!(
+            "Libertum has no MCP token yet. Open Libertum, then in Settings switch on Developer \
+             mode and MCP connectors."
+        );
+        return 2;
+    };
+    // The address the running Libertum wrote down, else the usual one.
+    let url = url
+        .or_else(|| {
+            let file = settings_path?.with_file_name(mcp::ENDPOINT_FILE);
+            std::fs::read_to_string(file)
+                .ok()
+                .map(|s| s.trim().to_owned())
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "http://127.0.0.1:{}{}",
+                libertum_mcp::DEFAULT_PORT,
+                libertum_mcp::ENDPOINT_PATH
+            )
+        });
+    match libertum_mcp::stdio::run_stdio(&url, &token) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("libertum --mcp-stdio: {error}");
+            1
+        }
+    }
+}
+
 fn main() -> iced::Result {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--mcp-stdio")
+    {
+        std::process::exit(mcp_stdio_main());
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     limit_malloc_arenas();
     // `LIBERTUM_LOG=debug` for diagnostics (for example, input method events).

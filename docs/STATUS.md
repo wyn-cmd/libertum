@@ -2,7 +2,27 @@
 
 Update this file at the end of every unit of work: what changed, what's verified, and what's next. Keep it short and current. History lives in `docs/decisions.md` (newest first) and `docs/spikes.md`.
 
-_Last updated: 2026-12-05 (release 0.7.1: adaptive page sharpness and a caret that follows the text)._
+_Last updated: 2026-12-07 (release 0.7.2: Word 97-2003 import, Auto frame rate, MCP tools and bridge)._
+
+## Release 0.7.2 (2026-12-07): Word 97-2003, Auto, MCP
+
+- **Word 97-2003 import:** new `libertum-doc` crate (compound file, piece table, formatting,
+  style sheet, font table, sections, header and footer stories). Opens `.doc` as a new unsaved
+  document; carries formatting, section layout and page fields, reports what it drops. Header text
+  boxes and line shapes are placed from the drawing records. `HeaderFooter::char` carries a font,
+  which saves in other formats do not write back.
+- **Auto frame rate:** `FrameCap::Auto` is the default, stepping from 60 to half the refresh rate
+  and then the refresh rate while scrolling holds near the delivered rate; failed steps are undone
+  and retried with a growing wait. The sharpness governor measures the delivered rate too.
+- **MCP:** one token in `settings.toml` (mode 0600 on Unix), buttons to copy a Claude Code
+  command, a JSON config and a Claude Desktop config, and `libertum --mcp-stdio` as a loopback-only
+  bridge for programs started over standard input and output. Formatting, paragraph, list,
+  header/footer, page and link tools, plus `get_format` and `get_page_layout`; each edit is one undo
+  step with an approval prompt.
+- Notes: `docs/RELEASE-0.7.2.md`.
+- Verified: unit tests for the importer, the Auto steps and the MCP protocol and bridge, against a
+  real `.doc` cover page and a real client connection. Not checked: other `.doc` files, Windows and
+  macOS, Auto on real high-refresh displays, and Claude Desktop itself.
 
 ## Release 0.7.1 (2026-12-05): adaptive page sharpness, caret styling
 

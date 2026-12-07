@@ -72,6 +72,17 @@ pub enum EditorError {
     InvalidRange(&'static str),
 }
 
+/// What [`Editor::edit_header_footer`] changes; `None` leaves a property as it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeaderFooterEdit {
+    pub text: Option<String>,
+    pub align: Option<Align>,
+    /// Show or hide the header (or footer) on ordinary pages.
+    pub enabled: Option<bool>,
+    pub different_first: Option<bool>,
+    pub different_even_odd: Option<bool>,
+}
+
 /// The selection's character formatting, property by property: `Some` when uniform across
 /// the selection, `None` when mixed. For a caret, the formatting text typed there would get.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -3168,6 +3179,164 @@ impl Editor {
         self.selection = saved;
         self.preferred_x = None;
         result
+    }
+
+    /// Runs `f` with paragraphs `first..=last` selected, then puts the writer's selection back.
+    fn with_paragraphs_selected<T>(
+        &mut self,
+        first: usize,
+        last: usize,
+        f: impl FnOnce(&mut Self) -> Result<T, EditorError>,
+    ) -> Result<T, EditorError> {
+        if first > last {
+            return Err(EditorError::InvalidRange(
+                "first paragraph is after the last",
+            ));
+        }
+        let from = self
+            .doc
+            .paragraph_at(first)
+            .map(|p| DocPosition {
+                block: p.id,
+                offset: 0,
+            })
+            .ok_or(EditorError::InvalidRange("no such paragraph"))?;
+        let to = self
+            .doc
+            .paragraph_at(last)
+            .map(|p| DocPosition {
+                block: p.id,
+                offset: p.len(),
+            })
+            .ok_or(EditorError::InvalidRange("no such paragraph"))?;
+        let saved = self.selection;
+        self.selection = Selection {
+            anchor: from,
+            head: to,
+        };
+        let result = f(self);
+        self.selection = saved;
+        self.preferred_x = None;
+        result
+    }
+
+    /// Lays `patch` over the direct formatting of paragraphs `first..=last` and, when given,
+    /// sets or clears their page break before, as one undo step. The writer's selection is left
+    /// as it was.
+    pub fn format_paragraphs_at(
+        &mut self,
+        first: usize,
+        last: usize,
+        patch: &ParaFormat,
+        page_break_before: Option<bool>,
+    ) -> Result<ChangeSet, EditorError> {
+        self.with_paragraphs_selected(first, last, |editor| {
+            editor.edit_paragraphs(|_, props| ParaProps {
+                format: props.format.overlay(patch),
+                page_break_before: page_break_before.unwrap_or(props.page_break_before),
+                ..props
+            })
+        })
+    }
+
+    /// Makes paragraphs `first..=last` list items of `style`, or takes them out of lists, as one
+    /// undo step, leaving the writer's selection alone.
+    pub fn set_list_at(
+        &mut self,
+        first: usize,
+        last: usize,
+        style: Option<ListStyle>,
+    ) -> Result<ChangeSet, EditorError> {
+        self.with_paragraphs_selected(first, last, |editor| editor.set_list(style))
+    }
+
+    /// Makes `start..end` (inside one paragraph) a link to `url`; an empty `url` removes the
+    /// links over it. One undo step; the writer's selection is left as it was.
+    pub fn set_link_at(
+        &mut self,
+        start: DocPosition,
+        end: DocPosition,
+        url: &str,
+    ) -> Result<ChangeSet, EditorError> {
+        self.check_range(start, end)?;
+        if start.block != end.block || start.offset >= end.offset {
+            return Err(EditorError::InvalidRange(
+                "a link covers some text inside one paragraph",
+            ));
+        }
+        let saved = self.selection;
+        self.selection = Selection {
+            anchor: start,
+            head: end,
+        };
+        let result = self.set_link(url, "");
+        self.selection = saved;
+        self.preferred_x = None;
+        result
+    }
+
+    /// Changes section `index`'s header or footer `variant` as one undo step (see
+    /// [`HeaderFooterEdit`]). Editing the first-page or even-page variant turns that variant on
+    /// unless the edit says otherwise, because text in a variant that is off would not show.
+    pub fn edit_header_footer(
+        &mut self,
+        index: usize,
+        kind: HfKind,
+        variant: HfVariant,
+        edit: &HeaderFooterEdit,
+    ) -> Result<ChangeSet, EditorError> {
+        if index >= self.doc.sections.len().max(1) {
+            return Err(EditorError::InvalidRange("no such section"));
+        }
+        self.edit_section_with(index, EditKind::Other, |section| {
+            if edit.text.is_some() || edit.align.is_some() {
+                let set = section.header_footer_mut(kind);
+                if set.default.is_none() {
+                    set.default = Some(HeaderFooter::new(""));
+                }
+                let entry = set
+                    .get_mut(variant)
+                    .get_or_insert_with(|| HeaderFooter::new(""));
+                if let Some(text) = &edit.text {
+                    entry.text = text.clone();
+                }
+                if let Some(align) = edit.align {
+                    entry.align = align;
+                }
+            }
+            if let Some(on) = edit.enabled {
+                let set = section.header_footer_mut(kind);
+                if on {
+                    if set.default.is_none() {
+                        set.default = Some(HeaderFooter::new(""));
+                    }
+                } else {
+                    set.default = None;
+                }
+            }
+            let touched = edit.text.is_some() || edit.align.is_some();
+            let first = edit
+                .different_first
+                .or((touched && variant == HfVariant::First).then_some(true));
+            let even = edit
+                .different_even_odd
+                .or((touched && variant == HfVariant::Even).then_some(true));
+            for part in [HfKind::Header, HfKind::Footer] {
+                let set = section.header_footer_mut(part);
+                if let Some(on) = first {
+                    set.different_first = on;
+                    if on {
+                        set.first.get_or_insert_with(|| HeaderFooter::new(""));
+                    }
+                }
+                if let Some(on) = even {
+                    set.different_even_odd = on;
+                    if on {
+                        set.even.get_or_insert_with(|| HeaderFooter::new(""));
+                    }
+                }
+            }
+        })
     }
 
     // ------------------------------------------------------------ helpers
