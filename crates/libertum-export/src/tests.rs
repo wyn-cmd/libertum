@@ -594,3 +594,125 @@ fn the_epub_keeps_a_qr_code_as_its_picture() {
     assert!(!html.body.contains("<pre>"));
     assert_eq!(html.images.len(), 1);
 }
+
+/// A document with two H1 chapters; chapter one holds a summary, notes before its text and
+/// end notes after it, as the Insert > Chapter items boxes make them.
+fn document_with_chapter_items() -> Document {
+    use libertum_model::BoxKind;
+    let mut document = Document::new();
+    let mut blocks = vec![make_paragraph(
+        &mut document,
+        "One",
+        StyleId::HEADING_1,
+        Some(1),
+    )];
+    let item = |document: &mut Document, kind: BoxKind, text: &str| {
+        let mut table = document.new_box(kind, 400.0);
+        let body = table.rows.last_mut().unwrap().cells.first_mut().unwrap();
+        body.paragraphs = vec![Paragraph::new(document.alloc_id(), text)];
+        Block::Table(table)
+    };
+    blocks.push(item(
+        &mut document,
+        BoxKind::ChapterSummary,
+        "A summary of one",
+    ));
+    blocks.push(item(
+        &mut document,
+        BoxKind::ChapterNotes,
+        "Notes before one",
+    ));
+    blocks.push(make_paragraph(
+        &mut document,
+        "The story of chapter one.",
+        StyleId::BODY,
+        None,
+    ));
+    blocks.push(item(
+        &mut document,
+        BoxKind::ChapterEndNotes,
+        "Thanks for reading one",
+    ));
+    blocks.push(item(&mut document, BoxKind::Plain, "A plain text box"));
+    blocks.push(make_paragraph(
+        &mut document,
+        "Two",
+        StyleId::HEADING_1,
+        Some(1),
+    ));
+    blocks.push(make_paragraph(
+        &mut document,
+        "The story of chapter two.",
+        StyleId::BODY,
+        None,
+    ));
+    document.append_blocks(blocks);
+    document
+}
+
+#[test]
+fn chapter_items_come_out_of_the_ao3_chapter_and_have_fragments_of_their_own() {
+    use crate::{QrOutput, ao3_chapter_items, ao3_word_count};
+    use libertum_model::BoxKind;
+    let document = document_with_chapter_items();
+    let chapter = &chapters(&document, ChapterLevels::default())[0];
+    let body = ao3_fragment(&document, chapter);
+    assert!(body.contains("The story of chapter one."), "{body}");
+    assert!(
+        body.contains("A plain text box"),
+        "a plain text box is chapter text: {body}"
+    );
+    for gone in [
+        "A summary of one",
+        "Notes before one",
+        "Thanks for reading one",
+        "Chapter Summary",
+    ] {
+        assert!(!body.contains(gone), "{gone} left in the body: {body}");
+    }
+    // Words: the story (5) and the plain box (4); the items are not counted.
+    assert_eq!(ao3_word_count(&document, chapter), 5 + 4);
+
+    let items = ao3_chapter_items(&document, chapter, QrOutput::default());
+    let kinds: Vec<_> = items.iter().map(|item| item.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            BoxKind::ChapterSummary,
+            BoxKind::ChapterNotes,
+            BoxKind::ChapterEndNotes
+        ]
+    );
+    assert_eq!(items[0].html, "<p>A summary of one</p>\n");
+    assert_eq!(items[1].html, "<p>Notes before one</p>\n");
+    assert_eq!(items[2].html, "<p>Thanks for reading one</p>\n");
+    assert_eq!(items[0].words, 4);
+}
+
+#[test]
+fn an_item_belongs_to_the_chapter_it_sits_in_and_empty_ones_are_left_out() {
+    use crate::{QrOutput, ao3_chapter_items};
+    let mut document = document_with_chapter_items();
+    let all = chapters(&document, ChapterLevels::default());
+    assert!(ao3_chapter_items(&document, &all[1], QrOutput::default()).is_empty());
+    // An empty box has nothing to copy.
+    let table = document.new_box(libertum_model::BoxKind::ChapterSummary, 400.0);
+    document.append_blocks(vec![Block::Table(table)]);
+    let all = chapters(&document, ChapterLevels::default());
+    assert!(ao3_chapter_items(&document, &all[1], QrOutput::default()).is_empty());
+}
+
+#[test]
+fn other_exports_keep_the_boxes_as_ordinary_content() {
+    let document = document_with_chapter_items();
+    let chapter = &chapters(&document, ChapterLevels::default())[0];
+    let epub_html = crate::chapter_html(&document, chapter, None).body;
+    assert!(epub_html.contains("A summary of one"), "{epub_html}");
+    assert!(epub_html.contains("Thanks for reading one"), "{epub_html}");
+    let text = crate::document_text(&document);
+    assert!(text.contains("Notes before one"), "{text}");
+    // But tag suggestions are drawn from the chapter's own text.
+    let own = crate::chapter_text(&document, chapter);
+    assert!(own.contains("The story of chapter one."));
+    assert!(!own.contains("Notes before one"), "{own}");
+}

@@ -100,11 +100,102 @@ impl TableStyle {
         ]
     }
 
-    /// The built-in style called `name` (case-insensitive) and its borders.
+    /// The built-in style called `name` (case-insensitive) and its borders. The styles of
+    /// text boxes and chapter items are found here too, so every reader recognises them, but
+    /// they are not in [`builtins`](Self::builtins), the list the Table menu offers.
     pub fn builtin(name: &str) -> Option<(TableStyle, TableBorders)> {
         Self::builtins()
             .into_iter()
             .find(|(style, _)| style.name.eq_ignore_ascii_case(name))
+            .or_else(|| BoxKind::from_style_name(name).map(Self::box_style))
+    }
+
+    /// The style and borders of a text box or chapter item.
+    pub fn box_style(kind: BoxKind) -> (TableStyle, TableBorders) {
+        let header_fill = kind.has_title().then_some(kind.title_fill());
+        (
+            TableStyle {
+                name: kind.style_name().to_owned(),
+                header_fill,
+                band_fill: None,
+            },
+            TableBorders::default(),
+        )
+    }
+}
+
+/// What a text box or chapter item is. These are tables with one column that carry one of
+/// the styles named by [`style_name`](BoxKind::style_name): a table is already laid out,
+/// edited and saved by every format, so a box needs no block type of its own, and a file
+/// saved by another program keeps the box as a table that Libertum knows again on opening.
+///
+/// A chapter item has a title row (the label the writer can edit) above its body; a plain
+/// text box is the body alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum BoxKind {
+    /// A text box with no title.
+    Plain,
+    /// AO3's chapter summary.
+    ChapterSummary,
+    /// Notes shown before the chapter text.
+    ChapterNotes,
+    /// Notes shown after the chapter text.
+    ChapterEndNotes,
+}
+
+impl BoxKind {
+    /// The chapter items, in the order the Insert menu lists them.
+    pub const CHAPTER_ITEMS: [BoxKind; 3] = [
+        BoxKind::ChapterSummary,
+        BoxKind::ChapterNotes,
+        BoxKind::ChapterEndNotes,
+    ];
+
+    /// The table style name that marks a table as this kind of box.
+    pub fn style_name(self) -> &'static str {
+        match self {
+            BoxKind::Plain => "Libertum Text Box",
+            BoxKind::ChapterSummary => "Libertum Chapter Summary",
+            BoxKind::ChapterNotes => "Libertum Chapter Notes",
+            BoxKind::ChapterEndNotes => "Libertum Chapter End Notes",
+        }
+    }
+
+    pub fn from_style_name(name: &str) -> Option<BoxKind> {
+        [BoxKind::Plain]
+            .into_iter()
+            .chain(Self::CHAPTER_ITEMS)
+            .find(|kind| kind.style_name().eq_ignore_ascii_case(name))
+    }
+
+    /// The title a new chapter item starts with; the writer can change it.
+    pub fn default_title(self) -> &'static str {
+        match self {
+            BoxKind::Plain => "",
+            BoxKind::ChapterSummary => "Chapter Summary",
+            BoxKind::ChapterNotes => "Chapter Notes",
+            BoxKind::ChapterEndNotes => "Chapter End Notes",
+        }
+    }
+
+    /// Whether the box has a title row above its body.
+    pub fn has_title(self) -> bool {
+        self != BoxKind::Plain
+    }
+
+    /// Whether this is one of the three chapter items.
+    pub fn is_chapter_item(self) -> bool {
+        self != BoxKind::Plain
+    }
+
+    /// The fill of the title row.
+    pub fn title_fill(self) -> [u8; 4] {
+        match self {
+            BoxKind::Plain => [255, 255, 255, 255],
+            BoxKind::ChapterSummary => [221, 232, 245, 255],
+            BoxKind::ChapterNotes => [226, 240, 222, 255],
+            BoxKind::ChapterEndNotes => [247, 232, 207, 255],
+        }
     }
 }
 
@@ -213,6 +304,38 @@ impl TableRow {
 }
 
 impl Table {
+    /// What kind of text box or chapter item this table is, if it is one.
+    pub fn box_kind(&self) -> Option<BoxKind> {
+        self.style
+            .as_ref()
+            .and_then(|style| BoxKind::from_style_name(&style.name))
+    }
+
+    /// A chapter item's title (the text of its first row); `None` for any other table.
+    pub fn box_title(&self) -> Option<String> {
+        let kind = self.box_kind()?;
+        if !kind.has_title() {
+            return None;
+        }
+        Some(self.rows.first()?.cells.first()?.text())
+    }
+
+    /// The paragraphs of a box's body: every row after the title row, or the one row of a
+    /// plain text box. Empty for a table that is not a box.
+    pub fn box_body(&self) -> Vec<&Paragraph> {
+        let Some(kind) = self.box_kind() else {
+            return Vec::new();
+        };
+        let skip = usize::from(kind.has_title());
+        self.rows
+            .iter()
+            .skip(skip)
+            .flat_map(|row| row.cells.iter())
+            .filter(|cell| !cell.merged_into_above)
+            .flat_map(|cell| cell.paragraphs.iter())
+            .collect()
+    }
+
     pub fn columns(&self) -> usize {
         self.widths_pt.len()
     }

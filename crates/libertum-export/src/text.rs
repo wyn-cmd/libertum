@@ -21,7 +21,12 @@ pub fn document_text(document: &Document) -> String {
 
 /// The text of one chapter, heading included.
 pub fn chapter_text(document: &Document, chapter: &Chapter) -> String {
-    let blocks = chapter_blocks(document, chapter);
+    // The summary and notes are about the chapter, not part of it: tag suggestions drawn
+    // from this text should not count their words.
+    let blocks: Vec<&Block> = chapter_blocks(document, chapter)
+        .into_iter()
+        .filter(|block| !crate::html::is_chapter_item(block))
+        .collect();
     text_blocks(&blocks)
 }
 

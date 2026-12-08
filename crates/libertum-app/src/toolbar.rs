@@ -614,6 +614,15 @@ fn entries(menu: Menu, state: &AppState) -> Vec<Entry> {
                 item(InsertAction::SectionBreak),
                 Entry::Separator,
                 item(InsertAction::Table),
+                Entry::item(
+                    s::INSERT_TEXT_BOX,
+                    Message::InsertBox(libertum_model::BoxKind::Plain),
+                ),
+                Entry::submenu(
+                    s::INSERT_CHAPTER_ITEMS,
+                    Message::OpenChapterItems,
+                    state.chapter_items_open,
+                ),
                 item(InsertAction::Image),
                 Entry::item(s::INSERT_LINK, Message::OpenLink),
                 Entry::item(s::INSERT_LINKED_MEDIA, Message::OpenLinkedMedia),
@@ -635,6 +644,19 @@ fn entries(menu: Menu, state: &AppState) -> Vec<Entry> {
             if state.in_table {
                 list.push(Entry::Separator);
                 list.extend(table_entries(state));
+            }
+            // Resting the pointer on Chapter Items shows its three items, with no click;
+            // moving to another row puts them away again.
+            for entry in &mut list {
+                if let Entry::Item { submenu, hover, .. } = entry {
+                    *hover = if *submenu {
+                        Some(Box::new(Message::OpenChapterItems))
+                    } else if state.chapter_items_open {
+                        Some(Box::new(Message::CloseChapterItems))
+                    } else {
+                        None
+                    };
+                }
             }
             list
         }
@@ -776,6 +798,75 @@ pub fn ao3_layer<'a>(state: &AppState, window_width: f32, t: Tokens) -> Element<
         },
         ..container::Style::default()
     });
+    container(card)
+        .padding(Padding {
+            top: HEIGHT - 4.0,
+            left: x,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// The three chapter items, shown beside the Insert menu while Chapter Items is open. Each
+/// inserts a box with its title already written.
+pub fn chapter_items_layer<'a>(window_width: f32, t: Tokens) -> Element<'a, Message> {
+    let x = (menu_x(Menu::Insert, window_width) + MENU_WIDTH + 8.0)
+        .min((window_width - AO3_WIDTH - 8.0).max(0.0));
+    let rows: Vec<Element<'a, Message>> = [
+        (
+            s::INSERT_CHAPTER_SUMMARY,
+            libertum_model::BoxKind::ChapterSummary,
+        ),
+        (
+            s::INSERT_CHAPTER_NOTES,
+            libertum_model::BoxKind::ChapterNotes,
+        ),
+        (
+            s::INSERT_CHAPTER_END_NOTES,
+            libertum_model::BoxKind::ChapterEndNotes,
+        ),
+    ]
+    .into_iter()
+    .map(|(label, kind)| {
+        button(text(label).size(12))
+            .width(Length::Fill)
+            .padding([5, 8])
+            .style(move |_, status| {
+                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: hot.then(|| t.menu_hover.into()),
+                    text_color: if hot { t.on_accent } else { t.text },
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Message::InsertBox(kind))
+            .into()
+    })
+    .collect();
+    let card = container(column(rows).spacing(2).padding(2))
+        .padding(4)
+        .width(Length::Fixed(AO3_WIDTH))
+        .style(move |_| container::Style {
+            background: Some(t.menu.into()),
+            border: Border {
+                color: t.menu_border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: t.shadow,
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
+            },
+            ..container::Style::default()
+        });
     container(card)
         .padding(Padding {
             top: HEIGHT - 4.0,
@@ -1331,12 +1422,23 @@ mod tests {
             }
         }
         // Other menus never have hover behaviour.
-        for menu in [Menu::View, Menu::Zoom, Menu::Insert] {
+        for menu in [Menu::View, Menu::Zoom] {
             assert!(
                 entries(menu, &state)
                     .iter()
                     .all(|entry| !matches!(entry, Entry::Item { hover: Some(_), .. }))
             );
+        }
+        // Insert has one: its Chapter Items row (see the test for that menu).
+        let insert = entries(Menu::Insert, &state);
+        for entry in &insert {
+            if let Entry::Item { label, hover, .. } = entry {
+                assert_eq!(
+                    hover.is_some(),
+                    label == s::INSERT_CHAPTER_ITEMS,
+                    "{label}: only Chapter Items has hover behaviour while the Export list is open"
+                );
+            }
         }
     }
 
@@ -1403,5 +1505,48 @@ mod tests {
             ..AppState::default()
         };
         assert!(natural_height(&entries(Menu::Insert, &in_table)) > MENU_MAX_HEIGHT);
+    }
+
+    #[test]
+    fn insert_menu_offers_a_text_box_and_a_chapter_items_submenu() {
+        let mut state = AppState::default();
+        let find = |state: &AppState, label: &str| {
+            entries(Menu::Insert, state)
+                .into_iter()
+                .find(|entry| matches!(entry, Entry::Item { label: l, .. } if l == label))
+        };
+        assert!(matches!(
+            find(&state, s::INSERT_TEXT_BOX),
+            Some(Entry::Item {
+                on_press: Some(Message::InsertBox(libertum_model::BoxKind::Plain)),
+                ..
+            })
+        ));
+        // Resting on Chapter Items opens its submenu; resting on any other row closes it.
+        match find(&state, s::INSERT_CHAPTER_ITEMS) {
+            Some(Entry::Item {
+                submenu: true,
+                hover,
+                ..
+            }) => {
+                assert!(matches!(hover.as_deref(), Some(Message::OpenChapterItems)));
+            }
+            _ => panic!("a Chapter Items submenu row"),
+        }
+        assert!(matches!(
+            find(&state, s::INSERT_TEXT_BOX),
+            Some(Entry::Item { hover: None, .. })
+        ));
+        state.chapter_items_open = true;
+        match find(&state, s::INSERT_TEXT_BOX) {
+            Some(Entry::Item { hover, .. }) => {
+                assert!(matches!(hover.as_deref(), Some(Message::CloseChapterItems)));
+            }
+            _ => panic!("a Text Box row"),
+        }
+        match find(&state, s::INSERT_CHAPTER_ITEMS) {
+            Some(Entry::Item { open: true, .. }) => {}
+            _ => panic!("the row stays lit while its submenu shows"),
+        }
     }
 }

@@ -80,6 +80,18 @@ pub use runner::RunnerMsg;
 const TAG_LIBRARY_FILE: &str = "tag-library.json";
 
 /// Unix seconds from the system clock, for date and time fields.
+/// The width of the section's text column, points: what a new table or box is as wide as.
+fn text_width_pt(document: &libertum_model::Document) -> f32 {
+    let setup = document.page_setup();
+    let (width, height) = setup.paper.points();
+    let page_width = if setup.orientation == libertum_model::Orientation::Landscape {
+        height
+    } else {
+        width
+    };
+    (page_width - setup.margins.left - setup.margins.right).max(72.0)
+}
+
 fn now_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -737,6 +749,10 @@ enum Modal {
         title_copied: bool,
         /// Words in the chapter text being copied (its heading left out).
         words: usize,
+        /// The chapter's summary, notes and end notes, each copied from its own button.
+        items: Vec<libertum_export::ChapterItem>,
+        /// The item whose Copy button was last pressed.
+        item_copied: Option<libertum_model::BoxKind>,
     },
 }
 
@@ -1198,6 +1214,13 @@ pub enum Message {
     Exported(Result<PathBuf, String>),
     /// Open the AO3 chapter list beside the Export menu.
     OpenAo3Chapters,
+    /// Insert > Chapter Items: show the submenu, with no click.
+    OpenChapterItems,
+    CloseChapterItems,
+    /// Insert a text box or one of the chapter items at the caret.
+    InsertBox(libertum_model::BoxKind),
+    /// Copy one chapter item's fragment from the AO3 chapter window.
+    CopyAo3Item(libertum_model::BoxKind),
     /// Put the AO3 chapter list away (the pointer moved to another row of the Export menu).
     CloseAo3List,
     /// Show one chapter's AO3 HTML (index into [`AppState::ao3_chapters`]).
@@ -2684,15 +2707,19 @@ impl App {
         let Some(doc) = self.doc.as_mut() else {
             return Task::none();
         };
-        let setup = doc.document().page_setup();
-        let (width, height) = setup.paper.points();
-        let page_width = if setup.orientation == libertum_model::Orientation::Landscape {
-            height
-        } else {
-            width
-        };
-        let content = (page_width - setup.margins.left - setup.margins.right).max(72.0);
+        let content = text_width_pt(doc.document());
         let result = doc.edit(|ed| ed.insert_table(3, 3, content));
+        self.finish_edit(result)
+    }
+
+    /// Insert > Text Box and Insert > Chapter Items: a box as wide as the text column, below
+    /// the caret, with the caret in its body.
+    fn insert_box(&mut self, kind: libertum_model::BoxKind) -> Task<Message> {
+        let Some(doc) = self.doc.as_mut() else {
+            return Task::none();
+        };
+        let content = text_width_pt(doc.document());
+        let result = doc.edit(|ed| ed.insert_box(kind, content));
         self.finish_edit(result)
     }
 
@@ -6297,6 +6324,7 @@ impl App {
             Message::CloseMenu => {
                 self.state.open_menu = None;
                 self.state.ao3_open = false;
+                self.state.chapter_items_open = false;
                 self.context_menu = None;
             }
             Message::View(action) => {
@@ -7514,6 +7542,27 @@ impl App {
                 }
             }
             Message::CloseAo3List => self.state.ao3_open = false,
+            Message::OpenChapterItems => {
+                self.state.chapter_items_open = true;
+                self.state.open_menu = Some(Menu::Insert);
+            }
+            Message::CloseChapterItems => self.state.chapter_items_open = false,
+            Message::InsertBox(kind) => {
+                self.state.open_menu = None;
+                self.state.chapter_items_open = false;
+                self.canvas_focused = true;
+                return self.insert_box(kind);
+            }
+            Message::CopyAo3Item(kind) => {
+                if let Some(Modal::Ao3Chapter {
+                    items, item_copied, ..
+                }) = &mut self.modal
+                    && let Some(item) = items.iter().find(|item| item.kind == kind)
+                {
+                    *item_copied = Some(kind);
+                    return iced::clipboard::write(item.html.clone());
+                }
+            }
             Message::Ao3Chapter(index) => {
                 let Some(doc) = self.doc.as_ref() else {
                     return Task::none();
@@ -7527,6 +7576,15 @@ impl App {
                     self.settings.qr_service,
                 );
                 let words = libertum_export::ao3_word_count(doc.document(), &chapter);
+                let items = libertum_export::ao3_chapter_items(
+                    doc.document(),
+                    &chapter,
+                    self.settings
+                        .qr_service
+                        .map_or(libertum_export::QrOutput::default(), |service| {
+                            libertum_export::QrOutput::Picture(service)
+                        }),
+                );
                 self.sync_work_tags();
                 let Some(doc) = self.doc.as_ref() else {
                     return Task::none();
@@ -7545,6 +7603,8 @@ impl App {
                     has_title: chapter.level.is_some(),
                     title_copied: false,
                     words,
+                    items,
+                    item_copied: None,
                 });
                 self.state.open_menu = None;
                 self.state.ao3_open = false;
@@ -7994,6 +8054,7 @@ impl App {
             }
             Message::Insert(action) => {
                 self.state.open_menu = None;
+                self.state.chapter_items_open = false;
                 match action {
                     InsertAction::PageBreak => {
                         self.canvas_focused = true;
@@ -9933,6 +9994,12 @@ impl App {
             } else {
                 base
             };
+        let base: Element<'_, Message> =
+            if self.state.open_menu == Some(Menu::Insert) && self.state.chapter_items_open {
+                stack![base, toolbar::chapter_items_layer(self.window_width, t)].into()
+            } else {
+                base
+            };
         let base: Element<'_, Message> = if self.state.find.open {
             stack![base, self.find_layer(t)].into()
         } else {
@@ -11071,13 +11138,25 @@ impl App {
                 .into(),
             ),
             column![
-                controls::checkbox_row(
-                    t,
-                    s::SETTINGS_UPDATES,
-                    self.settings.check_for_updates,
-                    false,
-                    Message::SetCheckForUpdates,
-                ),
+                row![
+                    controls::checkbox_row(
+                        t,
+                        s::SETTINGS_UPDATES,
+                        self.settings.check_for_updates,
+                        false,
+                        Message::SetCheckForUpdates,
+                    ),
+                    // The version this build was made from, in the same grey as the hints.
+                    text(format!(
+                        "{} {}",
+                        s::SETTINGS_INSTALLED,
+                        crate::update::current_version()
+                    ))
+                    .size(12)
+                    .color(t.text_secondary),
+                ]
+                .spacing(10)
+                .align_y(Center),
                 controls::caption(t, s::SETTINGS_UPDATES_HINT),
                 row![
                     button(
@@ -11508,9 +11587,61 @@ impl App {
         selected: &'a [bool],
         tags_copied: bool,
         (has_title, title_copied): (bool, bool),
+        (items, item_copied): (
+            &'a [libertum_export::ChapterItem],
+            Option<libertum_model::BoxKind>,
+        ),
         t: Tokens,
     ) -> Element<'a, Message> {
         use crate::widgets::controls;
+        // The chapter's summary and notes, each with a Copy button of its own, apart from the
+        // chapter text above.
+        let item_rows: Element<'_, Message> = if items.is_empty() {
+            space::vertical().height(Length::Shrink).into()
+        } else {
+            let mut rows: Vec<Element<'_, Message>> = vec![
+                text(s::AO3_ITEMS)
+                    .size(13)
+                    .font(controls::bold())
+                    .color(t.text)
+                    .into(),
+                controls::caption(t, s::AO3_ITEMS_HINT),
+            ];
+            for item in items {
+                let kind = item.kind;
+                let label = match kind {
+                    libertum_model::BoxKind::ChapterSummary => s::INSERT_CHAPTER_SUMMARY,
+                    libertum_model::BoxKind::ChapterNotes => s::INSERT_CHAPTER_NOTES,
+                    _ => s::INSERT_CHAPTER_END_NOTES,
+                };
+                let copied = item_copied == Some(kind);
+                rows.push(
+                    row![
+                        text(label).size(13).color(t.text),
+                        text(s::chapter_words(item.words))
+                            .size(12)
+                            .color(t.text_secondary),
+                        space::horizontal(),
+                        button(
+                            text(if copied {
+                                s::AO3_ITEM_COPIED
+                            } else {
+                                s::AO3_ITEM_COPY
+                            })
+                            .size(12)
+                            .color(t.accent),
+                        )
+                        .padding([3, 10])
+                        .style(move |_, status| controls::flat(t, status))
+                        .on_press(Message::CopyAo3Item(kind)),
+                    ]
+                    .spacing(10)
+                    .align_y(Center)
+                    .into(),
+                );
+            }
+            column(rows).spacing(6).into()
+        };
         let body = iced::widget::scrollable(
             container(
                 text(html.to_owned())
@@ -11669,6 +11800,7 @@ impl App {
                 .align_y(Center),
                 controls::caption(t, format!("{} · {}", s::chapter_words(words), s::AO3_HINT)),
                 body,
+                item_rows,
                 controls::divider(t),
                 text(s::AO3_TAGS)
                     .size(13)
@@ -12136,6 +12268,8 @@ impl App {
             has_title,
             title_copied,
             words,
+            items,
+            item_copied,
             ..
         } = modal
         {
@@ -12148,6 +12282,7 @@ impl App {
                 selected,
                 *tags_copied,
                 (*has_title, *title_copied),
+                (items, *item_copied),
                 t,
             );
         }
@@ -12411,10 +12546,14 @@ impl App {
                 } else {
                     s::UPDATES_HINT
                 };
-                let detail = format!(
-                    "Libertum {version} is available. You have {}. {hint}",
+                // The version it can update to, on a line of its own where it is seen at once.
+                let versions = format!(
+                    "{} {version} ({} {})",
+                    s::UPDATES_LATEST,
+                    s::UPDATES_INSTALLED,
                     crate::update::current_version(),
                 );
+                let detail = hint.to_owned();
                 let primary = row![
                     self.action_button(s::UPDATES_UPDATE, true, Message::UpdateNow),
                     self.action_button(s::UPDATES_LATER, false, Message::DismissUpdate),
@@ -12437,6 +12576,10 @@ impl App {
                 .spacing(6);
                 column![
                     text(s::UPDATES_TITLE).size(15).color(t.text),
+                    text(versions)
+                        .size(14)
+                        .font(crate::widgets::controls::bold())
+                        .color(t.text),
                     text(detail).size(13).color(t.text_secondary),
                     primary,
                     quiet,

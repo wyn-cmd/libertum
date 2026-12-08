@@ -762,6 +762,11 @@ impl Editor {
         let Some(old) = self.doc.table(cell.table).cloned() else {
             return Ok(ChangeSet::default());
         };
+        // A text box or chapter item is defined by its style; the Table menu's styles would
+        // turn it back into a plain table.
+        if old.box_kind().is_some() {
+            return Ok(ChangeSet::default());
+        }
         let mut new = old.clone();
         match name {
             None => new.style = None,
@@ -884,6 +889,9 @@ impl Editor {
     fn merged_right(&self) -> Option<(Table, Table)> {
         let at = self.caret_cell()?;
         let old = self.doc.table(at.table)?.clone();
+        if old.box_kind().is_some() {
+            return None;
+        }
         let row = old.rows.get(at.row)?;
         let left = row.cells.get(at.cell)?;
         let right = row.cells.get(at.cell + 1)?;
@@ -917,6 +925,9 @@ impl Editor {
     fn merged_below(&self) -> Option<(Table, Table, Option<(usize, usize)>)> {
         let at = self.caret_cell()?;
         let old = self.doc.table(at.table)?.clone();
+        if old.box_kind().is_some() {
+            return None;
+        }
         let origin = old.cell(at.row, at.cell)?;
         if origin.merged_into_above {
             return None;
@@ -963,6 +974,9 @@ impl Editor {
     fn split(&self) -> Option<(Table, Table, Vec<(usize, usize)>)> {
         let at = self.caret_cell()?;
         let old = self.doc.table(at.table)?.clone();
+        if old.box_kind().is_some() {
+            return None;
+        }
         let cell = old.cell(at.row, at.cell)?;
         let column = old.column_of(at.row, at.cell)?;
         let mut new = old.clone();

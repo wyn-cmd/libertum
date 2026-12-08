@@ -532,13 +532,15 @@ fn build_section(
         style::read_header_footer(master.footer_left.as_ref(), styles, warnings, PART_CONTENT)?;
     if master.header_left.is_some() {
         if even_header.text.is_empty() {
-            warnings.push(
-                "an empty even-page header cannot suppress the header on even pages; ignored"
-                    .to_owned(),
-            );
+            if !even_header.page_number {
+                warnings.push(
+                    "an empty even-page header cannot suppress the header on even pages; ignored"
+                        .to_owned(),
+                );
+            }
         } else {
             section.headers.different_even_odd = true;
-            section.headers.even = Some(HeaderFooter::new(even_header.text));
+            section.headers.even = Some(HeaderFooter::new(even_header.text.clone()));
             if let Some(even) = section.headers.even.as_mut() {
                 even.align = even_header.align;
             }
@@ -546,17 +548,33 @@ fn build_section(
     }
     if master.footer_left.is_some() {
         if even_footer.text.is_empty() {
-            warnings.push(
-                "an empty even-page footer cannot suppress the footer on even pages; ignored"
-                    .to_owned(),
-            );
+            if !even_footer.page_number {
+                warnings.push(
+                    "an empty even-page footer cannot suppress the footer on even pages; ignored"
+                        .to_owned(),
+                );
+            }
         } else {
             section.footers.different_even_odd = true;
-            section.footers.even = Some(HeaderFooter::new(even_footer.text));
+            section.footers.even = Some(HeaderFooter::new(even_footer.text.clone()));
             if let Some(even) = section.footers.even.as_mut() {
                 even.align = even_footer.align;
             }
         }
+    }
+    // A left-page block with the number on the opposite side is how mirrored numbers are
+    // written: the number sits on the outer edge of every page.
+    if let Some(pos) = section.page_numbers.as_mut() {
+        let (even, present) = match pos.vertical {
+            PageNumberVertical::Top => (&even_header, master.header_left.is_some()),
+            PageNumberVertical::Bottom => (&even_footer, master.footer_left.is_some()),
+        };
+        let opposite = match pos.horizontal {
+            PageNumberHorizontal::Left => Some(PageNumberHorizontal::Right),
+            PageNumberHorizontal::Right => Some(PageNumberHorizontal::Left),
+            PageNumberHorizontal::Centre => None,
+        };
+        pos.mirror = present && even.page_number && opposite == Some(horizontal(even.number_align));
     }
 
     Ok(section)

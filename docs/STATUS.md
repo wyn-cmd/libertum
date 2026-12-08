@@ -2,7 +2,17 @@
 
 Update this file at the end of every unit of work: what changed, what's verified, and what's next. Keep it short and current. History lives in `docs/decisions.md` (newest first) and `docs/spikes.md`.
 
-_Last updated: 2026-12-08 (release 0.8.0: QR codes, AO3 beta reader, checklist timeline)._
+_Last updated: 2026-12-08 (release 0.8.1, text boxes, chapter items and page numbers)._
+
+## Release 0.8.1 (2026-12-08) text boxes, chapter items and page numbers
+
+- **Text boxes and chapter items.** Insert > Text Box, or Chapter Summary, Chapter Notes and Chapter End Notes from the Chapter Items hover submenu. Each is a styled one-column table placed below the caret with the caret inside it, so DOCX, ODT, RTF and Libertum files keep its kind, title and text.
+- **AO3 fields.** The AO3 Chapter window has a Copy button for each chapter item, written to its own AO3 field instead of the chapter text and word count.
+- **Page numbers.** DOCX, ODT and Libertum files round-trip position, mirrored sides and hide on first page, keeping existing header and footer text.
+- **Editor.** Selections crossing a table no longer remove the paragraphs after it, and boxes keep their shape when rows, columns or styles are changed.
+- **Updates.** Settings shows the installed version, the update dialog shows both versions, and the release workflow now marks each new release as Latest so the checker follows it.
+- Notes `docs/RELEASE-0.8.1.md`.
+- Verified fmt, clippy with all features and `-D warnings`, and the workspace test suite including box and page-number round trips. Not checked Windows and macOS UI, work skins, or audio output on those systems.
 
 ## Release 0.8.0 (2026-12-08): QR codes, AO3 beta reader, checklist timeline
 

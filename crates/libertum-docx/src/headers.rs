@@ -13,8 +13,15 @@
 //!   edited (or has no part yet) gets a new plain part, and the section's reference is
 //!   pointed at it.
 //! - `evenAndOddHeaders` in `settings.xml` is the document-wide even-page switch.
+//! - **Page numbers** (Insert > Page number) are a section setting in the model. They are
+//!   written as a paragraph holding only a `PAGE` field, in the header or footer the position
+//!   asks for, and a paragraph like that is read back as the setting (with "hide on the first
+//!   page" and mirrored sides found from the first-page and even-page parts).
 
-use libertum_model::{Align, HeaderFooter, HeadersFooters, HfKind, HfVariant, Section};
+use libertum_model::{
+    Align, HeaderFooter, HeadersFooters, HfKind, HfVariant, PageNumberHorizontal, PageNumberPos,
+    PageNumberVertical, Section,
+};
 
 use crate::package::Package;
 use crate::watermark::Edits;
@@ -54,16 +61,90 @@ fn even_and_odd(package: &Package) -> bool {
         .is_some_and(|text| text.contains("evenAndOddHeaders"))
 }
 
+/// What one section's headers and footers hold, as the package describes them.
+#[derive(Clone, Default)]
+struct Furniture {
+    /// The header and footer sets with every paragraph kept as text.
+    sets: [HeadersFooters; 2],
+    /// The same sets without a paragraph that is only a `PAGE` field.
+    rest: [HeadersFooters; 2],
+    /// Alignment of that `PAGE` paragraph, by kind (header, footer) and variant.
+    numbers: [[Option<Align>; 3]; 2],
+}
+
+fn variant_slot(variant: HfVariant) -> usize {
+    match variant {
+        HfVariant::Default => 0,
+        HfVariant::First => 1,
+        HfVariant::Even => 2,
+    }
+}
+
+fn horizontal_of(align: Align) -> PageNumberHorizontal {
+    match align {
+        Align::Start => PageNumberHorizontal::Left,
+        Align::End => PageNumberHorizontal::Right,
+        Align::Centre | Align::Justify => PageNumberHorizontal::Centre,
+    }
+}
+
+fn flipped(side: PageNumberHorizontal) -> PageNumberHorizontal {
+    match side {
+        PageNumberHorizontal::Left => PageNumberHorizontal::Right,
+        PageNumberHorizontal::Right => PageNumberHorizontal::Left,
+        PageNumberHorizontal::Centre => PageNumberHorizontal::Centre,
+    }
+}
+
+impl Furniture {
+    /// The kind (0 header, 1 footer) that carries the page number: the footer when both do.
+    fn number_slot(&self) -> Option<usize> {
+        if self.numbers[1][0].is_some() {
+            Some(1)
+        } else if self.numbers[0][0].is_some() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// The sets as the model holds them: the page number is a section setting, so its
+    /// paragraph is not part of the text.
+    fn model_sets(&self) -> [HeadersFooters; 2] {
+        let mut sets = self.sets.clone();
+        if let Some(slot) = self.number_slot() {
+            sets[slot] = self.rest[slot].clone();
+        }
+        sets
+    }
+
+    fn position(&self, slot: usize) -> PageNumberPos {
+        let side = horizontal_of(self.numbers[slot][0].unwrap_or_default());
+        let even = self.numbers[slot][2].map(horizontal_of);
+        PageNumberPos {
+            vertical: if slot == 0 {
+                PageNumberVertical::Top
+            } else {
+                PageNumberVertical::Bottom
+            },
+            horizontal: side,
+            mirror: self.sets[slot].different_even_odd
+                && side != PageNumberHorizontal::Centre
+                && even == Some(flipped(side)),
+        }
+    }
+}
+
 /// The headers and footers of every section, as the package describes them.
-fn model(package: &Package, extras: &Extras, sections: usize) -> Vec<[HeadersFooters; 2]> {
+fn model(package: &Package, extras: &Extras, sections: usize) -> Vec<Furniture> {
     let relationships = package.document_relationships();
     let even = even_and_odd(package);
-    let mut all: Vec<[HeadersFooters; 2]> = Vec::with_capacity(sections);
+    let mut all: Vec<Furniture> = Vec::with_capacity(sections);
     for index in 0..sections {
-        let mut pair = all.last().cloned().unwrap_or_default();
+        let mut furniture = all.last().cloned().unwrap_or_default();
         for (slot, kind) in [HfKind::Header, HfKind::Footer].into_iter().enumerate() {
-            let set = &mut pair[slot];
-            set.different_even_odd = even;
+            furniture.sets[slot].different_even_odd = even;
+            furniture.rest[slot].different_even_odd = even;
             // First-page and even-page variants are the section's own; only the default is
             // inherited whole, which is how Word links sections.
             let Some(extra) = extras.get(index) else {
@@ -85,19 +166,22 @@ fn model(package: &Package, extras: &Extras, sections: usize) -> Vec<[HeadersFoo
                     .and_then(|(part, text)| xml::parse(&text, part).ok())
                     .map(|root| extract(&root));
                 if let Some(found) = found {
-                    *set.get_mut(variant) = Some(found);
+                    *furniture.sets[slot].get_mut(variant) = Some(found.full);
+                    *furniture.rest[slot].get_mut(variant) = Some(found.rest);
+                    furniture.numbers[slot][variant_slot(variant)] = found.number;
                 }
             }
         }
-        all.push(pair);
+        all.push(furniture);
     }
     all
 }
 
-/// Fills the sections' headers and footers from the package.
+/// Fills the sections' headers, footers and page numbers from the package.
 pub(crate) fn read(package: &Package, extras: &Extras, sections: &mut [Section]) {
     let found = model(package, extras, sections.len());
-    for (section, [headers, footers]) in sections.iter_mut().zip(found) {
+    for (section, furniture) in sections.iter_mut().zip(&found) {
+        let [headers, footers] = furniture.model_sets();
         let (first_header, first_footer) = (
             section.headers.different_first,
             section.footers.different_first,
@@ -106,41 +190,69 @@ pub(crate) fn read(package: &Package, extras: &Extras, sections: &mut [Section])
         section.footers = footers;
         section.headers.different_first = first_header;
         section.footers.different_first = first_footer;
+        if let Some(slot) = furniture.number_slot() {
+            section.page_numbers = Some(furniture.position(slot));
+            // A title page with no number of its own is "hide the number on the first page".
+            section.hide_first_page =
+                (first_header || first_footer) && furniture.numbers[slot][1].is_none();
+        }
     }
 }
 
+/// A header or footer part read back: all its text, the text without the page-number
+/// paragraph, and that paragraph's alignment.
+struct Found {
+    full: HeaderFooter,
+    rest: HeaderFooter,
+    number: Option<Align>,
+}
+
 /// The text, alignment and page fields of a header or footer part's paragraphs.
-fn extract(root: &XmlNode) -> HeaderFooter {
-    let mut text = String::new();
-    let mut align = None;
+fn extract(root: &XmlNode) -> Found {
+    let mut lines: Vec<(String, Option<Align>)> = Vec::new();
     for paragraph in root.children_named("p") {
         let mut line = String::new();
         let mut field = FieldState::default();
         collect(paragraph, &mut line, &mut field);
-        if line.trim().is_empty() {
-            continue;
-        }
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        text.push_str(line.trim());
-        if align.is_none() {
-            align = paragraph
-                .child("pPr")
-                .and_then(|properties| properties.child("jc"))
-                .and_then(|jc| jc.attr("val"))
-                .map(|value| match value {
-                    "center" => Align::Centre,
-                    "right" | "end" => Align::End,
-                    "both" | "distribute" => Align::Justify,
-                    _ => Align::Start,
-                });
-        }
+        let align = paragraph
+            .child("pPr")
+            .and_then(|properties| properties.child("jc"))
+            .and_then(|jc| jc.attr("val"))
+            .map(|value| match value {
+                "center" => Align::Centre,
+                "right" | "end" => Align::End,
+                "both" | "distribute" => Align::Justify,
+                _ => Align::Start,
+            });
+        lines.push((line.trim().to_owned(), align));
     }
-    HeaderFooter {
-        text,
-        align: align.unwrap_or_default(),
-        ..HeaderFooter::default()
+    // The first paragraph that is nothing but a `PAGE` field is the page number.
+    let number = lines.iter().position(|(line, _)| line == "{page}");
+    let build = |skip: Option<usize>| {
+        let mut text = String::new();
+        let mut align = None;
+        for (index, (line, line_align)) in lines.iter().enumerate() {
+            if Some(index) == skip || line.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(line);
+            if align.is_none() {
+                align = *line_align;
+            }
+        }
+        HeaderFooter {
+            text,
+            align: align.unwrap_or_default(),
+            ..HeaderFooter::default()
+        }
+    };
+    Found {
+        full: build(None),
+        rest: build(number),
+        number: number.map(|index| lines[index].1.unwrap_or_default()),
     }
 }
 
@@ -244,13 +356,42 @@ fn text_runs(text: &str, out: &mut String) {
     }
 }
 
+/// A paragraph holding only a `PAGE` field, on the given side.
+fn number_paragraph(side: PageNumberHorizontal) -> String {
+    let jc = match side {
+        PageNumberHorizontal::Left => "",
+        PageNumberHorizontal::Centre => "<w:pPr><w:jc w:val=\"center\"/></w:pPr>",
+        PageNumberHorizontal::Right => "<w:pPr><w:jc w:val=\"right\"/></w:pPr>",
+    };
+    format!("<w:p>{jc}<w:fldSimple w:instr=\" PAGE \"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>")
+}
+
+/// One variant of a header or footer as it is to be written: its text, if any, and the side
+/// of the page-number paragraph, if it has one.
+#[derive(Clone, PartialEq)]
+struct Spec {
+    text: Option<HeaderFooter>,
+    number: Option<PageNumberHorizontal>,
+}
+
 /// A whole header or footer part.
-fn part_xml(kind: HfKind, hf: Option<&HeaderFooter>) -> String {
+fn part_xml(kind: HfKind, spec: &Spec) -> String {
     let root = match kind {
         HfKind::Header => "hdr",
         HfKind::Footer => "ftr",
     };
-    let body = hf.map_or_else(|| "<w:p/>".to_owned(), paragraph);
+    let mut body = String::new();
+    if let Some(side) = spec.number {
+        body.push_str(&number_paragraph(side));
+    }
+    if let Some(hf) = &spec.text
+        && (!hf.text.is_empty() || spec.number.is_none())
+    {
+        body.push_str(&paragraph(hf));
+    }
+    if body.is_empty() {
+        body.push_str("<w:p/>");
+    }
     format!("{XML_DECL}<w:{root} xmlns:w=\"{W_NS}\" xmlns:r=\"{R_NS}\">{body}</w:{root}>")
 }
 
@@ -265,6 +406,82 @@ fn unused_part_name(origin: Option<&Package>, edits: &Edits, kind: HfKind, from:
         .unwrap_or_else(|| format!("word/{stem}-libertum.xml"))
 }
 
+/// The kind of part a section's page number lives in.
+fn number_kind(section: &Section) -> Option<HfKind> {
+    section.page_numbers.map(|pos| match pos.vertical {
+        PageNumberVertical::Top => HfKind::Header,
+        PageNumberVertical::Bottom => HfKind::Footer,
+    })
+}
+
+/// What one variant of a section's header or footer should hold. The kind that carries the
+/// page number also gets the number paragraph, and the parts Word needs to show it as the
+/// section asks: a first-page part without it when it is hidden there, an even-page part with
+/// the mirrored side when the sides alternate.
+fn desired(section: &Section, kind: HfKind, variant: HfVariant, even_and_odd: bool) -> Spec {
+    let set = section.header_footer(kind);
+    let own = set.get(variant).cloned();
+    let Some(pos) = section
+        .page_numbers
+        .filter(|_| number_kind(section) == Some(kind))
+    else {
+        return Spec {
+            text: own,
+            number: None,
+        };
+    };
+    let side = pos.horizontal;
+    let default_text = set.default.clone().filter(|text| !text.text.is_empty());
+    let title_page = section.headers.different_first
+        || section.footers.different_first
+        || section.hide_first_page;
+    match variant {
+        HfVariant::Default => Spec {
+            text: own,
+            number: Some(side),
+        },
+        // Hidden on the first page: the part exists to be empty of the number, and keeps the
+        // text the section shows on its other pages.
+        HfVariant::First if section.hide_first_page => Spec {
+            text: own.or(default_text),
+            number: None,
+        },
+        HfVariant::First if title_page => Spec {
+            text: own,
+            number: Some(side),
+        },
+        HfVariant::First => Spec {
+            text: own,
+            number: None,
+        },
+        // Word shows no default footer on even pages once they are switched on, so the part
+        // carries the number (and the text that would otherwise be missing).
+        HfVariant::Even if even_and_odd => Spec {
+            text: own.or(default_text),
+            number: Some(if pos.mirror { flipped(side) } else { side }),
+        },
+        HfVariant::Even => Spec {
+            text: own,
+            number: None,
+        },
+    }
+}
+
+/// What the package holds now for one variant, in the same terms as [`desired`].
+fn existing(furniture: &Furniture, slot: usize, variant: HfVariant) -> Spec {
+    if furniture.number_slot() == Some(slot) {
+        Spec {
+            text: furniture.rest[slot].get(variant).cloned(),
+            number: furniture.numbers[slot][variant_slot(variant)].map(horizontal_of),
+        }
+    } else {
+        Spec {
+            text: furniture.sets[slot].get(variant).cloned(),
+            number: None,
+        }
+    }
+}
+
 /// Works out the edits for the model's headers and footers, and points the sections'
 /// references at the new parts.
 pub(crate) fn plan(
@@ -277,18 +494,20 @@ pub(crate) fn plan(
         extras.resize_with(document.sections.len(), SectionExtras::default);
     }
     let baseline = origin.map_or_else(
-        || vec![<[HeadersFooters; 2]>::default(); document.sections.len()],
+        || vec![Furniture::default(); document.sections.len()],
         |package| model(package, extras, document.sections.len()),
     );
+    let even_and_odd = document.sections.iter().any(|section| {
+        section.headers.different_even_odd
+            || section.footers.different_even_odd
+            || section.page_numbers.is_some_and(|pos| pos.mirror)
+    });
     let mut created = 0usize;
     for (index, section) in document.sections.iter().enumerate() {
         for (slot, kind) in [HfKind::Header, HfKind::Footer].into_iter().enumerate() {
-            let (current, before) = match kind {
-                HfKind::Header => (&section.headers, &baseline[index][slot]),
-                HfKind::Footer => (&section.footers, &baseline[index][slot]),
-            };
             for variant in HfVariant::ALL {
-                let (now, was) = (current.get(variant), before.get(variant));
+                let now = desired(section, kind, variant, even_and_odd);
+                let was = existing(&baseline[index], slot, variant);
                 if now == was {
                     continue;
                 }
@@ -300,13 +519,13 @@ pub(crate) fn plan(
                 });
                 // A variant taken away still needs an (empty) part where an earlier section
                 // would otherwise be inherited.
-                if now.is_none() && index == 0 {
+                if now.text.is_none() && now.number.is_none() && index == 0 {
                     continue;
                 }
                 created += 1;
                 let part = unused_part_name(origin, &edits, kind, created);
                 let id = format!("rIdLbtHf{created}");
-                edits.add_part(part.clone(), part_xml(kind, now));
+                edits.add_part(part.clone(), part_xml(kind, &now));
                 edits.add_relationship(id.clone(), part);
                 extra.elements.insert(
                     0,
@@ -321,11 +540,7 @@ pub(crate) fn plan(
             }
         }
     }
-    if document
-        .sections
-        .iter()
-        .any(|section| section.headers.different_even_odd || section.footers.different_even_odd)
-    {
+    if even_and_odd {
         edits.require_even_and_odd();
     }
     edits

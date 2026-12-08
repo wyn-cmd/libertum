@@ -2262,3 +2262,254 @@ fn a_qr_code_is_a_picture_in_word_and_keeps_its_text_in_the_picture_name() {
         libertum_model::Align::Centre
     );
 }
+
+// ------------------------------------------------------------------ page numbers
+
+fn parts_named(bytes: &[u8], stem: &str) -> Vec<(String, String)> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip");
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(|name| name.ok().map(|name| name.into_owned()))
+        .filter(|name| name.starts_with(&format!("word/{stem}")) && name.ends_with(".xml"))
+        .collect();
+    names
+        .into_iter()
+        .map(|name| {
+            let mut text = String::new();
+            archive
+                .by_name(&name)
+                .expect("entry")
+                .read_to_string(&mut text)
+                .expect("text");
+            (name, text)
+        })
+        .collect()
+}
+
+fn numbered_docx(edit: impl FnOnce(&mut Section)) -> Vec<u8> {
+    let mut document = Document::new();
+    let id = document.alloc_id();
+    document.append_blocks(vec![Block::Paragraph(Paragraph::new(id, "Body"))]);
+    edit(&mut document.sections[0]);
+    Docx::new(document).to_bytes().expect("save")
+}
+
+#[test]
+fn a_bottom_centre_page_number_is_a_page_field_in_the_footer() {
+    use libertum_model::PageNumberPos;
+    let bytes = numbered_docx(|s| s.page_numbers = Some(PageNumberPos::BOTTOM_CENTRE));
+    let footers = parts_named(&bytes, "footer");
+    assert_eq!(footers.len(), 1, "{footers:?}");
+    let xml = &footers[0].1;
+    assert!(xml.contains("w:instr=\" PAGE \""), "{xml}");
+    assert!(xml.contains("w:jc w:val=\"center\""), "{xml}");
+    assert!(parts_named(&bytes, "header").is_empty());
+    let document = zip_text(&bytes, "word/document.xml").expect("document");
+    assert!(
+        document.contains("<w:footerReference w:type=\"default\""),
+        "{document}"
+    );
+
+    let back = Docx::parse(&bytes).expect("reopen");
+    let section = &back.document().sections[0];
+    assert_eq!(section.page_numbers, Some(PageNumberPos::BOTTOM_CENTRE));
+    assert!(!section.hide_first_page);
+    // The number is the setting, not footer text, so it is not drawn twice.
+    assert!(
+        section
+            .footers
+            .default
+            .as_ref()
+            .is_none_or(|f| f.text.is_empty())
+    );
+    // Saved again unchanged, the footer part is the same.
+    let again = back.to_bytes().expect("resave");
+    assert_eq!(parts_named(&again, "footer"), footers);
+}
+
+#[test]
+fn a_top_right_page_number_goes_in_the_header() {
+    use libertum_model::PageNumberPos;
+    let bytes = numbered_docx(|s| s.page_numbers = Some(PageNumberPos::TOP_RIGHT));
+    let headers = parts_named(&bytes, "header");
+    assert_eq!(headers.len(), 1);
+    assert!(headers[0].1.contains("w:jc w:val=\"right\""));
+    assert!(headers[0].1.contains("PAGE"));
+    assert!(parts_named(&bytes, "footer").is_empty());
+    let back = Docx::parse(&bytes).expect("reopen");
+    assert_eq!(
+        back.document().sections[0].page_numbers,
+        Some(PageNumberPos::TOP_RIGHT)
+    );
+}
+
+#[test]
+fn a_number_hidden_on_the_first_page_gets_a_title_page_without_it() {
+    use libertum_model::PageNumberPos;
+    let bytes = numbered_docx(|s| {
+        s.page_numbers = Some(PageNumberPos::BOTTOM_CENTRE);
+        s.hide_first_page = true;
+        s.footers = libertum_model::HeadersFooters::with_default("Draft");
+    });
+    let document = zip_text(&bytes, "word/document.xml").expect("document");
+    assert!(document.contains("<w:titlePg/>"), "{document}");
+    assert!(document.contains("w:type=\"first\""), "{document}");
+    let footers = parts_named(&bytes, "footer");
+    assert_eq!(footers.len(), 2, "{footers:?}");
+    let with_field: Vec<_> = footers.iter().filter(|(_, x)| x.contains("PAGE")).collect();
+    assert_eq!(
+        with_field.len(),
+        1,
+        "only the ordinary pages carry the number"
+    );
+    assert!(
+        footers.iter().all(|(_, x)| x.contains("Draft")),
+        "the text stays on both"
+    );
+
+    let back = Docx::parse(&bytes).expect("reopen");
+    let section = &back.document().sections[0];
+    assert_eq!(section.page_numbers, Some(PageNumberPos::BOTTOM_CENTRE));
+    assert!(section.hide_first_page);
+    assert_eq!(
+        section.footers.default.as_ref().map(|f| f.text.as_str()),
+        Some("Draft")
+    );
+}
+
+#[test]
+fn page_numbers_on_the_first_page_are_written_when_a_title_page_is_on() {
+    use libertum_model::PageNumberPos;
+    let bytes = numbered_docx(|s| {
+        s.page_numbers = Some(PageNumberPos::BOTTOM_CENTRE);
+        s.headers.different_first = true;
+    });
+    let footers = parts_named(&bytes, "footer");
+    assert_eq!(
+        footers.len(),
+        2,
+        "default and first both carry the number: {footers:?}"
+    );
+    assert!(footers.iter().all(|(_, x)| x.contains("PAGE")));
+    let back = Docx::parse(&bytes).expect("reopen");
+    assert!(!back.document().sections[0].hide_first_page);
+}
+
+#[test]
+fn mirrored_page_numbers_alternate_sides_on_even_pages() {
+    use libertum_model::{PageNumberHorizontal, PageNumberPos, PageNumberVertical};
+    let pos = PageNumberPos {
+        vertical: PageNumberVertical::Bottom,
+        horizontal: PageNumberHorizontal::Right,
+        mirror: true,
+    };
+    let bytes = numbered_docx(|s| s.page_numbers = Some(pos));
+    let settings = zip_text(&bytes, "word/settings.xml").expect("settings");
+    assert!(settings.contains("evenAndOddHeaders"), "{settings}");
+    let footers = parts_named(&bytes, "footer");
+    assert_eq!(footers.len(), 2, "{footers:?}");
+    assert!(
+        footers
+            .iter()
+            .any(|(_, x)| x.contains("w:jc w:val=\"right\""))
+    );
+    assert!(
+        footers.iter().any(|(_, x)| !x.contains("w:jc")),
+        "left on even pages"
+    );
+    let back = Docx::parse(&bytes).expect("reopen");
+    assert_eq!(back.document().sections[0].page_numbers, Some(pos));
+}
+
+#[test]
+fn a_page_number_sits_beside_the_footer_text() {
+    use libertum_model::PageNumberPos;
+    let bytes = numbered_docx(|s| {
+        s.page_numbers = Some(PageNumberPos::BOTTOM_CENTRE);
+        s.footers = libertum_model::HeadersFooters::with_default("Confidential");
+    });
+    let back = Docx::parse(&bytes).expect("reopen");
+    let section = &back.document().sections[0];
+    assert_eq!(section.page_numbers, Some(PageNumberPos::BOTTOM_CENTRE));
+    assert_eq!(
+        section.footers.default.as_ref().map(|f| f.text.as_str()),
+        Some("Confidential")
+    );
+}
+
+#[test]
+fn a_word_footer_that_is_only_a_page_field_opens_as_a_page_number() {
+    use libertum_model::PageNumberPos;
+    let footer = format!(
+        "<w:ftr {HF_NS}><w:p><w:pPr><w:pStyle w:val=\"Footer\"/><w:jc w:val=\"center\"/></w:pPr>\
+         <w:r><w:rPr><w:b/></w:rPr><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>\
+         <w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p></w:ftr>"
+    );
+    let header = format!("<w:hdr {HF_NS}><w:p><w:r><w:t>Head</w:t></w:r></w:p></w:hdr>");
+    let bytes = furniture_package(&header, &footer);
+    let mut docx = Docx::parse(&bytes).expect("parse");
+    let section = &docx.document().sections[0];
+    assert_eq!(section.page_numbers, Some(PageNumberPos::BOTTOM_CENTRE));
+    assert!(
+        section
+            .footers
+            .default
+            .as_ref()
+            .is_none_or(|f| f.text.is_empty())
+    );
+    // Untouched, the original footer part (with its bold run and style) is kept.
+    let same = docx.to_bytes().expect("save");
+    assert!(
+        zip_text(&same, "word/footer9.xml")
+            .expect("footer")
+            .contains("<w:b/>")
+    );
+
+    // Switching the number off writes a footer without the field.
+    let mut edited = docx.document().clone();
+    edited.sections[0].page_numbers = None;
+    docx.set_document(edited);
+    let off = docx.to_bytes().expect("save");
+    let back = Docx::parse(&off).expect("reopen");
+    assert_eq!(back.document().sections[0].page_numbers, None);
+    // The footer the section points at no longer holds the field (the old part is orphaned).
+    let document = zip_text(&off, "word/document.xml").expect("document");
+    let rels = zip_text(&off, "word/_rels/document.xml.rels").expect("rels");
+    let id = document
+        .split("<w:footerReference")
+        .nth(1)
+        .and_then(|rest| rest.split("r:id=\"").nth(1))
+        .and_then(|rest| rest.split('"').next())
+        .expect("a footer reference");
+    let target = rels
+        .split("<Relationship ")
+        .find(|rel| rel.contains(&format!("Id=\"{id}\"")))
+        .and_then(|rel| rel.split("Target=\"").nth(1))
+        .and_then(|rest| rest.split('"').next())
+        .expect("its target");
+    let xml = zip_text(&off, &format!("word/{target}")).expect("the footer part");
+    assert!(!xml.contains("PAGE"), "{xml}");
+}
+
+#[test]
+fn turning_page_numbers_on_for_a_word_document_keeps_its_footer_text() {
+    use libertum_model::PageNumberPos;
+    let header = format!("<w:hdr {HF_NS}><w:p><w:r><w:t>Head</w:t></w:r></w:p></w:hdr>");
+    let footer = format!("<w:ftr {HF_NS}><w:p><w:r><w:t>Company</w:t></w:r></w:p></w:ftr>");
+    let mut docx = Docx::parse(&furniture_package(&header, &footer)).expect("parse");
+    let mut edited = docx.document().clone();
+    edited.sections[0].page_numbers = Some(PageNumberPos::BOTTOM_CENTRE);
+    docx.set_document(edited);
+    let saved = docx.to_bytes().expect("save");
+    let back = Docx::parse(&saved).expect("reopen");
+    let section = &back.document().sections[0];
+    assert_eq!(section.page_numbers, Some(PageNumberPos::BOTTOM_CENTRE));
+    assert_eq!(
+        section.footers.default.as_ref().map(|f| f.text.as_str()),
+        Some("Company")
+    );
+    assert_eq!(
+        section.headers.default.as_ref().map(|f| f.text.as_str()),
+        Some("Head")
+    );
+}

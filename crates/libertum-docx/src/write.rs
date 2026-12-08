@@ -1777,7 +1777,10 @@ fn sect_pr(section: &Section, extra: &SectionExtras) -> String {
     }
     match extra.elements.iter().find(|(name, _)| name == "titlePg") {
         Some((name, attrs)) => emit(&mut out, name, attrs),
-        None if section.headers.different_first || section.footers.different_first => {
+        None if section.headers.different_first
+            || section.footers.different_first
+            || (section.hide_first_page && section.page_numbers.is_some()) =>
+        {
             out.push_str("<w:titlePg/>");
         }
         None => {}
