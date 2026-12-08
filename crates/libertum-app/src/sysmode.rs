@@ -329,7 +329,8 @@ mod tests {
             self.env.get(name).map(|v| (*v).to_owned())
         }
         fn read(&self, path: &Path) -> Option<String> {
-            self.files.get(path.to_str()?).map(|v| (*v).to_owned())
+            let key = path.to_string_lossy().replace('\\', "/");
+            self.files.get(key.as_str()).map(|v| (*v).to_owned())
         }
         fn run(&self, program: &str, args: &[&str]) -> Option<String> {
             let line = format!("{program} {}", args.join(" "));

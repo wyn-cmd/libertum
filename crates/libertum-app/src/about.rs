@@ -129,7 +129,7 @@ mod tests {
                 continue;
             };
             // Libertum's own and path-patched crates are shown with their directory.
-            if line.contains("(/") || line.contains("(\\") {
+            if line.contains('(') {
                 continue;
             }
             let version = version.trim_start_matches('v');

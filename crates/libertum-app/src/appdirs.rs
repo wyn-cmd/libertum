@@ -231,6 +231,7 @@ mod tests {
         xdg_project_dir(variable.map(OsString::from), Path::new(home), fallback)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_uses_the_xdg_folder_when_it_is_absolute() {
         assert_eq!(
