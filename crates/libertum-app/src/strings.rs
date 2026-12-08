@@ -808,6 +808,20 @@ pub const SETTINGS_SPELL_HINT: &str = "Underlines are checked on this machine. R
 pub const SETTINGS_UPDATES_HINT: &str = "Ask GitHub once a day whether a newer release exists. When you choose Update now, Libertum downloads the new version, checks it and installs it by itself; for a Linux package the system's own password prompt appears, and nothing is installed without you. No document or account information is sent.";
 pub const SETTINGS_CHECK_NOW: &str = "Check now";
 pub const SETTINGS_DEVELOPER: &str = "Developer";
+pub const SETTINGS_ABOUT: &str = "About";
+pub const ABOUT_DESCRIPTION: &str = "A desktop word processor for long manuscripts, for Windows, macOS and Linux. It reads and writes ODT, DOCX, RTF, Markdown and HTML, and keeps its own format for what those cannot hold.";
+pub const ABOUT_VERSION: &str = "Version";
+pub const ABOUT_PLATFORM: &str = "Running on";
+pub const ABOUT_LICENCE: &str =
+    "Libertum is free software under the MIT licence. Copyright (c) 2026 wyn-cmd.";
+pub const ABOUT_WEBSITE: &str = "Source code and releases:";
+pub const ABOUT_LICENCES_HINT: &str =
+    "Licences and notices. Choose one to read it here; choose it again to close it.";
+pub const ABOUT_LIBERTUM: &str = "Libertum";
+pub const ABOUT_THIRD_PARTY: &str = "Third-party notices";
+pub const ABOUT_MPL: &str = "Mozilla Public License";
+pub const ABOUT_DICTIONARIES: &str = "Dictionaries";
+pub const ABOUT_LIBRARIES: &str = "All libraries";
 pub const SETTINGS_DEV_MODE: &str = "Developer mode";
 pub const SETTINGS_DEV_MODE_HINT: &str = "Switches on features meant for developers and power users. They are off until you turn this on, and turning it off switches them all off again.";
 pub const SETTINGS_MCP: &str = "MCP connectors";
@@ -954,7 +968,11 @@ pub const UPDATES_OPEN_FAILED: &str = "Could not open the release page.";
 pub const PERFORMANCE_MEASURING: &str = "measuring…";
 pub const SETTINGS_CLOSE: &str = "Done";
 pub const VIEW_SETTINGS: &str = "Settings…";
-pub const THEME_SYSTEM: &str = "System";
+pub const THEME_SYSTEM: &str = "Auto";
+pub const THEME_AUTO_DARK: &str = "Following your system: dark.";
+pub const THEME_AUTO_LIGHT: &str = "Following your system: light.";
+pub const THEME_AUTO_UNKNOWN: &str =
+    "Could not tell whether your system is light or dark, so Libertum is using light.";
 pub const THEME_LIGHT: &str = "Light";
 pub const THEME_DARK: &str = "Dark";
 pub const UNITS_AUTO: &str = "Automatic";

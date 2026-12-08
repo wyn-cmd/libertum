@@ -18,7 +18,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use directories::ProjectDirs;
 use libertum_model::Document;
 use libertum_native::Native;
 
@@ -39,7 +38,7 @@ pub struct Meta {
 
 /// The directory snapshots live in (created on first write).
 pub fn data_dir() -> Option<PathBuf> {
-    ProjectDirs::from("", "Libertum", "Libertum").map(|dirs| dirs.data_dir().to_path_buf())
+    crate::appdirs::data_dir()
 }
 
 fn stem(owner: Option<u32>) -> String {

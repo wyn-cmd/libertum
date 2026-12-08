@@ -2,7 +2,16 @@
 
 Update this file at the end of every unit of work: what changed, what's verified, and what's next. Keep it short and current. History lives in `docs/decisions.md` (newest first) and `docs/spikes.md`.
 
-_Last updated: 2026-12-08 (release 0.8.1, text boxes, chapter items and page numbers)._
+_Last updated: 2026-12-08 (release 0.8.2, audio, About and Auto theme)._
+
+## Release 0.8.2 (2026-12-08) audio on Windows and macOS, About, Auto theme
+
+- **Audio.** waveOut on Windows and AudioQueue on macOS share the Linux output path. Multichannel clips are downmixed to stereo and MP3s without a length header are measured from packet headers so seeking works. Compile-checked on both targets, not played on real machines.
+- **About.** Settings shows the installed version and five in-place notices covering Libertum, third-party licences, the Mozilla Public License, dictionary licences and all built libraries. `tools/gen-notices.py` regenerates them from Cargo metadata.
+- **Folders.** In-tree appdirs replaces the `directories` crate and its MPL-licensed `option-ext` dependency. Config and data paths stay the same, and a new cross-target test checks them.
+- **Auto theme.** Linux fallback checks Cutefish, KDE and GNOME when the system reports no preference, and the setting is now called Auto.
+- Notes `docs/RELEASE-0.8.2.md`.
+- Verified fmt, clippy with all features and `-D warnings`, the workspace test suite, and cross-target clippy for Windows and macOS. Not checked real playback, real Windows and macOS folder and theme paths, and work skins.
 
 ## Release 0.8.1 (2026-12-08) text boxes, chapter items and page numbers
 
@@ -12,7 +21,7 @@ _Last updated: 2026-12-08 (release 0.8.1, text boxes, chapter items and page num
 - **Editor.** Selections crossing a table no longer remove the paragraphs after it, and boxes keep their shape when rows, columns or styles are changed.
 - **Updates.** Settings shows the installed version, the update dialog shows both versions, and the release workflow now marks each new release as Latest so the checker follows it.
 - Notes `docs/RELEASE-0.8.1.md`.
-- Verified fmt, clippy with all features and `-D warnings`, and the workspace test suite including box and page-number round trips. Not checked Windows and macOS UI, work skins, or audio output on those systems.
+- Verified fmt, clippy with all features and `-D warnings`, and the workspace test suite including box and page-number round trips. Not checked Windows and macOS UI or work skins. Windows and macOS audio output is compile-checked only (clippy for both targets), never run.
 
 ## Release 0.8.0 (2026-12-08): QR codes, AO3 beta reader, checklist timeline
 
@@ -35,7 +44,7 @@ _Last updated: 2026-12-08 (release 0.8.1, text boxes, chapter items and page num
 - Notes: `docs/RELEASE-0.8.0.md`.
 - Verified: fmt, clippy with all features and `-D warnings`, and the full workspace test suite,
   including QR round trips, the timeline, beta reader, settings and sidebar tests. Not checked:
-  a live AO3 page, work skins, Windows and macOS UI, or audio output on those systems.
+  a live AO3 page, work skins, Windows and macOS UI, or whether the new Windows and macOS audio backends make a sound.
 
 ## Release 0.7.2 (2026-12-07): Word 97-2003, Auto, MCP
 

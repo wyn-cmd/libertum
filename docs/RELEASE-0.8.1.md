@@ -14,7 +14,7 @@ This release adds text boxes and chapter items you can copy straight into AO3 fi
 ## Not in this release
 
 - **Editing box structure.** Row and column changes, merge and split, and Table-menu styles are ignored on a box. Delete Table still removes the whole box.
-- **Work skins in the beta reader and audio output on Windows and macOS.** Still not available.
+- **Work skins in the beta reader and audio output on Windows and macOS.** Work skins are still not available. Audio output on Windows and macOS is now written (winmm and AudioQueue) but has only been compile-checked. See decisions.md, 2026-12-08.
 
 ## Packaging
 

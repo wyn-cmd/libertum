@@ -25,7 +25,7 @@ Ukrainian (`hyph-uk.tex`, hyph-utf8 package) is offered under either the MIT lic
 
 Russian hyphenation patterns (`hyph-ru.tex`) are LPPL, which Libertum's permissive-only rule does not take, so Russian text is not hyphenated (its spelling dictionary is separate, below).
 
-When packaging (Phase 9), ship this notice with the application (for example in an "Acknowledgements" file or the About box).
+The notices now ship in the application: Settings > About shows them (2026-12-08; `tools/gen-notices.py` writes `crates/libertum-app/assets/notices/`, see docs/decisions.md). A new notice or embedded data file has to be added to that generator. `option-ext` (MPL-2.0, via `directories`) was removed on 2026-12-08 when `directories` was replaced by `appdirs.rs`; the MPL-2.0 crates left are `spellbook` and `symphonia`.
 
 ## Icons
 
@@ -102,7 +102,7 @@ the same licence in this tree.
 
 ## Audio decoding (2026-11-26, approved by the maintainer the same day)
 
-`libertum-audio` uses **`symphonia` 0.5.5, which is MPL-2.0**, not on the approved list (CONTRIBUTING.md rule 4), like `spellbook` above; the maintainer approved it on 2026-11-26. It is the only pure-Rust decoder that covers MP3, Ogg Vorbis, FLAC, WAV and M4A/AAC in one dependency; its other dependencies (`arrayvec`, `bytemuck`, `extended`, `log`, `lazy_static`, `smallvec`) are MIT or Apache-2.0. MPL-2.0 is file-level: Symphonia's own files stay MPL and their source must stay available; Libertum's files are unaffected unless a Symphonia file is modified (none is). Features enabled: `mp3`, `ogg`, `vorbis`, `flac`, `wav`, `pcm`, `isomp4`, `aac`. The MPL text must ship with the binary (still to be added to the installer's notices).
+`libertum-audio` uses **`symphonia` 0.5.5, which is MPL-2.0**, not on the approved list (CONTRIBUTING.md rule 4), like `spellbook` above; the maintainer approved it on 2026-11-26. It is the only pure-Rust decoder that covers MP3, Ogg Vorbis, FLAC, WAV and M4A/AAC in one dependency; its other dependencies (`arrayvec`, `bytemuck`, `extended`, `log`, `lazy_static`, `smallvec`) are MIT or Apache-2.0. MPL-2.0 is file-level: Symphonia's own files stay MPL and their source must stay available; Libertum's files are unaffected unless a Symphonia file is modified (none is). Features enabled: `mp3`, `ogg`, `vorbis`, `flac`, `wav`, `pcm`, `isomp4`, `aac`. The MPL text ships with the binary in Settings > About (2026-12-08).
 
 ## AO3 rating and warning names
 

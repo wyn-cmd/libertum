@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::language::DocLanguage;
@@ -641,9 +640,8 @@ impl Settings {
     }
 
     pub fn default_path() -> Result<PathBuf, SettingsError> {
-        let dirs =
-            ProjectDirs::from("", "Libertum", "Libertum").ok_or(SettingsError::NoConfigDir)?;
-        Ok(dirs.config_dir().join("settings.toml"))
+        let dir = crate::appdirs::config_dir().ok_or(SettingsError::NoConfigDir)?;
+        Ok(dir.join("settings.toml"))
     }
 
     pub fn load_from(path: &Path) -> Result<Self, SettingsError> {

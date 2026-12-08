@@ -10,6 +10,8 @@
 //!   cheap snapshot.
 
 pub mod decode;
+#[cfg(any(not(target_os = "linux"), test))]
+mod downmix;
 pub mod output;
 pub mod player;
 

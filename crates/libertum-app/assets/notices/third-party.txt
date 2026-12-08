@@ -1,0 +1,77 @@
+Libertum is free software under the MIT licence (see Libertum). It is built from 699 open-source
+libraries, all of them under licences that allow this, listed in full under All libraries.
+
+Where a library offers a choice of licence (for example MIT OR Apache-2.0), Libertum uses it under
+the permissive option.
+
+Libraries by licence
+ 318  MIT OR Apache-2.0
+ 170  MIT
+  59  Apache-2.0 OR MIT
+  26  Apache-2.0
+  22  Unicode-3.0
+  15  Zlib OR Apache-2.0 OR MIT
+  13  MPL-2.0
+  12  Unlicense OR MIT
+  10  MIT OR Apache-2.0 OR Zlib
+   9  BSD-3-Clause
+   7  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+   4  BSD-2-Clause
+   4  Zlib
+   3  ISC
+   3  (MIT OR Apache-2.0) AND Unicode-3.0
+   2  BSL-1.0
+   2  CC0-1.0 OR MIT-0 OR Apache-2.0
+   2  MIT OR Zlib OR Apache-2.0
+   2  BSD-3-Clause OR Apache-2.0
+   2  BSD-3-Clause OR MIT OR Apache-2.0
+   2  MIT OR Apache-2.0 OR LGPL-2.1-or-later
+   2  BSD-2-Clause OR Apache-2.0 OR MIT
+   1  0BSD OR MIT OR Apache-2.0
+   1  BSD-3-Clause OR MIT
+   1  Apache-2.0 AND MIT
+   1  (Apache-2.0 OR MIT) AND BSD-3-Clause
+   1  (MIT OR Apache-2.0) AND Unicode-DFS-2016
+   1  Apache-2.0  OR  MIT
+   1  CC0-1.0
+   1  MIT AND BSD-3-Clause
+   1  (MIT OR Apache-2.0) AND ISC
+   1  Apache-2.0 OR GPL-2.0-only
+
+Mozilla Public License 2.0
+13 of these libraries (the spelling engine and the audio decoders among them) are under the MPL-2.0.
+Libertum uses them unmodified. Their source and the licence text are under Mozilla Public License.
+
+Spelling dictionaries
+English (British and American), Russian and Ukrainian dictionaries are built in, each under its own
+licence. Their notices are under Dictionaries.
+
+Hyphenation patterns
+English (US): Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken. Copying and distribution of the
+patterns, with or without modification, are permitted in any medium without royalty provided the
+copyright notice and this notice are preserved.
+
+Ukrainian: Copyright (C) 1998-2001 Maksym Polyakov. Used under the MIT licence.
+
+QR codes
+qrcodegen, Copyright (c) Project Nayuki, MIT licence. https://www.nayuki.io/page/qr-code-generator-library
+
+Word boundaries for Chinese and Japanese
+ICU4X data and code, under the Unicode-3.0 licence. Copyright (c) Unicode, Inc.
+
+Icons
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
