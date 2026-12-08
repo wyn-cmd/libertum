@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use libertum_layout::{LayoutOptions, PageGeometry};
 use libertum_model::{
-    Align, BOLD, BlockId, CharFormat, Document, LineSpacing, PageNumberPos, PageSetup, PaperSize,
-    ParaFormat, ParaProps, Paragraph, Run, Section, StyleId, StyleSheet,
+    Align, BOLD, BlockId, CharFormat, Document, LineSpacing, Margins, Orientation, PageNumberPos,
+    PageSetup, PaperSize, ParaFormat, ParaProps, Paragraph, Run, Section, StyleId, StyleSheet,
 };
 
+use crate::settings::{NewDocumentDefaults, NewOrientation, NewPaper};
 use crate::state::Units;
 use crate::strings as s;
 
@@ -193,19 +194,40 @@ impl TemplateId {
     }
 
     /// Builds the new document. `units` picks the paper: inches means US Letter, otherwise A4.
+    #[cfg(test)]
     pub fn build(self, units: Units) -> NewDocument {
-        let page = PageSetup {
+        self.build_with(units, &NewDocumentDefaults::default())
+    }
+
+    /// Builds the new document with the writer's page defaults. The manuscript keeps its
+    /// standard page: submissions are asked for in one format.
+    pub fn build_with(self, units: Units, defaults: &NewDocumentDefaults) -> NewDocument {
+        let standard = PageSetup {
             paper: match units {
                 Units::Inches => PaperSize::Letter,
                 Units::Centimetres => PaperSize::A4,
             },
             ..PageSetup::a4()
         };
+        let chosen = PageSetup {
+            paper: match defaults.paper {
+                NewPaper::Auto => standard.paper,
+                NewPaper::A4 => PaperSize::A4,
+                NewPaper::Letter => PaperSize::Letter,
+                NewPaper::A5 => PaperSize::A5,
+                NewPaper::Legal => PaperSize::Legal,
+            },
+            orientation: match defaults.orientation {
+                NewOrientation::Portrait => Orientation::Portrait,
+                NewOrientation::Landscape => Orientation::Landscape,
+            },
+            margins: Margins::uniform(defaults.margins.points()),
+        };
         match self {
             TemplateId::Blank => {
                 let mut document = Document::new();
                 document.sections = vec![Section {
-                    page,
+                    page: chosen,
                     ..Section::default()
                 }];
                 NewDocument {
@@ -213,8 +235,8 @@ impl TemplateId {
                     options: LayoutOptions::default(),
                 }
             }
-            TemplateId::Manuscript => manuscript(page),
-            TemplateId::Book => book(page),
+            TemplateId::Manuscript => manuscript(standard),
+            TemplateId::Book => book(chosen),
         }
     }
 }
@@ -462,6 +484,31 @@ fn book(page: PageSetup) -> NewDocument {
 mod tests {
     use super::*;
     use libertum_layout::LayoutState;
+
+    #[test]
+    fn the_writers_page_defaults_shape_blank_and_book_but_not_the_manuscript() {
+        use crate::settings::NewMargins;
+        let defaults = NewDocumentDefaults {
+            paper: NewPaper::A5,
+            orientation: NewOrientation::Landscape,
+            margins: NewMargins::Narrow,
+        };
+        for id in [TemplateId::Blank, TemplateId::Book] {
+            let page = id
+                .build_with(Units::Centimetres, &defaults)
+                .document
+                .sections[0]
+                .page;
+            assert_eq!(page.paper, PaperSize::A5, "{id:?}");
+            assert_eq!(page.orientation, Orientation::Landscape, "{id:?}");
+            assert_eq!(page.margins, Margins::uniform(36.0), "{id:?}");
+        }
+        let manuscript = TemplateId::Manuscript.build_with(Units::Centimetres, &defaults);
+        assert_eq!(manuscript.document.sections[0].page.paper, PaperSize::A4);
+        // Automatic follows the units, as before.
+        let auto = TemplateId::Blank.build_with(Units::Inches, &NewDocumentDefaults::default());
+        assert_eq!(auto.document.sections[0].page.paper, PaperSize::Letter);
+    }
 
     fn texts(doc: &Document) -> Vec<String> {
         doc.body()

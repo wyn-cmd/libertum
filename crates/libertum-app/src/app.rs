@@ -60,6 +60,7 @@ use crate::widgets::segmented::{self, Content, Look};
 
 mod ao3_post;
 mod bench_run;
+mod beta_view;
 mod character_import;
 pub(crate) use character_import::ImportMsg;
 mod character_popups;
@@ -68,6 +69,7 @@ mod compare;
 mod macro_run;
 mod music_player;
 mod music_popups;
+mod qr_popup;
 mod runner;
 mod work_tags;
 pub use ao3_post::Ao3PostMsg;
@@ -684,6 +686,8 @@ enum Modal {
     CharacterEdit(character_popups::CharacterDraft),
     /// Adding or editing one track of music, and keeping a copy of it.
     MusicEdit(music_popups::MusicDraft),
+    /// Inserting or editing a QR code.
+    QrEdit(qr_popup::QrDraft),
     /// Importing characters from a wiki or a typed list.
     CharacterImport(character_import::ImportState),
     /// Adding an online picture or video by its address.
@@ -880,6 +884,25 @@ pub enum Message {
     SetScriptMemory(u32),
     SetScriptTotalMemory(u32),
     SetUnits(UnitsPreference),
+    OpenBeta,
+    BetaClose,
+    BetaSettingsToggle,
+    /// Pick the QR web service in Settings (`None` for the text block). This only picks: the
+    /// service is not used until `AcknowledgeQrService`, and picking another switches the
+    /// current one off.
+    SelectQrService(Option<libertum_qr::Service>),
+    /// The writer has read the notice for the picked service and agrees to use it.
+    AcknowledgeQrService,
+    SetBetaBrowser(crate::beta::Browser),
+    SetBetaWidth(crate::beta::ReaderWidth),
+    BetaHighlight(Option<[u8; 4]>),
+    BetaCorrectOpen,
+    BetaCorrectText(String),
+    BetaCorrectApply,
+    BetaCorrectCancel,
+    SetNewPaper(crate::settings::NewPaper),
+    SetNewOrientation(crate::settings::NewOrientation),
+    SetNewMargins(crate::settings::NewMargins),
     /// Show or hide the frame-rate and frame-time overlay (Settings).
     SetShowPerformance(bool),
     SetAntialiasing(bool),
@@ -975,6 +998,13 @@ pub enum Message {
     /// The Ruby group's reading changed.
     RubyEdit(String),
     ImageRemove(libertum_model::BlockId, usize),
+    /// Insert > QR Code.
+    OpenQr,
+    /// Edit the text of the QR code at this paragraph and image index.
+    OpenQrEdit(libertum_model::BlockId, usize),
+    QrText(String),
+    QrSave,
+    QrCancel,
     /// Insert a reference to the named bookmark at the caret (Bookmarks pane).
     InsertCrossRef(String, libertum_model::CrossRefKind),
     /// Bring every cross-reference's text up to date.
@@ -1010,6 +1040,21 @@ pub enum Message {
     ChecklistRemove(u64),
     /// Tick a point off for the chapter being written, or untick it.
     ChecklistDone(u64, bool),
+    /// Cross a point off the timeline (true), or undo it (false).
+    ChecklistHappened(u64, bool),
+    /// Open a point's pop-up on its timeline placement.
+    ChecklistPlaceOpen(u64),
+    ChecklistPlaceOn(bool),
+    ChecklistPlaceTime(String),
+    ChecklistPlaceChapter(Option<usize>),
+    ChecklistPlaceSpot(libertum_model::TimelineSpot),
+    /// Scroll the sidebar's timeline to the next point that has not happened.
+    TimelineScroll,
+    /// The sidebar's edge was pressed: the width follows the pointer until it is let go.
+    SidebarDragStart,
+    /// The pointer moved while the edge is held, to this x in the window.
+    SidebarDrag(f32),
+    SidebarDragEnd,
     /// Least covered first, or most relevant first.
     ChecklistOrder(libertum_model::ChecklistOrder),
     /// Right-click on a point: open its Delete menu at the pointer.
@@ -1493,6 +1538,9 @@ struct ChecklistPane {
     /// A new point being typed.
     draft: String,
     chapter: Option<libertum_model::ChapterRef>,
+    /// Every chapter of the document, as last looked at: what "has happened" on the timeline is
+    /// worked out against.
+    chapters: Vec<libertum_model::ChapterRef>,
     profile: libertum_model::ChapterProfile,
     /// What the profile was built from: revision, chapter start, chapter end, chapter index.
     stamp: Option<(u64, usize, usize, usize)>,
@@ -1606,6 +1654,8 @@ pub struct App {
     work_tags_for: (Option<u64>, Option<PathBuf>),
     /// What the chapter window's Mark as Posted last did.
     ao3_post_notice: Option<String>,
+    /// The QR web service picked in Settings but not yet acknowledged: unused until it is.
+    qr_pending: Option<libertum_qr::Service>,
     /// Bumped whenever `spell_errors` changes, so the underline rectangles are recomputed.
     spell_errors_epoch: u64,
     /// Cached underline rectangles, keyed by the spell epoch and page generation.
@@ -1738,6 +1788,8 @@ pub struct App {
     pending_recovery: Option<(libertum_model::Document, recovery::Meta)>,
     /// The Settings window is over the document.
     settings_open: bool,
+    /// The AO3 beta reader, while it is open.
+    beta: Option<beta_view::BetaState>,
     /// A benchmark in progress (the user's document is set aside meanwhile).
     bench: Option<bench_run::Run>,
     /// The last finished benchmark, and whether its window is showing.
@@ -1867,6 +1919,7 @@ impl App {
                 .map(|text| text.replace("\\n", "\n").chars().collect())
                 .unwrap_or_default(),
             ao3_post_notice: None,
+            qr_pending: None,
             tag_cache: libertum_export::TagCache::default(),
             tag_cache_path: None,
             tag_cache_notice: None,
@@ -1912,7 +1965,14 @@ impl App {
             headings: Vec::new(),
             collapsed_headings: HashSet::new(),
             notes: Vec::new(),
-            checklist: ChecklistPane::default(),
+            checklist: ChecklistPane {
+                order: if timeline_hook() {
+                    libertum_model::ChecklistOrder::Timeline
+                } else {
+                    libertum_model::ChecklistOrder::default()
+                },
+                ..ChecklistPane::default()
+            },
             characters: CharactersPane::default(),
             music: MusicPane::default(),
             bookmarks: Vec::new(),
@@ -1928,6 +1988,7 @@ impl App {
             reveal_caret_pending: false,
             pending_recovery: None,
             settings_open: false,
+            beta: None,
             bench: None,
             bench_report: None,
             bench_report_open: false,
@@ -2400,6 +2461,17 @@ impl App {
                 };
             }
         }
+        // `LIBERTUM_QR=<text>` opens the Insert QR code pop-up with that text; with
+        // `LIBERTUM_QR_INSERT=1` the code is inserted at the caret instead. For screenshots.
+        if let Ok(text) = std::env::var("LIBERTUM_QR")
+            && self.doc.is_some()
+        {
+            let _ = self.update(Message::OpenQr);
+            let _ = self.update(Message::QrText(text));
+            if std::env::var("LIBERTUM_QR_INSERT").is_ok_and(|v| v != "0" && !v.is_empty()) {
+                let _ = self.update(Message::QrSave);
+            }
+        }
         // `LIBERTUM_MUSIC=player|popup` inserts a player at the start of the document (or opens
         // the Insert music pop-up filled in), for screenshots.
         if let Ok(step) = std::env::var("LIBERTUM_MUSIC")
@@ -2426,6 +2498,20 @@ impl App {
         {
             self.canvas_focused = true;
             self.preedit_hook = Some(text);
+        }
+        // `LIBERTUM_BETA=1|settings` opens the AO3 beta reader (and its settings) at start-up
+        // (for screenshots).
+        if let Ok(step) = std::env::var("LIBERTUM_BETA")
+            && self.doc.is_some()
+            && step != "0"
+            && !step.is_empty()
+        {
+            tasks.push(self.beta_open());
+            if step == "settings"
+                && let Some(beta) = self.beta.as_mut()
+            {
+                beta.settings_open = true;
+            }
         }
         // `LIBERTUM_SETTINGS=1` opens the Settings window at start-up (for screenshots).
         if std::env::var("LIBERTUM_SETTINGS").is_ok_and(|v| v != "0" && !v.is_empty()) {
@@ -2491,7 +2577,7 @@ impl App {
         self.persist_view();
         self.saved_view = None;
         self.reveal_caret_pending = false;
-        let mut new = template.build(self.state.units);
+        let mut new = template.build_with(self.state.units, &self.settings.new_document);
         self.stamp_default_language(&mut new.document);
         let (mut doc, events) = DocView::open_with(new.document, new.options);
         doc.move_caret(|ed| ed.move_doc_end(false));
@@ -3161,6 +3247,126 @@ impl App {
         self.rank_checklist();
     }
 
+    /// The timeline part of the pop-up that is open, if it is one of the checklist's.
+    fn placement_draft_mut(&mut self) -> Option<&mut checklist_popups::PlacementDraft> {
+        match &mut self.modal {
+            Some(Modal::ChecklistScope(draft)) => Some(&mut draft.placement),
+            Some(Modal::ChecklistEdit(draft)) => Some(&mut draft.placement),
+            _ => None,
+        }
+    }
+
+    /// Opens the edit pop-up for a point. `place` turns "put on the timeline" on when the point
+    /// is not on it yet.
+    fn open_checklist_edit(&mut self, id: u64, place: bool) {
+        let Some(item) = self.checklist.list.get(id) else {
+            return;
+        };
+        let chapters = self
+            .checklist_chapters()
+            .map(|(chapters, _)| chapters)
+            .unwrap_or_default();
+        let placed = self.checklist.list.is_placed(id);
+        let mut placement =
+            checklist_popups::PlacementDraft::new(chapters, placed || place, placed);
+        placement.time = item.time.clone();
+        placement.chapter = item.chapter.as_ref().and_then(|label| {
+            placement
+                .chapters
+                .iter()
+                .position(|chapter| chapter == label)
+                .or_else(|| {
+                    placement
+                        .chapters
+                        .iter()
+                        .position(|c| c.title == label.title)
+                })
+        });
+        self.modal = Some(Modal::ChecklistEdit(checklist_popups::EditDraft {
+            id,
+            text: item.text.clone(),
+            aliases: item.aliases.clone(),
+            placement,
+        }));
+    }
+
+    /// Applies what a pop-up chose about the timeline to a point.
+    fn apply_placement(&mut self, id: u64, placement: &checklist_popups::PlacementDraft) {
+        let list = &mut self.checklist.list;
+        list.set_when(id, &placement.time, placement.chapter_ref());
+        if placement.on {
+            list.place(id, placement.spot);
+        } else {
+            list.unplace(id);
+        }
+    }
+
+    /// Scrolls the timeline once the sidebar has been redrawn with it. A scroll asked for in the
+    /// same step as the change would run against the sidebar as it was.
+    fn scroll_timeline_later(&self) -> Task<Message> {
+        if self.timeline_showing() {
+            Task::done(Message::TimelineScroll)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn timeline_showing(&self) -> bool {
+        self.checklist.tab == NotesTab::Checklist
+            && self.checklist.order == libertum_model::ChecklistOrder::Timeline
+            && self.state.inspector == Inspector::Notes
+    }
+
+    /// Scrolls the sidebar so the next point that has not happened is near the top, the ones
+    /// before it still just above. The whole line stays scrollable. When every point has
+    /// happened it goes to the end. Row heights are estimated from the text length, so the
+    /// landing is close rather than exact.
+    fn scroll_timeline(&self) -> Task<Message> {
+        if !self.timeline_showing() {
+            return Task::none();
+        }
+        let list = &self.checklist.list;
+        let width = self.state.sidebar_width - 1.0 - 28.0 - 18.0 - 8.0;
+        let per_line = (width / 6.2).floor().max(8.0) as usize;
+        let next = list.next_on_timeline(&self.checklist.chapters);
+        let mut above = TIMELINE_TOP;
+        let mut any = false;
+        let mut target = None;
+        for item in list.timeline() {
+            any = true;
+            if Some(item.id) == next {
+                target = Some(above);
+                break;
+            }
+            let lines = item.text.chars().count().div_ceil(per_line).max(1) as f32;
+            let meta = if item.time.is_empty() && item.chapter.is_none() {
+                0.0
+            } else {
+                TIMELINE_META
+            };
+            above += meta + lines * TIMELINE_LINE + TIMELINE_GAP;
+        }
+        if !any {
+            return Task::none();
+        }
+        match target {
+            Some(y) => iced::widget::operation::scroll_to(
+                inspector::SCROLL_ID,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some((y - TIMELINE_PEEK).max(0.0)),
+                },
+            ),
+            None => iced::widget::operation::snap_to(
+                inspector::SCROLL_ID,
+                iced::widget::scrollable::RelativeOffset {
+                    x: None,
+                    y: Some(1.0),
+                },
+            ),
+        }
+    }
+
     /// A character linked to a point lends it their name as a keyword, so the list is scored
     /// as a copy that carries those names; the writer's own list is not changed.
     fn rank_checklist(&mut self) {
@@ -3252,6 +3458,11 @@ impl App {
         };
         let stamp = (revision, chapter.start, chapter.end, index);
         let reference = libertum_model::ChapterRef::new(index, chapter.title.clone());
+        let all: Vec<libertum_model::ChapterRef> = chapters
+            .iter()
+            .enumerate()
+            .map(|(at, chapter)| libertum_model::ChapterRef::new(at, chapter.title.clone()))
+            .collect();
         let pane = &mut self.checklist;
         let same_chapter = pane.chapter.as_ref() == Some(&reference)
             && pane
@@ -3284,6 +3495,7 @@ impl App {
         let changed = pane.profile.sync(paragraphs);
         pane.stamp = Some(stamp);
         pane.chapter = Some(reference);
+        pane.chapters = all;
         pane.last_profile = Some(now);
         pane.waiting = false;
         pane.pending = None;
@@ -3620,6 +3832,22 @@ impl App {
                 clicks,
                 command,
             } => {
+                // In the AO3 reader, the "no provider" placeholder is a link to the setting that
+                // fixes it: a plain click opens that setting.
+                if clicks == 1
+                    && !extend
+                    && self.beta.is_some()
+                    && self
+                        .doc
+                        .as_ref()
+                        .and_then(|doc| doc.link_at_pointer(page, x_pt, y_pt))
+                        .is_some_and(|link| link.url == crate::beta::QR_PROVIDER_LINK)
+                {
+                    if let Some(beta) = self.beta.as_mut() {
+                        beta.settings_open = true;
+                    }
+                    return Task::none();
+                }
                 // Ctrl/Cmd+click on a link opens it; it does not move the caret.
                 if clicks == 1
                     && command
@@ -3677,9 +3905,22 @@ impl App {
                     return Task::none();
                 };
                 self.canvas_focused = true;
-                if doc.set_caret_from_pointer(page, x_pt, y_pt, false) {
+                // A right-click on selected text keeps the selection, so the menu can act on
+                // it; anywhere else it places the caret first, as a click would.
+                if !doc.pointer_in_selection(page, x_pt, y_pt)
+                    && doc.set_caret_from_pointer(page, x_pt, y_pt, false)
+                {
                     self.ensure_caret_visible();
                     self.refresh_section();
+                }
+                if self.beta.is_some() {
+                    self.state.open_menu = None;
+                    self.context_menu = Some(ContextMenuState {
+                        x,
+                        y,
+                        target: crate::toolbar::ContextMenuTarget::Reader,
+                    });
+                    return Task::none();
                 }
                 self.refresh_format();
                 // The picture under the pointer, not just the first one in the paragraph.
@@ -5721,6 +5962,7 @@ impl App {
                 | Modal::ChecklistEdit(_)
                 | Modal::CharacterEdit(_)
                 | Modal::MusicEdit(_)
+                | Modal::QrEdit(_)
                 | Modal::CharacterImport(_),
                 _,
             ) => Task::none(),
@@ -5833,6 +6075,10 @@ impl App {
         if self.checklist.waiting {
             subs.push(Subscription::run(checklist_ticks).map(|_| Message::ChecklistTick));
         }
+        // Only while the edge is held does every pointer move need to reach the app.
+        if self.state.sidebar_dragging {
+            subs.push(event::listen_with(sidebar_drag_event));
+        }
         if let Some(seconds) = self.autosave_interval() {
             subs.push(
                 Subscription::run_with(seconds, autosave_ticks).map(|_| Message::AutosaveTick),
@@ -5861,6 +6107,51 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.beta.is_some() {
+            match &message {
+                // Leaving the document (or the window) leaves the reader first, so nothing
+                // is ever saved from it.
+                Message::CloseRequested
+                | Message::GoHome
+                | Message::Shortcut(Shortcut::CloseDocument | Shortcut::NewDocument) => {
+                    self.beta_close();
+                }
+                // The reader is read-only: keys do only what a reader needs.
+                Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    if modifiers.command()
+                        && let keyboard::Key::Character(c) = key.as_ref()
+                    {
+                        match c {
+                            "c" => return self.update(Message::Copy),
+                            "a" => return self.update(Message::SelectAll),
+                            _ => {}
+                        }
+                    }
+                    return match shortcuts::lookup(key, *modifiers) {
+                        Some(shortcut) => self.update(Message::Shortcut(shortcut)),
+                        None => Task::none(),
+                    };
+                }
+                // Cmd/Ctrl+, is the reader's own settings here.
+                Message::Shortcut(Shortcut::Settings) => {
+                    if let Some(beta) = self.beta.as_mut() {
+                        beta.settings_open = !beta.settings_open;
+                    }
+                    return Task::none();
+                }
+                Message::Shortcut(Shortcut::CloseMenu) => {
+                    self.context_menu = None;
+                    if let Some(beta) = self.beta.as_mut()
+                        && beta.correcting.take().is_none()
+                    {
+                        beta.settings_open = false;
+                    }
+                    return Task::none();
+                }
+                other if !beta_allows(other) => return Task::none(),
+                _ => {}
+            }
+        }
         let started = Instant::now();
         if matches!(
             message,
@@ -6851,6 +7142,82 @@ impl App {
                 self.state.units = preference.to_units();
                 self.save_settings();
             }
+            Message::OpenBeta => return self.beta_open(),
+            Message::BetaClose => self.beta_close(),
+            Message::BetaSettingsToggle => {
+                if let Some(beta) = self.beta.as_mut() {
+                    beta.settings_open = !beta.settings_open;
+                }
+            }
+            Message::SelectQrService(choice) => {
+                if choice != self.settings.qr_service {
+                    // Another service (or none): the current one stops being used at once,
+                    // and a new one waits for its acknowledgement.
+                    self.settings.qr_service = None;
+                    self.qr_pending = choice;
+                    self.save_settings();
+                    if self.beta.is_some() {
+                        return self.beta_rebuild();
+                    }
+                }
+            }
+            Message::AcknowledgeQrService => {
+                if let Some(service) = self.qr_pending.take() {
+                    self.settings.qr_service = Some(service);
+                    self.save_settings();
+                    if self.beta.is_some() {
+                        return self.beta_rebuild();
+                    }
+                }
+            }
+            Message::SetBetaBrowser(browser) => {
+                self.settings.beta_browser = browser;
+                self.save_settings();
+                return self.beta_rebuild();
+            }
+            Message::SetBetaWidth(width) => {
+                self.settings.beta_width = width;
+                self.save_settings();
+                return self.beta_rebuild();
+            }
+            Message::BetaHighlight(colour) => {
+                self.context_menu = None;
+                return self.beta_highlight(colour);
+            }
+            Message::BetaCorrectOpen => {
+                self.context_menu = None;
+                if let Some(beta) = self.beta.as_mut() {
+                    beta.correcting = Some(String::new());
+                }
+            }
+            Message::BetaCorrectText(text) => {
+                if let Some(beta) = self.beta.as_mut() {
+                    beta.correcting = Some(text);
+                }
+            }
+            Message::BetaCorrectApply => {
+                let replacement = self.beta.as_mut().and_then(|b| b.correcting.take());
+                if let Some(replacement) = replacement {
+                    return self.beta_correct(replacement);
+                }
+            }
+            Message::BetaCorrectCancel => {
+                if let Some(beta) = self.beta.as_mut() {
+                    beta.correcting = None;
+                }
+            }
+            Message::SetNewPaper(paper) => {
+                self.settings.new_document.paper = paper;
+                self.save_settings();
+            }
+            Message::SetNewOrientation(orientation) => {
+                self.settings.new_document.orientation = orientation;
+                self.save_settings();
+            }
+            Message::SetNewMargins(margins) => {
+                self.settings.new_document.margins = margins;
+                self.save_settings();
+            }
             Message::FileDropped(path) => {
                 if !is_document_path(&path) {
                     tracing::info!(path = %path.display(), "ignored a dropped file");
@@ -7154,7 +7521,11 @@ impl App {
                 let Some(chapter) = self.state.ao3_chapters.get(index).cloned() else {
                     return Task::none();
                 };
-                let html = libertum_export::ao3_fragment(doc.document(), &chapter);
+                let html = libertum_export::ao3_fragment_with(
+                    doc.document(),
+                    &chapter,
+                    self.settings.qr_service,
+                );
                 let words = libertum_export::ao3_word_count(doc.document(), &chapter);
                 self.sync_work_tags();
                 let Some(doc) = self.doc.as_ref() else {
@@ -7753,6 +8124,36 @@ impl App {
                 self.refresh_format();
                 return task;
             }
+            Message::OpenQr => {
+                if self.doc.is_some() {
+                    self.modal = Some(Modal::QrEdit(qr_popup::QrDraft::new("", None)));
+                }
+            }
+            Message::OpenQrEdit(block, index) => {
+                let current = self
+                    .doc
+                    .as_ref()
+                    .and_then(|doc| doc.document().paragraph(block))
+                    .and_then(|p| p.images().get(index))
+                    .and_then(|image| image.qr_text().map(str::to_owned));
+                if let Some(text) = current {
+                    self.modal = Some(Modal::QrEdit(qr_popup::QrDraft::new(
+                        &text,
+                        Some((block, index)),
+                    )));
+                }
+            }
+            Message::QrText(text) => {
+                if let Some(Modal::QrEdit(draft)) = &mut self.modal {
+                    draft.set_text(text);
+                }
+            }
+            Message::QrCancel => {
+                if matches!(self.modal, Some(Modal::QrEdit(_))) {
+                    self.modal = None;
+                }
+            }
+            Message::QrSave => return self.save_qr(),
             Message::ImageRemove(block, index) => {
                 let Some(doc) = self.doc.as_mut() else {
                     return Task::none();
@@ -7802,6 +8203,7 @@ impl App {
                 self.checklist.tab = tab;
                 if tab == NotesTab::Checklist {
                     self.refresh_checklist(true);
+                    return self.scroll_timeline_later();
                 }
             }
             Message::ChecklistDraft(text) => self.checklist.draft = text,
@@ -7810,8 +8212,13 @@ impl App {
                 if !text.is_empty()
                     && let Some((chapters, current)) = self.checklist_chapters()
                 {
+                    let on_timeline =
+                        self.checklist.order == libertum_model::ChecklistOrder::Timeline;
                     self.modal = Some(Modal::ChecklistScope(checklist_popups::ScopeDraft::new(
-                        text, chapters, current,
+                        text,
+                        chapters,
+                        current,
+                        on_timeline,
                     )));
                 }
             }
@@ -7843,20 +8250,65 @@ impl App {
                     && let Some(scope) = draft.scope()
                 {
                     let text = draft.text.clone();
+                    let placement = draft.placement.clone();
                     self.modal = None;
-                    if self.checklist.list.add_scoped(&text, scope).is_some() {
+                    if let Some(id) = self.checklist.list.add_scoped(&text, scope) {
+                        self.apply_placement(id, &placement);
                         self.checklist.draft.clear();
                         self.checklist_changed();
+                        if placement.on {
+                            return self.scroll_timeline_later();
+                        }
                     }
                 }
             }
-            Message::ChecklistEditOpen(id) => {
-                if let Some(item) = self.checklist.list.get(id) {
-                    self.modal = Some(Modal::ChecklistEdit(checklist_popups::EditDraft {
-                        id,
-                        text: item.text.clone(),
-                        aliases: item.aliases.clone(),
-                    }));
+            Message::ChecklistEditOpen(id) => self.open_checklist_edit(id, false),
+            Message::ChecklistPlaceOpen(id) => self.open_checklist_edit(id, true),
+            Message::ChecklistPlaceOn(on) => {
+                if let Some(draft) = self.placement_draft_mut() {
+                    draft.on = on;
+                }
+            }
+            Message::ChecklistPlaceTime(time) => {
+                if let Some(draft) = self.placement_draft_mut() {
+                    draft.time = time;
+                }
+            }
+            Message::ChecklistPlaceChapter(chapter) => {
+                if let Some(draft) = self.placement_draft_mut() {
+                    draft.chapter = chapter;
+                }
+            }
+            Message::ChecklistPlaceSpot(spot) => {
+                if let Some(draft) = self.placement_draft_mut() {
+                    draft.spot = spot;
+                }
+            }
+            Message::ChecklistHappened(id, happened) => {
+                if let Some((chapters, _)) = self.checklist_chapters() {
+                    self.checklist.chapters = chapters;
+                }
+                let chapters = &self.checklist.chapters;
+                self.checklist.list.set_happened(id, chapters, happened);
+                self.checklist_changed();
+                return self.scroll_timeline();
+            }
+            Message::TimelineScroll => return self.scroll_timeline(),
+            Message::SidebarDragStart => {
+                self.state.open_menu = None;
+                self.state.sidebar_dragging = true;
+            }
+            Message::SidebarDrag(x) => {
+                if self.state.sidebar_dragging {
+                    self.state.sidebar_width =
+                        crate::settings::clamp_sidebar(self.window_width - x, self.window_width);
+                }
+            }
+            Message::SidebarDragEnd => {
+                if std::mem::take(&mut self.state.sidebar_dragging) {
+                    self.persist_sidebar();
+                    // The rows are narrower or wider now, so where the next point is has moved.
+                    return self.scroll_timeline();
                 }
             }
             Message::ChecklistEditText(text) => {
@@ -7878,15 +8330,18 @@ impl App {
                 if let Some(Modal::ChecklistEdit(draft)) = &self.modal
                     && draft.valid()
                 {
-                    let (id, text, aliases) = (
+                    let (id, text, aliases, placement) = (
                         draft.id,
                         draft.text.trim().to_owned(),
                         draft.aliases.clone(),
+                        draft.placement.clone(),
                     );
                     self.modal = None;
                     self.checklist.list.set_text(id, text);
                     self.checklist.list.set_aliases(id, aliases);
+                    self.apply_placement(id, &placement);
                     self.checklist_changed();
+                    return self.scroll_timeline_later();
                 }
             }
             Message::ChecklistRemove(id) => {
@@ -7906,6 +8361,7 @@ impl App {
             Message::ChecklistOrder(order) => {
                 self.checklist.order = order;
                 self.rank_checklist();
+                return self.scroll_timeline_later();
             }
             Message::ChecklistContext(id) => {
                 let (x, y) = cursor_position();
@@ -8235,6 +8691,35 @@ impl App {
         // A sidebar that was hidden did not follow the document: catch up on showing it.
         self.refresh_checklist(true);
         self.persist_sidebar();
+    }
+
+    /// Insert or Save in the QR pop-up: the code is drawn as a PNG and put in the document with
+    /// its text, on its own centred line at the caret or in place of the code being edited.
+    fn save_qr(&mut self) -> Task<Message> {
+        let Some(Modal::QrEdit(draft)) = &self.modal else {
+            return Task::none();
+        };
+        let (text, target) = (draft.text.clone(), draft.target);
+        let Some(png) = draft.picture() else {
+            return Task::none();
+        };
+        let Ok(media) = libertum_model::Media::new(png) else {
+            return Task::none();
+        };
+        let media = std::sync::Arc::new(media);
+        let width = qr_popup::DEFAULT_WIDTH_PT.min(self.text_column_width());
+        self.modal = None;
+        let Some(doc) = self.doc.as_mut() else {
+            return Task::none();
+        };
+        let result = doc.edit(|ed| match target {
+            Some((block, index)) => ed.set_qr(block, index, media, &text),
+            None => ed.insert_qr(media, width, &text),
+        });
+        self.canvas_focused = true;
+        let task = self.finish_edit(result);
+        self.refresh_format();
+        task
     }
 
     /// Copy the sidebar state into the settings and write them.
@@ -8788,6 +9273,7 @@ impl App {
                 index,
                 width_pt: image.width_pt,
                 alt: image.alt.clone(),
+                qr: image.qr_text().is_some(),
                 link: image.link(),
                 previewable: image
                     .link()
@@ -9285,6 +9771,11 @@ impl App {
                 &self.settings.recent_files,
                 t,
             );
+            let home: Element<'_, Message> = if self.settings_open {
+                stack![home, self.settings_layer(t)].into()
+            } else {
+                home
+            };
             return match &self.modal {
                 None => home,
                 Some(_) => stack![home, self.modal_layer(t)].into(),
@@ -9302,7 +9793,11 @@ impl App {
                 scroll: self.scroll,
                 source: doc.source.clone(),
                 paper: crate::pagetheme::paper(
-                    self.settings.page_theme,
+                    if self.beta.is_some() {
+                        crate::settings::PageTheme::Document
+                    } else {
+                        self.settings.page_theme
+                    },
                     doc.editor().page_colour(),
                 ),
                 caret: doc.caret_rect().filter(|_| self.caret_on),
@@ -9335,7 +9830,7 @@ impl App {
         ]
         .width(Length::Fill)
         .height(Length::Fill);
-        if self.state.show_word_count {
+        if self.state.show_word_count && self.beta.is_none() {
             canvas_stack = canvas_stack.push(self.word_count_pill(t));
         }
         if self.settings.show_performance {
@@ -9379,6 +9874,7 @@ impl App {
                 .map(|chapter| chapter.title.as_str()),
             order: self.checklist.order,
             draft: &self.checklist.draft,
+            chapters: &self.checklist.chapters,
         };
         let characters = CharactersView {
             cast: &self.characters.list,
@@ -9399,14 +9895,19 @@ impl App {
             bookmarks,
             draft,
             t,
-        ) {
+        ) && self.beta.is_none()
+        {
             main = main.push(sidebar);
         }
 
-        let page = column![
-            toolbar::view(&self.state, self.metrics().percent(), t),
-            main,
-        ];
+        let page = if self.beta.is_some() {
+            column![self.beta_bar(t), main]
+        } else {
+            column![
+                toolbar::view(&self.state, self.metrics().percent(), t),
+                main,
+            ]
+        };
         let base: Element<'_, Message> = container(page)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -9447,6 +9948,15 @@ impl App {
         } else {
             base
         };
+        let base: Element<'_, Message> = match &self.beta {
+            Some(beta) if beta.settings_open => stack![base, self.beta_settings_layer(t)].into(),
+            _ => base,
+        };
+        let base: Element<'_, Message> =
+            match self.beta.as_ref().and_then(|b| b.correcting.as_deref()) {
+                Some(draft) => stack![base, self.beta_correct_layer(draft, t)].into(),
+                None => base,
+            };
         let base: Element<'_, Message> = if self.bench_report_open && self.bench.is_none() {
             stack![base, self.bench_report_layer(t)].into()
         } else {
@@ -10149,6 +10659,68 @@ impl App {
 
     /// The Settings window: a card over the canvas. Every change applies at once and is
     /// written to the settings file.
+    /// Settings > QR codes in AO3 chapters: pick a web service, read what it means, agree.
+    /// Nothing is used until the agreement button is pressed.
+    fn qr_service_section(&self, t: Tokens) -> Element<'_, Message> {
+        use crate::widgets::controls;
+        use libertum_qr::Service;
+        let mut options: Vec<(Option<Service>, Content)> =
+            vec![(None, Content::Label(s::QR_SERVICE_OFF))];
+        options.extend(
+            Service::ALL
+                .iter()
+                .map(|service| (Some(*service), Content::Label(service.label()))),
+        );
+        let shown = self.qr_pending.or(self.settings.qr_service);
+        let mut body = column![
+            segmented::select(
+                t,
+                Look::Raised,
+                &options,
+                Some(shown),
+                Message::SelectQrService
+            ),
+            controls::caption(t, s::QR_SERVICE_HINT),
+        ]
+        .spacing(10);
+        if let Some(service) = self.qr_pending {
+            let mut notice = column![
+                text(format!(
+                    "{} {} ({})",
+                    s::QR_SERVICE_NOTICE_TITLE,
+                    service.label(),
+                    service.host()
+                ))
+                .size(13)
+                .color(t.text)
+            ]
+            .spacing(6);
+            for line in s::QR_SERVICE_NOTICE {
+                notice = notice.push(controls::caption(t, line));
+            }
+            let agree = button(
+                text(format!("{} {}", s::QR_SERVICE_AGREE, service.label()))
+                    .size(13)
+                    .wrapping(Wrapping::None),
+            )
+            .padding([6, 18])
+            .style(move |_, _| button::Style {
+                background: Some(t.accent.into()),
+                text_color: t.on_accent,
+                border: border::rounded(6),
+                ..button::Style::default()
+            })
+            .on_press(Message::AcknowledgeQrService);
+            body = body.push(notice).push(agree);
+        } else if let Some(service) = self.settings.qr_service {
+            body = body.push(controls::caption(
+                t,
+                format!("{} {}.", s::QR_SERVICE_ACTIVE, service.host()),
+            ));
+        }
+        body.into()
+    }
+
     fn settings_layer(&self, t: Tokens) -> Element<'_, Message> {
         use crate::widgets::controls;
         /// A caption above its control.
@@ -10211,6 +10783,61 @@ impl App {
             Some(self.settings.units),
             Message::SetUnits,
         );
+        let qr_service = self.qr_service_section(t);
+        let new_document = {
+            use crate::settings::{NewMargins, NewOrientation, NewPaper};
+            let defaults = self.settings.new_document;
+            column![
+                labelled(
+                    t,
+                    s::SETTINGS_NEW_PAPER,
+                    segmented::select(
+                        t,
+                        Look::Raised,
+                        &[
+                            (NewPaper::Auto, Content::Label(s::NEW_PAPER_AUTO)),
+                            (NewPaper::A4, Content::Label(s::NEW_PAPER_A4)),
+                            (NewPaper::Letter, Content::Label(s::NEW_PAPER_LETTER)),
+                            (NewPaper::A5, Content::Label(s::NEW_PAPER_A5)),
+                            (NewPaper::Legal, Content::Label(s::NEW_PAPER_LEGAL)),
+                        ],
+                        Some(defaults.paper),
+                        Message::SetNewPaper,
+                    )
+                ),
+                labelled(
+                    t,
+                    s::SETTINGS_NEW_ORIENTATION,
+                    segmented::select(
+                        t,
+                        Look::Raised,
+                        &[
+                            (NewOrientation::Portrait, Content::Label(s::NEW_PORTRAIT)),
+                            (NewOrientation::Landscape, Content::Label(s::NEW_LANDSCAPE)),
+                        ],
+                        Some(defaults.orientation),
+                        Message::SetNewOrientation,
+                    )
+                ),
+                labelled(
+                    t,
+                    s::SETTINGS_NEW_MARGINS,
+                    segmented::select(
+                        t,
+                        Look::Raised,
+                        &[
+                            (NewMargins::Narrow, Content::Label(s::NEW_MARGINS_NARROW)),
+                            (NewMargins::Normal, Content::Label(s::NEW_MARGINS_NORMAL)),
+                            (NewMargins::Wide, Content::Label(s::NEW_MARGINS_WIDE)),
+                        ],
+                        Some(defaults.margins),
+                        Message::SetNewMargins,
+                    )
+                ),
+                controls::caption(t, s::SETTINGS_NEW_DOCUMENTS_HINT),
+            ]
+            .spacing(10)
+        };
         let frame_cap = column![
             segmented::select(
                 t,
@@ -10301,6 +10928,8 @@ impl App {
             labelled(t, s::SETTINGS_FORMAT, format),
             labelled(t, s::SETTINGS_AUTOSAVE, autosave),
             labelled(t, s::SETTINGS_UNITS, units),
+            labelled(t, s::SETTINGS_NEW_DOCUMENTS, new_document.into()),
+            labelled(t, s::SETTINGS_QR_SERVICE, qr_service),
             labelled(t, s::SETTINGS_PAGE_THEME, page_theme.into()),
             labelled(t, s::SETTINGS_FRAME_CAP, frame_cap.into()),
             labelled(t, s::SETTINGS_PAGE_QUALITY, page_quality.into()),
@@ -11537,6 +12166,9 @@ impl App {
         if let Modal::MusicEdit(draft) = modal {
             return self.music_edit_layer(draft, t);
         }
+        if let Modal::QrEdit(draft) = modal {
+            return self.qr_layer(draft, t);
+        }
         if let Modal::CharacterImport(state) = modal {
             return self.character_import_layer(state, t);
         }
@@ -11576,6 +12208,7 @@ impl App {
             | Modal::ChecklistEdit(_)
             | Modal::CharacterEdit(_)
             | Modal::MusicEdit(_)
+            | Modal::QrEdit(_)
             | Modal::CharacterImport(_) => (String::new(), String::new()),
             Modal::LinkedMedia { .. } => (String::new(), String::new()),
             Modal::Link { .. } => (String::new(), String::new()),
@@ -11656,6 +12289,7 @@ impl App {
             | Modal::ChecklistEdit(_)
             | Modal::CharacterEdit(_)
             | Modal::MusicEdit(_)
+            | Modal::QrEdit(_)
             | Modal::CharacterImport(_)
             | Modal::LinkedMedia { .. }
             | Modal::Link { .. }
@@ -12063,6 +12697,15 @@ const THUMB_CACHE_PAGES: usize = 200;
 /// Widget id of the thumbnails column's scroll area.
 const THUMB_LIST_ID: &str = "libertum-thumbnails";
 
+/// What the timeline's auto-scroll assumes of the sidebar's layout, in logical pixels: the
+/// height above the first point, a line of text, the label above a point, the space after
+/// one, and how much of the previous point to leave showing above the next.
+const TIMELINE_TOP: f32 = 135.0;
+const TIMELINE_LINE: f32 = 16.5;
+const TIMELINE_META: f32 = 15.0;
+const TIMELINE_GAP: f32 = 14.0;
+const TIMELINE_PEEK: f32 = 44.0;
+
 /// Pages whose thumbnail rows are in the visible part of a column scrolled to `offset`
 /// with `height` visible, one row either side: `first..last`.
 fn thumb_range(offset: f32, height: f32, total: usize) -> (usize, usize) {
@@ -12214,6 +12857,23 @@ fn cursor_position() -> (f32, f32) {
     )
 }
 
+/// The pointer while the sidebar's edge is held: where it is, and when it is let go.
+fn sidebar_drag_event(
+    event: Event,
+    _status: event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    match event {
+        Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            Some(Message::SidebarDrag(position.x))
+        }
+        Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            Some(Message::SidebarDragEnd)
+        }
+        _ => None,
+    }
+}
+
 fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
     match event {
         Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
@@ -12272,6 +12932,11 @@ fn theme_override() -> Option<ThemePreference> {
     }
 }
 
+/// Test hook: `LIBERTUM_INSPECTOR=timeline` opens the Notes pane on the Story tab's Timeline view.
+fn timeline_hook() -> bool {
+    std::env::var("LIBERTUM_INSPECTOR").is_ok_and(|value| value == "timeline")
+}
+
 /// Test hook: `LIBERTUM_INSPECTOR=format-style|format-layout|format-more|document|section|headers|notes|bookmarks`
 /// opens the sidebar on that pane without clicking.
 fn apply_inspector_hook(state: &mut AppState) {
@@ -12294,7 +12959,8 @@ fn apply_inspector_hook(state: &mut AppState) {
         "headers" => {
             state.inspector = Inspector::Headers;
         }
-        "notes" => {
+        // The Notes pane on the Story tab's Timeline view (see `timeline_hook`).
+        "notes" | "timeline" => {
             state.inspector = Inspector::Notes;
         }
         "bookmarks" => {
@@ -12331,6 +12997,50 @@ fn model_align(a: Alignment) -> Align {
 
 /// The font popup's list: the families installed on this machine, or the built-in short
 /// list if none were found.
+/// The highlight colours the beta reader offers, for its right-click menu.
+pub fn beta_highlights() -> [(&'static str, [u8; 4]); 4] {
+    beta_view::HIGHLIGHTS
+}
+
+/// What still works while the AO3 beta reader is open: reading, selecting, copying, finding,
+/// and the reader's own commands. Everything else would act on the reader's copy of the text.
+fn beta_allows(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::OpenBeta
+            | Message::BetaClose
+            | Message::BetaSettingsToggle
+            | Message::SetBetaBrowser(_)
+            | Message::SetBetaWidth(_)
+            | Message::SelectQrService(_)
+            | Message::AcknowledgeQrService
+            | Message::BetaHighlight(_)
+            | Message::BetaCorrectOpen
+            | Message::BetaCorrectText(_)
+            | Message::BetaCorrectApply
+            | Message::BetaCorrectCancel
+            | Message::Canvas(_)
+            | Message::Doc(_)
+            | Message::Frame(_)
+            | Message::BlinkTick(_)
+            | Message::WindowResized(_)
+            | Message::WindowFocus(_)
+            | Message::ScaleFactor(_)
+            | Message::SystemTheme(_)
+            | Message::Copy
+            | Message::SelectAll
+            | Message::CloseMenu
+            | Message::OpenFind
+            | Message::ToggleFullScreen
+            | Message::Autosaved { .. }
+            | Message::ScreenshotDue
+            | Message::Screenshot(_)
+            | Message::Shortcut(
+                Shortcut::Find | Shortcut::FindNext | Shortcut::FindPrevious | Shortcut::FullScreen
+            )
+    )
+}
+
 fn installed_fonts(doc: &DocView) -> Vec<FontName> {
     let names = doc.font_families();
     if names.is_empty() {

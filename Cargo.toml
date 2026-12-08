@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -28,6 +28,7 @@ libertum-diff = { path = "crates/libertum-diff" }
 libertum-html = { path = "crates/libertum-html" }
 libertum-wiki = { path = "crates/libertum-wiki" }
 libertum-audio = { path = "crates/libertum-audio" }
+libertum-qr = { path = "crates/libertum-qr" }
 
 # UI
 iced = "0.14"
@@ -37,6 +38,9 @@ iced_winit = { version = "0.14", default-features = false }
 # iced_wgpu uses; the backends come from it.
 wgpu = { version = "27", default-features = false }
 rfd = "0.18"
+# QR codes: Nayuki's generator ported to Rust (MIT, no dependencies, no unsafe code). Releases
+# are rare (the last is 1.8.0, April 2022) because the standard is frozen. See docs/decisions.md.
+qrcodegen = "1.8"
 
 # Text and rendering
 parley = "0.12"

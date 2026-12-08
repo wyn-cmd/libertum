@@ -3213,3 +3213,28 @@ fn link_text_is_blue_and_underlined_and_the_rest_is_untouched() {
     let same = link_spans(vec![(0..6, bold.clone())], &base, std::iter::empty());
     assert_eq!(same, vec![(0..6, bold)]);
 }
+
+#[test]
+fn a_justified_paragraph_with_a_qr_code_is_centred_and_other_alignments_stay() {
+    use libertum_model::{Align, BlockId, Document, InlineImage, Paragraph};
+    let png = std::sync::Arc::new(
+        libertum_model::Media::new(libertum_model::test_png_header(4, 4)).expect("png"),
+    );
+    let snapshot = |align: Align, qr: bool| {
+        let mut p = Paragraph::new(BlockId(1), "");
+        p.props.format.align = Some(align);
+        let mut image = InlineImage::fitted(0, png.clone(), 100.0);
+        if qr {
+            image.name = InlineImage::qr_name("x");
+        }
+        p.set_images(vec![image]);
+        let doc = Document::from_paragraphs(vec![p.clone()]);
+        ParagraphSnapshot::from_model(&p, &doc.styles, None).align
+    };
+    assert_eq!(snapshot(Align::Justify, true), Align::Centre);
+    assert_eq!(snapshot(Align::Start, true), Align::Start);
+    assert_eq!(snapshot(Align::End, true), Align::End);
+    assert_eq!(snapshot(Align::Centre, true), Align::Centre);
+    // An ordinary picture is justified like any other paragraph.
+    assert_eq!(snapshot(Align::Justify, false), Align::Justify);
+}

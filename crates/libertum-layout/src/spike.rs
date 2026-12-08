@@ -140,6 +140,16 @@ pub struct ParagraphSnapshot {
     pub images: Vec<ImageSnapshot>,
 }
 
+/// A paragraph that holds a QR code is never justified: a code on a line of its own would hang
+/// at the left edge, so it is centred instead. Left and right stay as the writer set them.
+fn image_aware_align(p: &Paragraph, align: Align) -> Align {
+    if align == Align::Justify && p.images().iter().any(|image| image.qr_text().is_some()) {
+        Align::Centre
+    } else {
+        align
+    }
+}
+
 /// An inline image as layout sees it: where it sits, how large it is drawn and what it
 /// shows. The bytes are shared with the model (`Arc`), never copied or decoded here.
 #[derive(Clone, Debug, PartialEq)]
@@ -250,7 +260,7 @@ impl ParagraphSnapshot {
             base: Some(SpanStyle::from(&base)),
             space_before_pt: para.space_before_pt,
             space_after_pt: para.space_after_pt,
-            align: para.align,
+            align: image_aware_align(p, para.align),
             indent_left_pt: para.indent_left_pt,
             indent_right_pt: para.indent_right_pt,
             indent_first_pt: para.indent_first_pt,

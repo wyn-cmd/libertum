@@ -246,7 +246,24 @@ impl MediaLink {
     }
 }
 
+/// A QR code is stored in the image's `name` as this prefix and the text it encodes, the same
+/// way a link is, so every format keeps it and a Libertum file knows the picture is a code.
+const QR_PREFIX: &str = "qr:";
+
 impl InlineImage {
+    /// The text kept in [`InlineImage::name`] for a QR code of `text`.
+    pub fn qr_name(text: &str) -> String {
+        format!("{QR_PREFIX}{text}")
+    }
+
+    /// The text this image is a QR code of, if it is one. The picture is only its drawing: the
+    /// text is what AO3 gets, and what the writer edits.
+    pub fn qr_text(&self) -> Option<&str> {
+        self.name
+            .strip_prefix(QR_PREFIX)
+            .filter(|text| !text.is_empty())
+    }
+
     /// The online picture or video this image stands for, if it is a link. The link lives in
     /// `name`, which every format already keeps, so no file format needed a new field.
     pub fn link(&self) -> Option<MediaLink> {

@@ -9,10 +9,21 @@ use crate::language::DocLanguage;
 use crate::spell::Language as SpellLanguage;
 use crate::state::{Inspector, Units};
 
-/// The inspector cannot be resized, so the minimum is the default: a width saved by an
-/// earlier version (260) is raised to it. 260 clipped the Section pane's Position buttons.
+/// The narrowest the inspector goes: a width saved by an earlier version (260) is raised to it.
+/// 260 clipped the Section pane's Position buttons, and some labels are long, so dragging the
+/// edge never goes below this.
 pub const SIDEBAR_MIN_WIDTH: f32 = 320.0;
-pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 640.0;
+/// The least room the dragged inspector leaves for the document.
+pub const MIN_DOCUMENT_WIDTH: f32 = 400.0;
+
+/// `width` as the writer may have it in a window `window` wide: not under the minimum, not over
+/// the maximum, and not so wide that the document is squeezed out. A window too small for
+/// both gets the minimum.
+pub fn clamp_sidebar(width: f32, window: f32) -> f32 {
+    let room = (window - MIN_DOCUMENT_WIDTH).max(SIDEBAR_MIN_WIDTH);
+    width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH.min(room))
+}
 /// A little wider than Pages' 260 points, so the longest labels fit their buttons.
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 320.0;
 
@@ -58,6 +69,60 @@ pub enum UnitsPreference {
     Auto,
     Centimetres,
     Inches,
+}
+
+/// The paper a new document starts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewPaper {
+    /// A4 or US Letter, following the measurement units.
+    #[default]
+    Auto,
+    A4,
+    Letter,
+    A5,
+    Legal,
+}
+
+/// Which way round a new document's paper is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewOrientation {
+    #[default]
+    Portrait,
+    Landscape,
+}
+
+/// How wide a new document's margins are on every side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewMargins {
+    /// Half an inch.
+    Narrow,
+    /// One inch, as Word's default.
+    #[default]
+    Normal,
+    /// An inch and a half.
+    Wide,
+}
+
+impl NewMargins {
+    pub fn points(self) -> f32 {
+        match self {
+            Self::Narrow => 36.0,
+            Self::Normal => 72.0,
+            Self::Wide => 108.0,
+        }
+    }
+}
+
+/// The page setup the writer chose for new documents (Settings > New documents).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewDocumentDefaults {
+    pub paper: NewPaper,
+    pub orientation: NewOrientation,
+    pub margins: NewMargins,
 }
 
 /// How pages look on screen, apart from the light or dark appearance of the window. It is a
@@ -141,6 +206,17 @@ pub struct Settings {
     pub default_format: DefaultFormat,
     pub sidebar_collapsed: bool,
     pub sidebar_width: f32,
+    /// The page setup new blank and book documents start with.
+    pub new_document: NewDocumentDefaults,
+    /// The web service AO3 chapters take QR code pictures from, `None` for the text block.
+    /// It is only ever set after the writer has acknowledged that service in Settings (the
+    /// app clears it when they pick another service), and it is the only service Libertum
+    /// writes an address for.
+    pub qr_service: Option<libertum_qr::Service>,
+    /// The browser the AO3 beta reader imitates.
+    pub beta_browser: crate::beta::Browser,
+    /// The screen width the AO3 beta reader shows.
+    pub beta_width: crate::beta::ReaderWidth,
     /// Which inspector the sidebar shows (Format or Document).
     pub inspector: Inspector,
     /// The floating page and word count pill over the canvas.
@@ -443,6 +519,10 @@ impl Default for Settings {
             default_format: DefaultFormat::Odt,
             sidebar_collapsed: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            new_document: NewDocumentDefaults::default(),
+            qr_service: None,
+            beta_browser: crate::beta::Browser::default(),
+            beta_width: crate::beta::ReaderWidth::default(),
             inspector: Inspector::Format,
             show_word_count: true,
             show_performance: false,
@@ -734,6 +814,14 @@ mod tests {
             default_format: DefaultFormat::Docx,
             sidebar_collapsed: true,
             sidebar_width: 320.0,
+            new_document: NewDocumentDefaults {
+                paper: NewPaper::Legal,
+                orientation: NewOrientation::Landscape,
+                margins: NewMargins::Wide,
+            },
+            qr_service: Some(libertum_qr::Service::QrGen),
+            beta_browser: crate::beta::Browser::Safari,
+            beta_width: crate::beta::ReaderWidth::Phone,
             inspector: Inspector::Document,
             show_word_count: false,
             show_performance: true,
@@ -1110,5 +1198,15 @@ mcp_allow_edits = true
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_dragged_sidebar_stays_between_the_limits_and_leaves_room_for_the_document() {
+        assert_eq!(clamp_sidebar(100.0, 1600.0), SIDEBAR_MIN_WIDTH);
+        assert_eq!(clamp_sidebar(450.0, 1600.0), 450.0);
+        assert_eq!(clamp_sidebar(900.0, 1600.0), SIDEBAR_MAX_WIDTH);
+        // A narrow window caps it so the document keeps its room, but never below the minimum.
+        assert_eq!(clamp_sidebar(600.0, 900.0), 900.0 - MIN_DOCUMENT_WIDTH);
+        assert_eq!(clamp_sidebar(600.0, 500.0), SIDEBAR_MIN_WIDTH);
     }
 }

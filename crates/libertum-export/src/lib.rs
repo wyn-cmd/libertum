@@ -17,7 +17,10 @@ pub use autotags::{
     saved_fandom_suggestions, saved_suggestions,
 };
 pub use epub::{EpubError, build_epub};
-pub use html::{AO3_WHITELIST, ao3_fragment, ao3_word_count, chapter_html};
+pub use html::{
+    AO3_WHITELIST, QR_PLACEHOLDER, QrOutput, ao3_fragment, ao3_fragment_qr, ao3_fragment_with,
+    ao3_word_count, chapter_html,
+};
 pub use tag_cache::{
     CacheSource, CachedTag, MAX_CACHED_TAGS, STARTER_LIST, TagCache, parse_tag_import, starter_tags,
 };

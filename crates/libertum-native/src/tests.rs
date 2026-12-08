@@ -549,3 +549,19 @@ fn the_story_checklist_survives_a_round_trip_and_is_left_out_when_empty() {
     let opened = Native::parse(&zip_with(&refs)).expect("still opens");
     assert!(opened.checklist().is_empty());
 }
+
+#[test]
+fn a_qr_code_keeps_its_text_in_a_libertum_file() {
+    let text = "https://example.com/a?b=1&c=<2> \"q\"";
+    let mut paragraph = Paragraph::new(BlockId(1), "");
+    paragraph.props.format.align = Some(libertum_model::Align::Centre);
+    let mut code = InlineImage::fitted(0, image(40, 40), 144.0);
+    code.name = InlineImage::qr_name(text);
+    paragraph.set_images(vec![code]);
+    let document = Document::from_blocks(vec![Block::Paragraph(paragraph)]);
+    let bytes = Native::new(document.clone()).to_bytes().expect("save");
+    let read = Native::parse(&bytes).expect("read");
+    assert_eq!(read.document(), &document);
+    let kept = read.document().paragraph_at(0).expect("p0");
+    assert_eq!(kept.images()[0].qr_text(), Some(text));
+}

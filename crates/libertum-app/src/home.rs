@@ -29,11 +29,22 @@ pub fn view<'a>(
     recents: &[std::path::PathBuf],
     t: Tokens,
 ) -> Element<'a, Message> {
-    let header = column![
+    let titles = column![
         text(s::HOME_TITLE).size(22).font(bold()).color(t.text),
         text(s::HOME_SUBTITLE).size(13).color(t.text_secondary),
     ]
     .spacing(4);
+    // The gear sits on the title's row, at the right edge of the same 48 px the title keeps
+    // from the left (the gallery's padding), so the two margins match.
+    let gear = button(crate::icons::icon(
+        crate::icons::Icon::Settings,
+        22.0,
+        t.text_secondary,
+    ))
+    .padding(8)
+    .style(move |_, status| controls::flat(t, status))
+    .on_press(Message::OpenSettings);
+    let header = row![titles, space().width(Length::Fill), gear].align_y(Center);
 
     // Built-in and added templates sit side by side when there is room; a narrow window
     // stacks them and the gallery scrolls.

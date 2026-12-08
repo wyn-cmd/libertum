@@ -207,6 +207,18 @@ fn linked_row<'a>(image: &'a crate::state::ImageEntry, t: Tokens) -> Element<'a,
     .into()
 }
 
+/// A QR code's Edit button: its text is changed in the same pop-up it was made in.
+fn qr_row<'a>(image: &crate::state::ImageEntry, t: Tokens) -> Element<'a, Message> {
+    if !image.qr {
+        return column![].into();
+    }
+    button(text(s::QR_EDIT).size(12).color(t.accent))
+        .padding(0)
+        .style(button::text)
+        .on_press(Message::OpenQrEdit(image.block, image.index))
+        .into()
+}
+
 /// One block per image: its width with Smaller/Larger buttons, its alternative text and a
 /// Remove button.
 fn image_section<'a>(state: &'a AppState, t: Tokens) -> Element<'a, Message> {
@@ -233,6 +245,7 @@ fn image_section<'a>(state: &'a AppState, t: Tokens) -> Element<'a, Message> {
                 .spacing(6)
                 .align_y(Center),
                 linked_row(image, t),
+                qr_row(image, t),
                 iced::widget::text_input(s::IMAGE_ALT, &image.alt)
                     .on_input(move |value| Message::ImageAlt(block, index, value))
                     .size(12)

@@ -1772,6 +1772,234 @@ fn the_checklist_ranks_against_the_chapter_the_caret_is_in() {
     assert_eq!(ranked_ids(&app), [ledger, dragon]);
 }
 
+#[test]
+fn points_are_placed_on_the_timeline_crossed_off_and_undone() {
+    use libertum_model::{ChecklistOrder, TimelineSpot};
+    let mut app = checklist_app();
+    let first = add_point(&mut app, "Mara finds the ledger");
+    let second = add_point(&mut app, "The harbour burns");
+    let third = add_point(&mut app, "Mara leaves town");
+
+    // Nothing is on the timeline until the writer says so.
+    assert_eq!(app.checklist.list.timeline().count(), 0);
+    let _ = app.update(Message::ChecklistOrder(ChecklistOrder::Timeline));
+
+    // Adding from the Timeline view offers to put the point on it, with a time, a chapter and
+    // a spot, and "after" an existing point.
+    let _ = app.update(Message::ChecklistDraft("The storm".into()));
+    let _ = app.update(Message::ChecklistAdd);
+    let Some(Modal::ChecklistScope(draft)) = &app.modal else {
+        panic!("a scope pop-up");
+    };
+    assert!(draft.placement.on, "on by default from the Timeline view");
+    let _ = app.update(Message::ChecklistPlaceTime("Day 3, evening".into()));
+    let _ = app.update(Message::ChecklistPlaceChapter(Some(1)));
+    let _ = app.update(Message::ChecklistScopeConfirm);
+    let storm = app.checklist.list.items().last().expect("item").id;
+    let item = app.checklist.list.get(storm).expect("storm");
+    assert_eq!(item.time, "Day 3, evening");
+    assert_eq!(item.chapter.as_ref().map(|c| c.title.as_str()), Some("Two"));
+
+    // Place the others: second after the storm, first before everything.
+    for (id, spot) in [
+        (second, TimelineSpot::After(storm)),
+        (third, TimelineSpot::End),
+        (first, TimelineSpot::Start),
+    ] {
+        app.checklist.list.place(id, spot);
+    }
+    let order = |app: &App| -> Vec<u64> { app.checklist.list.timeline().map(|i| i.id).collect() };
+    assert_eq!(order(&app), [first, storm, second, third]);
+
+    // Crossing off on the timeline is done in every chapter, and undoes with a click.
+    app.dirty = false;
+    let ticked_in =
+        |app: &App, id: u64| -> usize { app.checklist.list.get(id).expect("item").done_in.len() };
+    let _ = app.update(Message::ChecklistHappened(first, true));
+    assert!(app.dirty, "it is saved with the document");
+    assert_eq!(ticked_in(&app, first), 2, "ticked in both chapters");
+    assert_eq!(
+        app.checklist.list.next_on_timeline(&app.checklist.chapters),
+        Some(storm)
+    );
+    let _ = app.update(Message::ChecklistHappened(first, false));
+    assert_eq!(ticked_in(&app, first), 0);
+    assert_eq!(
+        app.checklist.list.next_on_timeline(&app.checklist.chapters),
+        Some(first)
+    );
+
+    // Ticked in one chapter only: it stays on the timeline. Ticked in the other too: it is
+    // crossed out by itself.
+    let _ = app.update(Message::ChecklistDone(first, true));
+    assert_eq!(ticked_in(&app, first), 1);
+    assert_eq!(
+        app.checklist.list.next_on_timeline(&app.checklist.chapters),
+        Some(first)
+    );
+    app.doc
+        .as_mut()
+        .expect("doc")
+        .move_caret(|ed| ed.move_doc_end(false));
+    app.refresh_view();
+    let _ = app.update(Message::ChecklistDone(first, true));
+    assert_eq!(
+        app.checklist.list.next_on_timeline(&app.checklist.chapters),
+        Some(storm)
+    );
+    // Unticking it in a chapter opens it again.
+    let _ = app.update(Message::ChecklistDone(first, false));
+    assert_eq!(
+        app.checklist.list.next_on_timeline(&app.checklist.chapters),
+        Some(first)
+    );
+
+    // A point can be taken off the timeline again from its pop-up.
+    let _ = app.update(Message::ChecklistEditOpen(third));
+    let _ = app.update(Message::ChecklistPlaceOn(false));
+    let _ = app.update(Message::ChecklistEditSave);
+    assert_eq!(order(&app), [first, storm, second]);
+    assert_eq!(
+        app.checklist
+            .list
+            .unplaced()
+            .map(|i| i.id)
+            .collect::<Vec<_>>(),
+        [third]
+    );
+}
+
+#[test]
+fn dragging_the_sidebar_edge_resizes_it_within_the_limits_and_saves_on_release() {
+    let mut app = checklist_app();
+    app.window_width = 1400.0;
+    let before = app.state.sidebar_width;
+
+    // A move with the edge not held changes nothing.
+    let _ = app.update(Message::SidebarDrag(900.0));
+    assert_eq!(app.state.sidebar_width, before);
+
+    let _ = app.update(Message::SidebarDragStart);
+    assert!(app.state.sidebar_dragging);
+    let _ = app.update(Message::SidebarDrag(1000.0));
+    assert_eq!(
+        app.state.sidebar_width, 400.0,
+        "window width less the pointer's x"
+    );
+    let _ = app.update(Message::SidebarDrag(1390.0));
+    assert_eq!(
+        app.state.sidebar_width,
+        crate::settings::SIDEBAR_MIN_WIDTH,
+        "never narrower"
+    );
+    let _ = app.update(Message::SidebarDrag(0.0));
+    assert_eq!(
+        app.state.sidebar_width,
+        crate::settings::SIDEBAR_MAX_WIDTH,
+        "never wider than the maximum"
+    );
+    let _ = app.update(Message::SidebarDrag(900.0));
+    let _ = app.update(Message::SidebarDragEnd);
+    assert!(!app.state.sidebar_dragging);
+    assert_eq!(app.state.sidebar_width, 500.0);
+    assert_eq!(app.settings.sidebar_width, 500.0, "kept for next time");
+}
+
+#[test]
+fn a_qr_code_is_inserted_from_its_pop_up_centred_and_edited_again_from_the_inspector() {
+    let mut app = checklist_app();
+    app.dirty = false;
+
+    // Nothing is offered until there is text, and too much text says so.
+    let _ = app.update(Message::OpenQr);
+    let Some(Modal::QrEdit(draft)) = &app.modal else {
+        panic!("the QR pop-up opens");
+    };
+    assert!(!draft.can_save());
+    // More than a code holds is cut at the limit, and the pop-up says so.
+    let _ = app.update(Message::QrText(
+        "\u{e9}".repeat(super::qr_popup::DOCUMENT_MAX_BYTES),
+    ));
+    let Some(Modal::QrEdit(draft)) = &app.modal else {
+        panic!()
+    };
+    assert!(
+        draft.text.len() <= super::qr_popup::DOCUMENT_MAX_BYTES,
+        "{}",
+        draft.text.len()
+    );
+    assert!(
+        draft.text.len() >= super::qr_popup::DOCUMENT_MAX_BYTES - 1,
+        "cut at a character"
+    );
+    assert!(draft.capped && draft.can_save());
+    let _ = app.view();
+    // Past what the AO3 services take, the pop-up warns but the code is still allowed.
+    let _ = app.update(Message::QrText(
+        "a".repeat(libertum_qr::SERVICE_MAX_BYTES + 1),
+    ));
+    let Some(Modal::QrEdit(draft)) = &app.modal else {
+        panic!()
+    };
+    assert!(!draft.capped && draft.can_save());
+    let _ = app.view();
+
+    let _ = app.update(Message::QrText("https://github.com/wyn-cmd/".into()));
+    let Some(Modal::QrEdit(draft)) = &app.modal else {
+        panic!()
+    };
+    assert!(draft.can_save());
+    let _ = app.update(Message::QrSave);
+    assert!(app.modal.is_none(), "the pop-up closes");
+    assert!(app.dirty, "the document changed");
+
+    let doc = app.doc.as_ref().expect("doc").document();
+    let (block, index, image) = doc
+        .paragraphs()
+        .find_map(|p| {
+            p.images()
+                .iter()
+                .position(|i| i.qr_text().is_some())
+                .map(|index| (p.id, index, p.images()[index].clone()))
+        })
+        .expect("a QR code is in the document");
+    assert_eq!(image.qr_text(), Some("https://github.com/wyn-cmd/"));
+    assert_eq!(image.media.format(), libertum_model::ImageFormat::Png);
+    assert_eq!(image.width_pt, image.height_pt);
+    assert!(image.width_pt <= 144.0 + 0.01);
+    let p = doc.paragraph(block).expect("p");
+    assert_eq!(
+        doc.styles.resolve_props(&p.props).align,
+        libertum_model::Align::Centre
+    );
+
+    // With the caret on its line the inspector lists it as a code, and Edit opens the pop-up on
+    // its text.
+    app.doc
+        .as_mut()
+        .expect("doc")
+        .move_caret(|ed| ed.move_doc_start(false));
+    app.refresh_format();
+    assert!(app.state.images.iter().any(|entry| entry.qr));
+    let _ = app.update(Message::OpenQrEdit(block, index));
+    let Some(Modal::QrEdit(draft)) = &app.modal else {
+        panic!("the pop-up opens on the code");
+    };
+    assert_eq!(draft.text, "https://github.com/wyn-cmd/");
+    assert_eq!(draft.target, Some((block, index)));
+    let _ = app.update(Message::QrText("Hello".into()));
+    let _ = app.update(Message::QrSave);
+    let doc = app.doc.as_ref().expect("doc").document();
+    let paragraph = doc.paragraph(block).expect("p");
+    assert_eq!(paragraph.images().len(), 1, "edited in place, not added");
+    assert_eq!(paragraph.images()[0].qr_text(), Some("Hello"));
+    assert_ne!(
+        paragraph.images()[0].media.hash(),
+        image.media.hash(),
+        "a new picture"
+    );
+}
+
 fn open_scope_popup(app: &mut App, text: &str) {
     let _ = app.update(Message::ChecklistDraft(text.into()));
     let _ = app.update(Message::ChecklistAdd);
@@ -4953,6 +5181,201 @@ fn opening_and_saving_remember_recent_files() {
 }
 
 #[test]
+fn settings_open_from_the_start_screen_and_their_page_defaults_apply_to_the_next_document() {
+    use crate::settings::{NewMargins, NewOrientation, NewPaper};
+    let mut app = home();
+    assert!(app.doc.is_none());
+    let _ = app.update(Message::OpenSettings);
+    assert!(app.settings_open);
+    let _ = app.view();
+    let _ = app.update(Message::SetNewPaper(NewPaper::Legal));
+    let _ = app.update(Message::SetNewOrientation(NewOrientation::Landscape));
+    let _ = app.update(Message::SetNewMargins(NewMargins::Wide));
+    let _ = app.update(Message::CloseSettings);
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    let page = app
+        .doc
+        .as_ref()
+        .expect("document")
+        .editor()
+        .document()
+        .sections[0]
+        .page;
+    assert_eq!(page.paper, libertum_model::PaperSize::Legal);
+    assert_eq!(page.orientation, libertum_model::Orientation::Landscape);
+    assert_eq!(page.margins, libertum_model::Margins::uniform(108.0));
+}
+
+#[test]
+fn the_ao3_beta_reader_shows_the_chapters_and_its_highlights_and_corrections_edit_the_document() {
+    use libertum_model::{BlockId, Document, Paragraph};
+    let mut app = app();
+    let mut heading = Paragraph::new(BlockId(1), "One");
+    heading.props.outline_level = Some(1);
+    let body = Paragraph::new(BlockId(2), "Mara walked the harbour road.");
+    let (view, _events) =
+        crate::docview::DocView::open(Document::from_paragraphs(vec![heading, body]));
+    app.doc = Some(view);
+    let original_scroll = app.scroll;
+
+    let _ = app.update(Message::OpenBeta);
+    assert!(app.beta.is_some(), "the reader opens");
+    assert!(
+        app.doc().read_only && app.doc().pageless,
+        "read-only and pageless"
+    );
+    let _ = app.view();
+
+    // Editing is blocked: typing does nothing to the reader.
+    let before = app
+        .doc()
+        .document()
+        .paragraphs()
+        .map(|p| p.text().to_owned())
+        .collect::<Vec<_>>();
+    let _ = app.update(Message::PasteText(Some("typed".into())));
+    let after = app
+        .doc()
+        .document()
+        .paragraphs()
+        .map(|p| p.text().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(before, after);
+
+    // Select "harbour" in the reader.
+    let reader_block = app
+        .doc()
+        .document()
+        .paragraphs()
+        .find(|p| p.text() == "Mara walked the harbour road.")
+        .expect("paragraph")
+        .id;
+    let start = "Mara walked the ".len();
+    let selection = (
+        libertum_editor::DocPosition {
+            block: reader_block,
+            offset: start,
+        },
+        libertum_editor::DocPosition {
+            block: reader_block,
+            offset: start + "harbour".len(),
+        },
+    );
+    app.doc.as_mut().expect("doc").move_caret(|ed| {
+        ed.set_selection(selection.0, selection.1);
+    });
+    // Right-clicking the selected words keeps them selected for the menu.
+    let rects = app.doc().selection_rects_on(0..1);
+    let rect = rects.first().expect("a highlighted line");
+    let _ = app.update(right_click(
+        rect.x + rect.width / 2.0,
+        rect.y + rect.height / 2.0,
+    ));
+    assert!(matches!(
+        app.context_menu.as_ref().map(|m| &m.target),
+        Some(crate::toolbar::ContextMenuTarget::Reader)
+    ));
+    let _ = app.view();
+
+    let _ = app.update(Message::BetaHighlight(Some([255, 235, 59, 255])));
+    let original = &app.beta.as_ref().expect("reader").original;
+    let paragraph = original.document().paragraph(BlockId(2)).expect("p");
+    let highlighted = paragraph
+        .runs()
+        .iter()
+        .any(|run| run.format.highlight.is_some_and(|h| h.is_some()));
+    assert!(highlighted, "the writer's paragraph is highlighted");
+    assert!(app.dirty, "the document counts as changed");
+
+    // Correct it.
+    let reader_block = app
+        .doc()
+        .document()
+        .paragraphs()
+        .find(|p| p.text() == "Mara walked the harbour road.")
+        .expect("paragraph")
+        .id;
+    app.doc.as_mut().expect("doc").move_caret(|ed| {
+        ed.set_selection(
+            libertum_editor::DocPosition {
+                block: reader_block,
+                offset: start,
+            },
+            libertum_editor::DocPosition {
+                block: reader_block,
+                offset: start + "harbour".len(),
+            },
+        );
+    });
+    let _ = app.update(Message::BetaCorrectOpen);
+    let _ = app.view();
+    let _ = app.update(Message::BetaCorrectText("quay".into()));
+    let _ = app.update(Message::BetaCorrectApply);
+    assert_eq!(
+        app.beta
+            .as_ref()
+            .expect("reader")
+            .original
+            .document()
+            .paragraph(BlockId(2))
+            .expect("p")
+            .text(),
+        "Mara walked the quay road."
+    );
+    assert!(
+        app.doc()
+            .document()
+            .paragraphs()
+            .any(|p| p.text() == "Mara walked the quay road."),
+        "the reader is drawn again from the corrected text"
+    );
+
+    // Going back puts the writer's own view back, corrections kept.
+    let _ = app.update(Message::BetaClose);
+    assert!(app.beta.is_none());
+    assert!(!app.doc().read_only);
+    assert_eq!(app.scroll, original_scroll);
+    assert_eq!(
+        app.doc()
+            .document()
+            .paragraph(BlockId(2))
+            .expect("p")
+            .text(),
+        "Mara walked the quay road."
+    );
+}
+
+#[test]
+fn the_beta_readers_own_settings_open_with_the_shortcut_and_switch_the_browser() {
+    use libertum_model::{BlockId, Document, Paragraph};
+    let mut app = app();
+    let (view, _events) =
+        crate::docview::DocView::open(Document::from_paragraphs(vec![Paragraph::new(
+            BlockId(1),
+            "Text",
+        )]));
+    app.doc = Some(view);
+    let _ = app.update(Message::OpenBeta);
+    let _ = app.update(Message::Shortcut(crate::shortcuts::Shortcut::Settings));
+    assert!(
+        app.beta.as_ref().expect("reader").settings_open,
+        "its own settings"
+    );
+    assert!(!app.settings_open, "not the normal Settings window");
+    let _ = app.view();
+    let _ = app.update(Message::SetBetaBrowser(crate::beta::Browser::Safari));
+    assert_eq!(app.settings.beta_browser, crate::beta::Browser::Safari);
+    let _ = app.update(Message::Shortcut(crate::shortcuts::Shortcut::CloseMenu));
+    assert!(
+        !app.beta.as_ref().expect("reader").settings_open,
+        "Escape closes them"
+    );
+    // Closing the document leaves the reader first.
+    let _ = app.update(Message::Shortcut(crate::shortcuts::Shortcut::CloseDocument));
+    assert!(app.beta.is_none());
+}
+
+#[test]
 fn the_settings_window_changes_settings_and_applies_them() {
     let mut app = home();
     let _ = app.update(Message::OpenSettings);
@@ -5033,6 +5456,40 @@ fn right_click(x_pt: f32, y_pt: f32) -> Message {
         x: 300.0,
         y: 200.0,
     })
+}
+
+#[test]
+fn right_clicking_selected_text_keeps_the_selection_and_the_menu_stays_until_a_click_elsewhere() {
+    let mut app = app();
+    app.canvas_focused = true;
+    let _ = app.update(Message::SelectAll);
+    assert!(app.doc().editor().has_selection());
+    let selected = app.doc().editor().selected_text();
+    let rects = app.doc().selection_rects_on(0..1);
+    let r = rects.first().expect("a highlighted line");
+    let (x, y) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
+    let _ = app.update(right_click(x, y));
+    assert!(app.context_menu.is_some(), "the menu opens");
+    assert_eq!(
+        app.doc().editor().selected_text(),
+        selected,
+        "the selection stays"
+    );
+    let _ = app.view();
+
+    // A right-click away from the selection places the caret there, as before.
+    let _ = app.update(Message::Canvas(CanvasEvent::Pointer {
+        page: 0,
+        x_pt: x,
+        y_pt: y,
+        clicks: 1,
+        extend: false,
+        command: false,
+    }));
+    assert!(
+        app.context_menu.is_none(),
+        "a click elsewhere closes the menu"
+    );
 }
 
 #[test]
@@ -7730,4 +8187,106 @@ fn a_bad_address_keeps_the_link_dialog_open_with_a_message() {
         .expect("paragraph");
     assert_eq!(paragraph.text(), "click");
     assert_eq!(paragraph.links()[0].range, 0..5);
+}
+
+#[test]
+fn a_qr_service_is_only_used_after_it_is_acknowledged_and_only_the_one_picked() {
+    use libertum_qr::Service;
+    let mut app = home();
+    let _ = app.update(Message::OpenSettings);
+    assert_eq!(app.settings.qr_service, None);
+    // Picking a service does not turn it on.
+    let _ = app.update(Message::SelectQrService(Some(Service::GoQr)));
+    assert_eq!(app.settings.qr_service, None);
+    assert_eq!(app.qr_pending, Some(Service::GoQr));
+    let _ = app.view();
+    // Acknowledging does.
+    let _ = app.update(Message::AcknowledgeQrService);
+    assert_eq!(app.settings.qr_service, Some(Service::GoQr));
+    assert_eq!(app.qr_pending, None);
+    // Acknowledging with nothing picked changes nothing.
+    let _ = app.update(Message::AcknowledgeQrService);
+    assert_eq!(app.settings.qr_service, Some(Service::GoQr));
+    // Picking the other service switches the first off until the second is acknowledged.
+    let _ = app.update(Message::SelectQrService(Some(Service::QrGen)));
+    assert_eq!(app.settings.qr_service, None);
+    let _ = app.update(Message::AcknowledgeQrService);
+    assert_eq!(app.settings.qr_service, Some(Service::QrGen));
+    // Back to the text block.
+    let _ = app.update(Message::SelectQrService(None));
+    assert_eq!(app.settings.qr_service, None);
+    assert_eq!(app.qr_pending, None);
+    let _ = app.view();
+}
+
+#[test]
+fn clicking_the_no_provider_notice_in_the_reader_opens_the_qr_setting_and_a_provider_rebuilds_it() {
+    use libertum_model::{BlockId, Document, InlineImage, Media, Paragraph};
+    let mut app = app();
+    let mut paragraph = Paragraph::new(BlockId(1), "");
+    let qr = libertum_qr::Qr::new("dummy", libertum_qr::Level::Medium).expect("qr");
+    let mut image = InlineImage::fitted(
+        0,
+        std::sync::Arc::new(Media::new(qr.png(4)).expect("png")),
+        100.0,
+    );
+    image.name = InlineImage::qr_name("dummy");
+    paragraph.set_images(vec![image]);
+    let (view, _events) = crate::docview::DocView::open(Document::from_paragraphs(vec![paragraph]));
+    app.doc = Some(view);
+    app.canvas_focused = true;
+    let _ = app.update(Message::OpenBeta);
+    let _ = app.view();
+    let notice = crate::strings::BETA_QR_UNAVAILABLE;
+    let block = app
+        .doc()
+        .document()
+        .paragraphs()
+        .find(|p| p.text().contains(notice))
+        .expect("the notice is in the reader")
+        .id;
+    app.doc.as_mut().expect("doc").move_caret(|ed| {
+        ed.set_selection(
+            libertum_editor::DocPosition { block, offset: 1 },
+            libertum_editor::DocPosition { block, offset: 5 },
+        );
+    });
+    let rects = app.doc().selection_rects_on(0..1);
+    let r = rects.first().expect("the notice is drawn");
+    let (x, y) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
+    assert!(!app.beta.as_ref().expect("reader").settings_open);
+    let _ = app.update(Message::Canvas(CanvasEvent::Pointer {
+        page: 0,
+        x_pt: x,
+        y_pt: y,
+        extend: false,
+        clicks: 1,
+        command: false,
+    }));
+    assert!(
+        app.beta.as_ref().expect("reader").settings_open,
+        "the click opens the reader's settings, where the provider is"
+    );
+    let _ = app.view();
+
+    // Choosing and acknowledging a provider rebuilds the reader without the notice.
+    let _ = app.update(Message::SelectQrService(Some(libertum_qr::Service::GoQr)));
+    let _ = app.update(Message::AcknowledgeQrService);
+    assert_eq!(app.settings.qr_service, Some(libertum_qr::Service::GoQr));
+    let text: String = app
+        .doc()
+        .document()
+        .paragraphs()
+        .map(|p| p.text().to_owned())
+        .collect();
+    assert!(!text.contains(notice), "{text}");
+    assert!(text.contains("api.qrserver.com"), "{text}");
+}
+
+#[test]
+fn the_qr_pop_ups_limit_is_exactly_what_a_document_code_holds() {
+    use super::qr_popup::{DOCUMENT_LEVEL, DOCUMENT_MAX_BYTES};
+    let most = "a".repeat(DOCUMENT_MAX_BYTES);
+    assert!(libertum_qr::Qr::new(&most, DOCUMENT_LEVEL).is_ok());
+    assert!(libertum_qr::Qr::new(&format!("{most}a"), DOCUMENT_LEVEL).is_err());
 }

@@ -1731,3 +1731,34 @@ fn hyperlinks_round_trip_as_text_a_across_formatting_changes() {
     // The link crosses a bold run, so it is written in pieces and read back as one.
     assert_eq!(back.links(), links.as_slice());
 }
+
+#[test]
+fn a_qr_code_is_a_picture_in_opendocument_and_keeps_its_text_in_the_picture_name() {
+    let text = "https://example.com/a?b=1&c=<2> \"q\"";
+    let mut image = image_at(
+        0,
+        40,
+        40,
+        &format!("QR code: {text}"),
+        &InlineImage::qr_name(text),
+    );
+    image.width_pt = 144.0;
+    image.height_pt = 144.0;
+    let mut paragraph = body("");
+    paragraph.set_images(vec![image.clone()]);
+    let bytes = Odt::new(Document::from_paragraphs(vec![paragraph]))
+        .to_bytes()
+        .expect("write");
+    assert_eq!(picture_names(&bytes).len(), 1);
+    assert!(picture_names(&bytes)[0].ends_with(".png"));
+    let back = single_paragraph(&bytes);
+    let [read] = back.images() else {
+        panic!("expected one image, got {:?}", back.images());
+    };
+    assert_eq!(read.media.bytes(), image.media.bytes());
+    assert_eq!(
+        read.qr_text(),
+        Some(text),
+        "it is still a code when reopened"
+    );
+}

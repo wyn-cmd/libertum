@@ -1068,6 +1068,8 @@ pub struct ImageEntry {
     pub index: usize,
     pub width_pt: f32,
     pub alt: String,
+    /// The picture is a QR code, whose text can be edited.
+    pub qr: bool,
     /// The online address this picture stands for, when it is a link.
     pub link: Option<libertum_model::MediaLink>,
     /// A preview can be downloaded for it (a picture, or a video whose site gives a
@@ -1083,6 +1085,8 @@ pub const SIDEBAR_ANIMATION_SECS: f32 = 0.15;
 pub struct AppState {
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
+    /// The sidebar's edge is being dragged.
+    pub sidebar_dragging: bool,
     pub inspector: Inspector,
     pub format_pane: FormatPane,
     pub document_pane: DocumentPane,
@@ -1159,6 +1163,7 @@ impl Default for AppState {
         Self {
             sidebar_visible: true,
             sidebar_width: crate::settings::DEFAULT_SIDEBAR_WIDTH,
+            sidebar_dragging: false,
             inspector: Inspector::Format,
             format_pane: FormatPane::Style,
             document_pane: DocumentPane::Document,

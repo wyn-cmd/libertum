@@ -12,13 +12,20 @@ use bookmarks::BookmarkEntry;
 use headers::HeadingEntry;
 use notes::NotesPane;
 
-use iced::widget::{column, container, row, scrollable, space};
-use iced::{Border, Element, Length};
+use iced::widget::{column, container, mouse_area, row, scrollable, space, stack};
+use iced::{Border, Element, Length, mouse};
 
 use crate::app::Message;
 use crate::state::{AppState, Field, Inspector};
 use crate::theme::Tokens;
 use crate::widgets::stepper;
+
+/// How wide the strip along the sidebar's left edge that can be grabbed to resize it.
+const RESIZE_GRAB: f32 = 6.0;
+
+/// The id of the sidebar's scroll area, so the app can scroll it (the timeline follows the next
+/// point).
+pub const SCROLL_ID: &str = "libertum-inspector";
 
 /// The sidebar as it should be drawn right now, or `None` once it is fully hidden.
 ///
@@ -48,6 +55,7 @@ pub fn view<'a>(
         Inspector::Bookmarks => (bookmarks::header(t), bookmarks::body(bookmarks, draft, t)),
     };
     let scroll = scrollable(body)
+        .id(SCROLL_ID)
         .height(Length::Fill)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new()
@@ -90,14 +98,24 @@ pub fn view<'a>(
     let content = column![header, scroll]
         .width(Length::Fixed(state.sidebar_width - 1.0))
         .height(Length::Fill);
+    let dragging = state.sidebar_dragging;
     let edge = container(space().width(Length::Fixed(1.0)).height(Length::Fill)).style(move |_| {
         container::Style {
-            background: Some(t.chrome_border.into()),
+            background: Some(if dragging { t.accent } else { t.chrome_border }.into()),
             ..container::Style::default()
         }
     });
+    // A strip along the left edge to grab and drag. It sits over the sidebar instead of taking
+    // room from it, so nothing moves when it is added; the line shows the accent while held.
+    let handle = mouse_area(
+        space()
+            .width(Length::Fixed(RESIZE_GRAB))
+            .height(Length::Fill),
+    )
+    .on_press(Message::SidebarDragStart)
+    .interaction(mouse::Interaction::ResizingHorizontally);
     Some(
-        container(row![edge, content])
+        container(stack![row![edge, content], handle])
             .width(Length::Fixed(shown))
             .height(Length::Fill)
             .clip(true)

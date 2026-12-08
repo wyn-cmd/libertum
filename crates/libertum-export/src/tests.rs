@@ -433,3 +433,164 @@ fn ao3_fragment_writes_web_links_and_leaves_other_addresses_as_text() {
     assert!(!html.contains("#bookmark"), "{html}");
     assert!(!html.contains("javascript"), "{html}");
 }
+
+/// A document with one chapter holding a paragraph of `text` and QR codes for `codes`.
+fn qr_document(text: &str, codes: &[&str], align: Option<libertum_model::Align>) -> Document {
+    use libertum_model::{InlineImage, Media};
+    let mut paragraph = Paragraph::new(libertum_model::BlockId(1), text);
+    let images = codes
+        .iter()
+        .map(|code| {
+            let qr = libertum_qr::Qr::new(code, libertum_qr::Level::Medium).expect("qr");
+            let media = Media::new(qr.png(4)).expect("png");
+            let mut image = InlineImage::fitted(text.len(), std::sync::Arc::new(media), 100.0);
+            image.name = InlineImage::qr_name(code);
+            image.alt = format!("QR code: {code}");
+            image
+        })
+        .collect();
+    paragraph.set_images(images);
+    paragraph.props.format.align = align;
+    Document::from_paragraphs(vec![paragraph])
+}
+
+fn first_chapter_fragment(document: &Document) -> String {
+    let levels = ChapterLevels {
+        h1: false,
+        h2: false,
+        h3: false,
+        h4: false,
+    };
+    ao3_fragment(document, &chapters(document, levels)[0])
+}
+
+const QR_URL: &str = "https://github.com/wyn-cmd/";
+
+#[test]
+fn without_a_provider_a_qr_code_goes_to_ao3_as_a_placeholder_in_its_alignment() {
+    use libertum_model::Align;
+    for (align, open) in [
+        (Align::Centre, "<div align=\"center\">"),
+        (Align::Start, "<div>"),
+        (Align::End, "<div align=\"right\">"),
+        (Align::Justify, "<div align=\"center\">"),
+    ] {
+        let html = first_chapter_fragment(&qr_document("", &[QR_URL], Some(align)));
+        assert_eq!(html, format!("{open}[QR Code]</div>\n"), "{align:?}");
+    }
+}
+
+#[test]
+fn two_qr_codes_on_a_line_are_two_placeholders_and_text_beside_one_keeps_its_paragraph() {
+    use libertum_model::Align;
+    let html = first_chapter_fragment(&qr_document("", &[QR_URL, "Second"], Some(Align::Centre)));
+    assert_eq!(html.matches("[QR Code]").count(), 2, "{html}");
+    assert!(!html.contains("<pre>") && !html.contains("<img"), "{html}");
+
+    let html = first_chapter_fragment(&qr_document("Scan this: ", &[QR_URL], None));
+    assert_eq!(html, "<p>Scan this: </p>\n<div>[QR Code]</div>\n");
+}
+
+#[test]
+fn a_chosen_qr_service_writes_a_picture_address_and_no_other_service_appears() {
+    use crate::ao3_fragment_with;
+    use libertum_model::Align;
+    use libertum_qr::Service;
+    let document = qr_document("", &[QR_URL], Some(Align::Centre));
+    let chapter = &chapters(&document, ChapterLevels::default())[0];
+    let none = ao3_fragment(&document, chapter);
+    assert!(
+        none.contains("[QR Code]") && !none.contains("http"),
+        "{none}"
+    );
+    assert_eq!(ao3_fragment_with(&document, chapter, None), none);
+    for chosen in Service::ALL {
+        let html = ao3_fragment_with(&document, chapter, Some(chosen));
+        let url = chosen.url(QR_URL).expect("url").replace('&', "&amp;");
+        assert!(
+            html.contains(&format!("<div align=\"center\"><img src=\"{url}\"")),
+            "{html}"
+        );
+        assert!(html.contains("alt=\"QR code: "), "{html}");
+        assert!(
+            !html.contains("[QR Code]") && !html.contains("<pre>"),
+            "{html}"
+        );
+        for other in Service::ALL.into_iter().filter(|s| *s != chosen) {
+            assert!(!html.contains(other.host()), "{html}");
+        }
+    }
+}
+
+#[test]
+fn a_chosen_qr_service_falls_back_to_the_placeholder_for_text_it_cannot_take() {
+    use crate::ao3_fragment_with;
+    use libertum_model::Align;
+    let long = "x".repeat(libertum_qr::SERVICE_MAX_BYTES + 1);
+    let document = qr_document("", &[long.as_str()], Some(Align::Centre));
+    let chapter = &chapters(&document, ChapterLevels::default())[0];
+    let html = ao3_fragment_with(&document, chapter, Some(libertum_qr::Service::GoQr));
+    assert!(
+        html.contains("[QR Code]") && !html.contains("qrserver"),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_placeholder_can_be_a_link_for_the_beta_reader() {
+    use crate::{QrOutput, ao3_fragment_qr};
+    use libertum_model::Align;
+    let document = qr_document("", &[QR_URL], Some(Align::Centre));
+    let chapter = &chapters(&document, ChapterLevels::default())[0];
+    let html = ao3_fragment_qr(
+        &document,
+        chapter,
+        QrOutput::Placeholder {
+            text: "No <provider>",
+            link: Some("libertum:qr-provider"),
+        },
+    );
+    assert_eq!(
+        html,
+        "<div align=\"center\"><a href=\"libertum:qr-provider\">No &lt;provider&gt;</a></div>\n"
+    );
+}
+
+#[test]
+fn plain_html_writes_a_qr_code_as_its_picture_with_the_text_as_alt_and_keeps_its_alignment() {
+    use libertum_model::Align;
+    let document = qr_document("", &[QR_URL], Some(Align::Centre));
+    let levels = ChapterLevels {
+        h1: false,
+        h2: false,
+        h3: false,
+        h4: false,
+    };
+    let chapter = &chapters(&document, levels)[0];
+    let html = crate::chapter_html(&document, chapter, Some("images/"));
+    assert!(html.body.contains("<img src=\"images/"), "{}", html.body);
+    assert!(html.body.contains("alt=\"QR code: "), "{}", html.body);
+    assert!(
+        html.body.contains("<p style=\"text-align:center\">"),
+        "{}",
+        html.body
+    );
+    assert!(!html.body.contains("<pre>"));
+}
+
+#[test]
+fn the_epub_keeps_a_qr_code_as_its_picture() {
+    use libertum_model::Align;
+    let document = qr_document("", &[QR_URL], Some(Align::Centre));
+    let levels = ChapterLevels {
+        h1: false,
+        h2: false,
+        h3: false,
+        h4: false,
+    };
+    let chapter = &chapters(&document, levels)[0];
+    let html = crate::chapter_html(&document, chapter, Some("../images/"));
+    assert!(html.body.contains("<img src=\"../images/"), "{}", html.body);
+    assert!(!html.body.contains("<pre>"));
+    assert_eq!(html.images.len(), 1);
+}

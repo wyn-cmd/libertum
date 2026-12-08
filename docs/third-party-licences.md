@@ -107,3 +107,10 @@ the same licence in this tree.
 ## AO3 rating and warning names
 
 `libertum-export` (`AO3_RATINGS`, `AO3_WARNINGS`) carries the names of the ratings and archive warnings that AO3's posting form offers, so the writer picks them instead of typing them. They are short factual labels, not AO3 code or text, and no AO3 content is bundled beyond them. They were taken from AO3's own pages (the Terms of Service FAQ, the Tags FAQ and the Posting a Work tutorial) through a web search on 2026-11-21; the live form was not read because AO3 rate-limited the request. "Underage Sex" is the name a 2024 AO3 guide gives; the older Tags FAQ says "Underage". Re-check both lists against the live form when the rate limit allows.
+
+## QR codes (2026-12-07)
+
+- `qrcodegen` 1.8.0, MIT, Copyright (c) Project Nayuki, <https://www.nayuki.io/page/qr-code-generator-library>. It encodes every QR code Libertum draws or exports. Its MIT notice ships with the binary with the other notices above.
+- `rqrr` 0.11.0, `(MIT OR Apache-2.0) AND ISC`. **Dev-dependency of `libertum-qr` only** (tests read back the codes we write); it is not compiled into the application, so no notice ships for it.
+
+No embedded data files were added.

@@ -8,6 +8,7 @@
 mod app;
 mod autocap;
 mod bench;
+mod beta;
 mod canvas;
 mod docview;
 mod fps;

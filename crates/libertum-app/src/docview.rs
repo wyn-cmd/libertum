@@ -1335,6 +1335,25 @@ impl DocView {
         Self::open_with_mode(document, layout_options(), Some(geometry))
     }
 
+    /// Opens the AO3 beta reader's view: a read-only endless column `width_pt` wide (plus a
+    /// little padding at each side, as AO3's work skin has).
+    pub fn open_reader(document: Document, width_pt: f32) -> (Self, UnboundedReceiver<DocEvent>) {
+        const PAD: f32 = 2.8;
+        let geometry = PageGeometry {
+            width_pt: width_pt + 2.0 * PAD,
+            height_pt: 792.0,
+            margins: libertum_layout::Margins {
+                top: 0.0,
+                right: PAD,
+                bottom: 0.0,
+                left: PAD,
+            },
+        };
+        let (mut view, events) = Self::open_with_mode(document, layout_options(), Some(geometry));
+        view.read_only = true;
+        (view, events)
+    }
+
     /// Opens a document in the pageless view: one endless column as wide as its own paper
     /// (A4 for an A4 document), with its side margins and no top or bottom margin, so the
     /// pages read as one long sheet.
@@ -2377,6 +2396,18 @@ impl DocView {
         };
         self.editor.set_caret(DocPosition { block, offset }, extend);
         true
+    }
+
+    /// Whether a page point lies on the selected text. A right-click there keeps the selection
+    /// for the menu (as in a word processor); one anywhere else moves the caret first.
+    pub fn pointer_in_selection(&self, page: usize, x_pt: f32, y_pt: f32) -> bool {
+        self.selection_rects_on(page..page + 1).iter().any(|r| {
+            r.page == page
+                && x_pt >= r.x
+                && x_pt <= r.x + r.width
+                && y_pt >= r.y
+                && y_pt <= r.y + r.height
+        })
     }
 
     /// The link under a page point, if the point is on linked text.
