@@ -103,6 +103,7 @@ pub(super) fn allows(message: &Message) -> bool {
             | Message::Doc(_)
             | Message::ScaleFactor(_)
             | Message::SystemTheme(_)
+            | Message::FallbackTheme(_)
             | Message::WindowResized(_)
             // The canvas reports its size this way; a run cannot start without it. Every other
             // canvas event (clicks, scrolling, zoom) is the user's and is dropped.

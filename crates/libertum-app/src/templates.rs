@@ -7,7 +7,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
 use libertum_layout::{LayoutOptions, PageGeometry};
 use libertum_model::{
     Align, BOLD, BlockId, CharFormat, Document, LineSpacing, Margins, Orientation, PageNumberPos,
@@ -85,7 +84,7 @@ impl TemplateFormat {
 /// Where added templates are kept (a `templates` folder in the platform data directory).
 #[cfg_attr(test, allow(dead_code))]
 pub fn default_dir() -> Option<PathBuf> {
-    ProjectDirs::from("", "Libertum", "Libertum").map(|dirs| dirs.data_dir().join("templates"))
+    crate::appdirs::data_dir().map(|dir| dir.join("templates"))
 }
 
 /// The templates in `dir`, newest name order (case-insensitive). Missing folders and files

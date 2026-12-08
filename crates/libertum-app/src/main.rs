@@ -5,7 +5,9 @@
 // keep the console for logs. Output still reaches a pipe or file it is redirected to.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod about;
 mod app;
+mod appdirs;
 mod autocap;
 mod bench;
 mod beta;
@@ -41,6 +43,7 @@ mod spell;
 mod state;
 mod stitch;
 mod strings;
+mod sysmode;
 mod templates;
 mod theme;
 mod toolbar;

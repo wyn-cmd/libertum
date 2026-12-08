@@ -1100,27 +1100,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "directories"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16f5094c54661b38d03bd7e50df373292118db60b585c08a411c6d840017fe7d"
-dependencies = [
- "dirs-sys",
-]
-
-[[package]]
-name = "dirs-sys"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e01a3366d27ee9890022452ee61b2b63a67e6f13f58900b651ff5665f0bb1fab"
-dependencies = [
- "libc",
- "option-ext",
- "redox_users",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2786,9 +2765,8 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libertum-app"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "directories",
  "iced",
  "iced_winit",
  "image",
@@ -2831,7 +2809,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-audio"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libc",
  "symphonia",
@@ -2840,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-diff"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libertum-model",
  "proptest",
@@ -2850,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-doc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "encoding_rs",
  "libertum-model",
@@ -2859,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-docx"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libertum-formats-common",
  "libertum-model",
@@ -2870,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-editor"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "criterion",
@@ -2883,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-export"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "libertum-model",
@@ -2895,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-formats-common"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "image",
  "libertum-model",
@@ -2905,7 +2883,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-html"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "html5ever",
  "libertum-export",
@@ -2919,14 +2897,14 @@ dependencies = [
 
 [[package]]
 name = "libertum-installer"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "libertum-layout"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "criterion",
  "hypher",
@@ -2936,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-library"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2944,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-markdown"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "comrak",
  "libertum-formats-common",
@@ -2954,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-mcp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
@@ -2968,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-model"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "proptest",
  "serde",
@@ -2978,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-native"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libertum-model",
  "proptest",
@@ -2990,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-odt"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libertum-formats-common",
  "libertum-model",
@@ -3001,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-qr"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "image",
  "qrcodegen",
@@ -3012,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-render"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "image",
@@ -3033,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-rtf"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "encoding_rs",
  "libertum-formats-common",
@@ -3043,7 +3021,7 @@ dependencies = [
 
 [[package]]
 name = "libertum-wiki"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3923,12 +3901,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "option-ext"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
-
-[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4646,16 +4618,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
-]
-
-[[package]]
-name = "redox_users"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
-dependencies = [
- "libredox",
- "thiserror 2.0.21",
 ]
 
 [[package]]

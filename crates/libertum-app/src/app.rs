@@ -1169,6 +1169,8 @@ pub enum Message {
     ImportChapterClipboard,
     ImportChapterPasted(Option<String>),
     SystemTheme(theme::Mode),
+    /// What the desktop itself says when the system gave no light or dark answer (see `sysmode`).
+    FallbackTheme(Option<bool>),
     Canvas(CanvasEvent),
     Doc(DocEvent),
     /// Home screen: select a template, or create a document from one.
@@ -1284,6 +1286,8 @@ pub enum Message {
     CloseBenchmarkReport,
     ShowBenchmarkReport,
     CopyBenchmarkReport,
+    /// Settings > About: show a licence text, or hide it when it is already showing.
+    ShowAbout(crate::about::AboutText),
 }
 
 /// `LIBERTUM_AUTOSCROLL=1`: scroll from page 1 to the last page at a steady speed, then exit
@@ -1640,6 +1644,8 @@ pub struct App {
     /// Where settings are persisted. `None` disables persistence (used by tests).
     settings_path: Option<PathBuf>,
     system_mode: theme::Mode,
+    /// Light or dark as read from the desktop when `system_mode` is `None`.
+    fallback_dark: Option<bool>,
     /// The theme setting, or the `LIBERTUM_THEME` test override.
     theme_preference: ThemePreference,
     /// Window width in logical pixels (anchors the toolbar menus).
@@ -1811,6 +1817,8 @@ pub struct App {
     pending_recovery: Option<(libertum_model::Document, recovery::Meta)>,
     /// The Settings window is over the document.
     settings_open: bool,
+    /// The licence text open in Settings > About.
+    about_text: Option<crate::about::AboutText>,
     /// The AO3 beta reader, while it is open.
     beta: Option<beta_view::BetaState>,
     /// A benchmark in progress (the user's document is set aside meanwhile).
@@ -1921,6 +1929,7 @@ impl App {
             settings,
             settings_path,
             system_mode: theme::Mode::None,
+            fallback_dark: None,
             theme_preference,
             window_width: 1200.0,
             window_height: 680.0,
@@ -2011,6 +2020,7 @@ impl App {
             reveal_caret_pending: false,
             pending_recovery: None,
             settings_open: false,
+            about_text: None,
             beta: None,
             bench: None,
             bench_report: None,
@@ -2274,6 +2284,7 @@ impl App {
         crate::macos_icon::set_dock_icon();
         let mut tasks = vec![
             iced::system::theme().map(Message::SystemTheme),
+            Self::detect_fallback_theme(),
             Self::query_scale_factor(),
         ];
         // Test hook: `LIBERTUM_OPEN=<path>` starts with a file instead of the home screen,
@@ -3096,6 +3107,23 @@ impl App {
             }
             _ => Task::none(),
         }
+    }
+
+    /// Asks the desktop for light or dark on its own thread (it may run `gsettings` or `busctl`).
+    fn detect_fallback_theme() -> Task<Message> {
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("libertum-system-theme".into())
+            .spawn(move || {
+                let _ = tx.send(crate::sysmode::detect());
+            });
+        if spawned.is_err() {
+            return Task::none();
+        }
+        Task::perform(
+            async move { rx.await.ok().flatten() },
+            Message::FallbackTheme,
+        )
     }
 
     fn query_scale_factor() -> Task<Message> {
@@ -6055,7 +6083,7 @@ impl App {
         let system_dark = match self.system_mode {
             theme::Mode::Dark => Some(true),
             theme::Mode::Light => Some(false),
-            theme::Mode::None => None,
+            theme::Mode::None => self.fallback_dark,
         };
         Scheme::resolve(self.theme_preference, system_dark)
     }
@@ -6269,6 +6297,7 @@ impl App {
                 | Message::SpellChecked { .. }
                 | Message::ScaleFactor(_)
                 | Message::SystemTheme(_)
+                | Message::FallbackTheme(_)
                 | Message::WindowResized(_)
                 | Message::WindowFocus(_)
         ) && let Some((field, _)) = self.state.editing.take()
@@ -6563,7 +6592,17 @@ impl App {
                 self.settings_open = true;
                 self.bench_load_saved();
             }
-            Message::CloseSettings => self.settings_open = false,
+            Message::CloseSettings => {
+                self.settings_open = false;
+                self.about_text = None;
+            }
+            Message::ShowAbout(which) => {
+                self.about_text = if self.about_text == Some(which) {
+                    None
+                } else {
+                    Some(which)
+                };
+            }
             Message::RunBenchmark => return self.bench_start(),
             Message::CancelBenchmark => return self.bench_cancel(),
             Message::CloseBenchmarkReport => {
@@ -8034,6 +8073,14 @@ impl App {
                 iced_winit::frame_cap::set_background(
                     !focused && self.bench.is_none() && self.autoscroll.is_none(),
                 );
+                if focused && self.system_mode == theme::Mode::None {
+                    // No live signal from the system: look again, as the user may have switched
+                    // the desktop's theme while Libertum was behind other windows.
+                    let detect = Self::detect_fallback_theme();
+                    self.caret_on = true;
+                    self.caret_activity = Instant::now();
+                    return detect;
+                }
                 if focused {
                     // Back in front: a solid caret that blinks for the usual few seconds.
                     self.caret_on = true;
@@ -8725,7 +8772,14 @@ impl App {
                     self.apply_field(field);
                 }
             }
-            Message::SystemTheme(mode) => self.system_mode = mode,
+            Message::SystemTheme(mode) => {
+                tracing::info!(?mode, "system theme reported");
+                self.system_mode = mode;
+            }
+            Message::FallbackTheme(dark) => {
+                tracing::info!(?dark, "desktop theme read");
+                self.fallback_dark = dark;
+            }
             Message::ScreenshotDue => {
                 return window::oldest()
                     .and_then(window::screenshot)
@@ -10811,6 +10865,19 @@ impl App {
             Some(self.settings.theme),
             Message::SetTheme,
         );
+        // Under "Auto", say what was found, so a desktop Libertum cannot read is not a mystery.
+        let theme: Element<'_, Message> = if self.settings.theme == ThemePreference::System {
+            let found = match (self.system_mode, self.fallback_dark) {
+                (theme::Mode::Dark, _) | (theme::Mode::None, Some(true)) => s::THEME_AUTO_DARK,
+                (theme::Mode::Light, _) | (theme::Mode::None, Some(false)) => s::THEME_AUTO_LIGHT,
+                (theme::Mode::None, None) => s::THEME_AUTO_UNKNOWN,
+            };
+            column![theme, text(found).size(12).color(t.text_secondary)]
+                .spacing(5)
+                .into()
+        } else {
+            theme
+        };
         let format = segmented::select(
             t,
             Look::Raised,
@@ -11303,6 +11370,7 @@ impl App {
                 }
                 developer.into()
             }),
+            labelled(t, s::SETTINGS_ABOUT, self.about_block(t)),
         ]
         .spacing(16)
         .width(Length::Fixed(460.0));
@@ -11338,6 +11406,82 @@ impl App {
                 .center_y(Length::Fill),
         ]
         .into()
+    }
+
+    /// Settings > About: the name, version and licence, and buttons that read the notices.
+    fn about_block(&self, t: Tokens) -> Element<'_, Message> {
+        use crate::about::{self, AboutText};
+        use crate::widgets::controls;
+        let button_for = |which: AboutText| {
+            let open = self.about_text == Some(which);
+            button(text(which.label()).size(13).wrapping(Wrapping::None))
+                .padding([6, 14])
+                .style(move |_, status| {
+                    if open {
+                        button::Style {
+                            background: Some(t.accent.into()),
+                            text_color: t.on_accent,
+                            border: border::rounded(6),
+                            ..button::Style::default()
+                        }
+                    } else {
+                        controls::flat(t, status)
+                    }
+                })
+                .on_press(Message::ShowAbout(which))
+        };
+        let mut about = column![
+            row![
+                text("Libertum")
+                    .size(15)
+                    .font(controls::bold())
+                    .color(t.text),
+                text(format!(
+                    "{} {}",
+                    s::ABOUT_VERSION,
+                    crate::update::current_version()
+                ))
+                .size(12)
+                .color(t.text_secondary),
+            ]
+            .spacing(10)
+            .align_y(Center),
+            controls::caption(t, s::ABOUT_DESCRIPTION),
+            controls::caption(t, format!("{} {}", s::ABOUT_PLATFORM, about::platform())),
+            controls::caption(t, s::ABOUT_LICENCE),
+            controls::caption(t, format!("{} {}", s::ABOUT_WEBSITE, about::WEBSITE)),
+            controls::caption(t, s::ABOUT_LICENCES_HINT),
+            row(AboutText::ALL[..3]
+                .iter()
+                .map(|which| button_for(*which).into()))
+            .spacing(8),
+            row(AboutText::ALL[3..]
+                .iter()
+                .map(|which| button_for(*which).into()))
+            .spacing(8),
+        ]
+        .spacing(6);
+        if let Some(which) = self.about_text {
+            about = about.push(
+                container(
+                    iced::widget::scrollable(
+                        container(text(which.text()).size(11).color(t.text_secondary)).padding(10),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fixed(260.0)),
+                )
+                .style(move |_| container::Style {
+                    background: Some(t.control.into()),
+                    border: iced::Border {
+                        color: t.control_border,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+        about.into()
     }
 
     /// The full names the story itself uses, from the whole document's text. Cached for the
@@ -13170,6 +13314,7 @@ fn beta_allows(message: &Message) -> bool {
             | Message::WindowFocus(_)
             | Message::ScaleFactor(_)
             | Message::SystemTheme(_)
+            | Message::FallbackTheme(_)
             | Message::Copy
             | Message::SelectAll
             | Message::CloseMenu

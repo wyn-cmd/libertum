@@ -12,7 +12,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use directories::ProjectDirs;
 use libertum_model::BlockId;
 use serde::{Deserialize, Serialize};
 use spellbook::Dictionary;
@@ -401,7 +400,7 @@ pub fn suggestions(word: &str, language: Language) -> Vec<String> {
 /// The personal word list, kept beside the recovery snapshots in the data directory.
 #[cfg_attr(test, allow(dead_code))]
 pub fn personal_path() -> Option<PathBuf> {
-    ProjectDirs::from("", "Libertum", "Libertum").map(|dirs| dirs.data_dir().join("dictionary.txt"))
+    crate::appdirs::data_dir().map(|dir| dir.join("dictionary.txt"))
 }
 
 /// Loads the personal word list; a missing file is an empty list.

@@ -14,8 +14,18 @@ pub trait Sink: Send {
 pub type Opener = std::sync::Arc<dyn Fn(u32, u16) -> Result<Box<dyn Sink>, String> + Send + Sync>;
 
 /// The system's own output.
+///
+/// Windows and macOS take mono or stereo here, so a clip with more channels is mixed down to
+/// stereo first (see `downmix`). Linux passes every channel to the sound server.
 pub fn system_opener() -> Opener {
-    std::sync::Arc::new(imp::open)
+    std::sync::Arc::new(|rate, channels| {
+        #[cfg(not(target_os = "linux"))]
+        if channels > 2 {
+            let device = imp::open(rate, 2)?;
+            return Ok(Box::new(crate::downmix::Downmix::new(device, channels)?) as Box<dyn Sink>);
+        }
+        imp::open(rate, channels)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -403,7 +413,15 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+#[path = "output_windows.rs"]
+mod imp;
+
+#[cfg(target_os = "macos")]
+#[path = "output_macos.rs"]
+mod imp;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod imp {
     use super::Sink;
 
@@ -412,7 +430,10 @@ mod imp {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
 mod tests {
     use super::*;
 
