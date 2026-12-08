@@ -17,8 +17,10 @@
 //! Everything the outside world supplies (environment, files, commands) goes through [`Probe`], so
 //! each desktop's logic is tested on every system with a stand-in.
 
+#[cfg(any(test, target_os = "linux"))]
 use std::path::{Path, PathBuf};
 
+#[cfg(any(test, target_os = "linux"))]
 /// What detection may ask the machine.
 pub trait Probe {
     /// An environment variable, if set and not empty.
@@ -44,6 +46,7 @@ pub fn detect() -> Option<bool> {
 
 /// The desktops `XDG_CURRENT_DESKTOP` (a colon-separated list, any case) names, with
 /// `DESKTOP_SESSION` and `KDE_FULL_SESSION` as backups.
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Desktops {
     gnome: bool,
@@ -51,6 +54,7 @@ struct Desktops {
     cutefish: bool,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn desktops(probe: &dyn Probe) -> Desktops {
     let mut names = probe.env("XDG_CURRENT_DESKTOP").unwrap_or_default();
     names.push(':');
@@ -64,6 +68,7 @@ fn desktops(probe: &dyn Probe) -> Desktops {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
 pub fn detect_with(probe: &dyn Probe) -> Option<bool> {
     let found = desktops(probe);
     let config = config_home(probe);
@@ -86,6 +91,7 @@ pub fn detect_with(probe: &dyn Probe) -> Option<bool> {
 }
 
 /// `$XDG_CONFIG_HOME` if it is an absolute path, else `$HOME/.config`.
+#[cfg(any(test, target_os = "linux"))]
 fn config_home(probe: &dyn Probe) -> Option<PathBuf> {
     probe
         .env("XDG_CONFIG_HOME")
@@ -98,11 +104,13 @@ fn config_home(probe: &dyn Probe) -> Option<PathBuf> {
         })
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn gnome(probe: &dyn Probe) -> Option<bool> {
     let ask = |key: &str| probe.run("gsettings", &["get", "org.gnome.desktop.interface", key]);
     gnome_dark(ask("color-scheme").as_deref(), ask("gtk-theme").as_deref())
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn cutefish(probe: &dyn Probe, config: Option<&Path>) -> Option<bool> {
     probe
         .run(
@@ -145,6 +153,7 @@ fn cutefish(probe: &dyn Probe, config: Option<&Path>) -> Option<bool> {
 }
 
 /// `color-scheme` and `gtk-theme` as `gsettings get` prints them (`'prefer-dark'`).
+#[cfg(any(test, target_os = "linux"))]
 fn gnome_dark(color_scheme: Option<&str>, gtk_theme: Option<&str>) -> Option<bool> {
     let unquote = |text: &str| {
         text.trim()
@@ -166,6 +175,7 @@ fn gnome_dark(color_scheme: Option<&str>, gtk_theme: Option<&str>) -> Option<boo
 
 /// A `kdeglobals` file: dark if the window background is darker than middle grey, else if the
 /// scheme's name says dark.
+#[cfg(any(test, target_os = "linux"))]
 fn kdeglobals_dark(text: &str) -> Option<bool> {
     let background =
         ini_value(text, "Colors:Window", "BackgroundNormal").and_then(|v| parse_colour(&v));
@@ -177,6 +187,7 @@ fn kdeglobals_dark(text: &str) -> Option<bool> {
 }
 
 /// `r,g,b` (what KDE writes) or `#rrggbb`.
+#[cfg(any(test, target_os = "linux"))]
 fn parse_colour(value: &str) -> Option<(u8, u8, u8)> {
     let value = value.trim();
     if let Some(hex) = value.strip_prefix('#') {
@@ -196,6 +207,7 @@ fn parse_colour(value: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// The value of `key` in `[section]` of an INI file (QSettings and KConfig style), if any.
+#[cfg(any(test, target_os = "linux"))]
 fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
     let mut inside = false;
     for line in text.lines() {
@@ -215,6 +227,7 @@ fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
     None
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn parse_bool(value: &str) -> Option<bool> {
     match value.trim().to_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -224,12 +237,14 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 /// `busctl get-property` prints `b true`.
+#[cfg(any(test, target_os = "linux"))]
 fn busctl_bool(out: &str) -> Option<bool> {
     let mut words = out.split_whitespace();
     (words.next() == Some("b")).then(|| words.next().and_then(parse_bool))?
 }
 
 /// `gdbus call ... Properties.Get` prints `(<true>,)`.
+#[cfg(any(test, target_os = "linux"))]
 fn gdbus_bool(out: &str) -> Option<bool> {
     let inner: String = out.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     parse_bool(&inner)
