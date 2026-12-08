@@ -456,10 +456,9 @@ mod tests {
         #[cfg(not(windows))]
         let (cfg_home, cfg_file) = ("/cfg", "/cfg/kdeglobals");
         moved.env.insert("XDG_CONFIG_HOME", cfg_home);
-        moved.files.insert(
-            cfg_file,
-            "[Colors:Window]\nBackgroundNormal=250,250,250\n",
-        );
+        moved
+            .files
+            .insert(cfg_file, "[Colors:Window]\nBackgroundNormal=250,250,250\n");
         moved.files.insert(
             "/home/me/.config/kdeglobals",
             "[Colors:Window]\nBackgroundNormal=0,0,0\n",
