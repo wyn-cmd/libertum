@@ -5,7 +5,7 @@ use iced::widget::{
 };
 use iced::{Element, Length, border};
 
-use libertum_model::{ChapterRef, Scope};
+use libertum_model::{ChapterRef, Scope, TimelineSpot};
 
 use super::{App, Message};
 use crate::strings as s;
@@ -38,10 +38,15 @@ pub struct ScopeDraft {
     pub ticked: Vec<bool>,
     /// Also every chapter after the last ticked one.
     pub onward: bool,
+    /// Whether and where the point goes on the timeline.
+    pub placement: PlacementDraft,
 }
 
 impl ScopeDraft {
-    pub fn new(text: String, chapters: Vec<ChapterRef>, current: usize) -> Self {
+    /// `on_timeline` is whether the point starts out on the timeline: it does when it is being
+    /// added from the Timeline view.
+    pub fn new(text: String, chapters: Vec<ChapterRef>, current: usize, on_timeline: bool) -> Self {
+        let placement = PlacementDraft::new(chapters.clone(), on_timeline, false);
         let mut ticked = vec![false; chapters.len()];
         if let Some(flag) = ticked.get_mut(current) {
             *flag = true;
@@ -53,6 +58,7 @@ impl ScopeDraft {
             current,
             ticked,
             onward: false,
+            placement,
         }
     }
 
@@ -143,6 +149,8 @@ impl App {
             ));
         }
 
+        body = body.push(self.placement_section(&draft.placement, None, t));
+
         let cancel = button(text(s::CANCEL).size(13))
             .padding([6, 16])
             .style(move |_, status| flat(t, status))
@@ -202,6 +210,7 @@ pub struct EditDraft {
     pub id: u64,
     pub text: String,
     pub aliases: String,
+    pub placement: PlacementDraft,
 }
 
 impl EditDraft {
@@ -253,6 +262,7 @@ impl App {
                     .font(controls::bold())
                     .color(t.text),
                 column![point, aliases].spacing(8),
+                self.placement_section(&draft.placement, Some(draft.id), t),
                 row![space::horizontal(), cancel, save].spacing(8),
             ]
             .spacing(14),
@@ -279,5 +289,157 @@ impl App {
                 .center_y(Length::Fill),
         ]
         .into()
+    }
+}
+
+/// A choice in a pick list: what it means, and what the writer reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick<T> {
+    pub value: T,
+    label: String,
+}
+
+impl<T> std::fmt::Display for Pick<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+fn pick<T>(value: T, label: impl Into<String>) -> Pick<T> {
+    Pick {
+        value,
+        label: label.into(),
+    }
+}
+
+/// The start of `text`, cut at a word-ish length for a pick list.
+fn shortened(text: &str) -> String {
+    const MAX: usize = 36;
+    if text.chars().count() <= MAX {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(MAX).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// Whether and where a point sits on the timeline, as the writer is choosing it.
+#[derive(Clone, Debug)]
+pub struct PlacementDraft {
+    pub on: bool,
+    /// When it happens, in the writer's words.
+    pub time: String,
+    /// Every chapter of the document, for the label.
+    pub chapters: Vec<ChapterRef>,
+    pub chapter: Option<usize>,
+    pub spot: TimelineSpot,
+    /// Whether the point is on the timeline already, so "keep" means something.
+    pub placed: bool,
+}
+
+impl PlacementDraft {
+    pub fn new(chapters: Vec<ChapterRef>, on: bool, placed: bool) -> Self {
+        Self {
+            on,
+            time: String::new(),
+            chapters,
+            chapter: None,
+            spot: if placed {
+                TimelineSpot::Keep
+            } else {
+                TimelineSpot::End
+            },
+            placed,
+        }
+    }
+
+    /// The chapter label chosen, if any.
+    pub fn chapter_ref(&self) -> Option<ChapterRef> {
+        self.chapter.and_then(|at| self.chapters.get(at)).cloned()
+    }
+}
+
+impl App {
+    /// The Timeline part of both pop-ups: put the point on it, say when, label a chapter, and
+    /// choose where among the points already there. `own` is the point being edited, which
+    /// cannot go after itself.
+    fn placement_section<'a>(
+        &'a self,
+        draft: &'a PlacementDraft,
+        own: Option<u64>,
+        t: Tokens,
+    ) -> Element<'a, Message> {
+        let on = checkbox_row(t, s::PLACE_ON, draft.on, false, Message::ChecklistPlaceOn);
+        let mut section =
+            column![text(s::PLACE_TITLE).size(12).color(t.text_secondary), on].spacing(8);
+        if !draft.on {
+            return section.into();
+        }
+
+        let time = text_input(s::PLACE_TIME_PLACEHOLDER, &draft.time)
+            .on_input(Message::ChecklistPlaceTime)
+            .size(13)
+            .padding(8);
+
+        let mut chapters = vec![pick(None, s::PLACE_NO_CHAPTER)];
+        chapters.extend(
+            draft
+                .chapters
+                .iter()
+                .enumerate()
+                .map(|(at, chapter)| pick(Some(at), shortened(&chapter.title))),
+        );
+        let chosen = chapters
+            .iter()
+            .find(|choice| choice.value == draft.chapter)
+            .cloned();
+
+        let mut spots = Vec::new();
+        if draft.placed {
+            spots.push(pick(TimelineSpot::Keep, s::PLACE_KEEP));
+        }
+        spots.push(pick(TimelineSpot::Start, s::PLACE_START));
+        spots.push(pick(TimelineSpot::End, s::PLACE_END));
+        for item in self.checklist.list.timeline().filter(|i| Some(i.id) != own) {
+            spots.push(pick(
+                TimelineSpot::After(item.id),
+                format!("{} {}", s::PLACE_AFTER, shortened(&item.text)),
+            ));
+        }
+        let at = spots
+            .iter()
+            .find(|choice| choice.value == draft.spot)
+            .cloned();
+
+        let labelled = |label: &'a str, field: Element<'a, Message>| {
+            row![
+                text(label)
+                    .size(12)
+                    .color(t.text_secondary)
+                    .width(Length::Fixed(60.0)),
+                field
+            ]
+            .spacing(8)
+            .align_y(iced::Center)
+        };
+        section = section.push(time);
+        section = section.push(labelled(
+            s::PLACE_CHAPTER_LABEL,
+            controls::popup(
+                t,
+                chapters,
+                chosen,
+                s::PLACE_NO_CHAPTER,
+                |choice: Pick<Option<usize>>| Message::ChecklistPlaceChapter(choice.value),
+            )
+            .into(),
+        ));
+        section = section.push(labelled(
+            s::PLACE_WHERE_LABEL,
+            controls::popup(t, spots, at, s::PLACE_END, |choice: Pick<TimelineSpot>| {
+                Message::ChecklistPlaceSpot(choice.value)
+            })
+            .into(),
+        ));
+        section.into()
     }
 }

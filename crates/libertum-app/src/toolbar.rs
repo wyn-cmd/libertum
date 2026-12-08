@@ -510,6 +510,7 @@ fn entries(menu: Menu, state: &AppState) -> Vec<Entry> {
             )
             .shortcut(shortcuts::label(Shortcut::ToggleSidebar)),
             Entry::item(s::VIEW_FIND, Message::OpenFind).shortcut(shortcuts::label(Shortcut::Find)),
+            Entry::item(s::VIEW_BETA, Message::OpenBeta),
             Entry::item(s::VIEW_SETTINGS, Message::OpenSettings)
                 .shortcut(shortcuts::label(Shortcut::Settings)),
             Entry::item(s::VIEW_NEW, Message::GoHome)
@@ -617,6 +618,7 @@ fn entries(menu: Menu, state: &AppState) -> Vec<Entry> {
                 Entry::item(s::INSERT_LINK, Message::OpenLink),
                 Entry::item(s::INSERT_LINKED_MEDIA, Message::OpenLinkedMedia),
                 Entry::item(s::INSERT_MUSIC, Message::MusicAdd),
+                Entry::item(s::INSERT_QR, Message::OpenQr),
                 Entry::Separator,
                 item(InsertAction::Footnote),
                 item(InsertAction::Endnote),
@@ -812,6 +814,8 @@ pub enum ContextMenuTarget {
     ChecklistPoint {
         id: u64,
     },
+    /// Selected text in the AO3 beta reader.
+    Reader,
 }
 
 /// The right-click menu, anchored at `x`/`y` in window logical pixels.
@@ -830,6 +834,16 @@ pub fn context_layer<'a>(
             ],
             t,
         ),
+        ContextMenuTarget::Reader => {
+            let mut entries: Vec<(&'static str, Message)> = crate::app::beta_highlights()
+                .into_iter()
+                .map(|(label, colour)| (label, Message::BetaHighlight(Some(colour))))
+                .collect();
+            entries.push((s::BETA_HIGHLIGHT_NONE, Message::BetaHighlight(None)));
+            entries.push((s::BETA_CORRECT, Message::BetaCorrectOpen));
+            entries.push((s::CONTEXT_COPY, Message::Copy));
+            compact_panel(entries, t)
+        }
         _ => panel(context_entries(target), t),
     };
     container(panel)
@@ -948,6 +962,7 @@ fn context_entries(target: &ContextMenuTarget) -> Vec<Entry> {
             Entry::Separator,
             Entry::item(s::IMAGE_REMOVE, Message::ImageRemove(*block, *index)),
         ],
+        ContextMenuTarget::Reader => Vec::new(),
         ContextMenuTarget::ChecklistPoint { id } => vec![
             Entry::item(s::CHECKLIST_EDIT, Message::ChecklistEditOpen(*id)),
             Entry::item(s::CHECKLIST_REMOVE, Message::ChecklistRemove(*id)),

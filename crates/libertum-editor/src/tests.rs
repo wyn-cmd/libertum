@@ -3273,3 +3273,87 @@ fn inserting_a_link_with_new_text_is_one_undo_step() {
     assert!(ed.document().content_eq(&before));
     assert!(ed.document().paragraph_at(0).unwrap().links().is_empty());
 }
+
+fn is_qr(ed: &Editor, index: usize) -> bool {
+    ed.document().paragraph_at(index).is_some_and(|p| {
+        p.text().is_empty() && p.images().len() == 1 && p.images()[0].qr_text().is_some()
+    })
+}
+
+fn align_at(ed: &Editor, index: usize) -> libertum_model::Align {
+    let p = ed.document().paragraph_at(index).expect("paragraph");
+    ed.document().styles.resolve_props(&p.props).align
+}
+
+#[test]
+fn a_qr_code_is_its_own_centred_line_with_its_text_kept_and_undo_restores_it() {
+    let mut ed = editor(&["abcd"]);
+    let before = ed.document().clone();
+    ed.set_caret(pos(&ed, 0, 2), false);
+    ed.insert_qr(png(10, 10), 144.0, "https://example.com/x")
+        .expect("insert");
+    assert_eq!(ed.document().paragraph_count(), 3);
+    assert_eq!(text_at(&ed, 0), "ab");
+    assert!(is_qr(&ed, 1));
+    assert_eq!(text_at(&ed, 2), "cd");
+    let image = &ed.document().paragraph_at(1).unwrap().images()[0];
+    assert_eq!(image.qr_text(), Some("https://example.com/x"));
+    assert_eq!(
+        (image.width_pt, image.height_pt),
+        (144.0, 144.0),
+        "it is square"
+    );
+    assert_eq!(image.alt, "QR code: https://example.com/x");
+    assert_eq!(
+        align_at(&ed, 1),
+        libertum_model::Align::Centre,
+        "centred by default"
+    );
+    // The text around it keeps its own alignment.
+    assert_ne!(align_at(&ed, 0), libertum_model::Align::Centre);
+    assert_ne!(align_at(&ed, 2), libertum_model::Align::Centre);
+    ed.undo().unwrap();
+    assert!(ed.document().content_eq(&before));
+}
+
+#[test]
+fn a_qr_code_on_an_empty_line_is_centred_too_and_the_writer_can_change_that() {
+    let mut ed = editor(&[""]);
+    ed.set_caret(pos(&ed, 0, 0), false);
+    ed.insert_qr(png(10, 10), 144.0, "Hello").unwrap();
+    assert!(is_qr(&ed, 0));
+    assert_eq!(align_at(&ed, 0), libertum_model::Align::Centre);
+    assert_eq!(
+        ed.document().paragraph_count(),
+        2,
+        "a line is left to keep typing on"
+    );
+
+    // Selecting it and choosing an alignment is the ordinary paragraph command.
+    ed.set_caret(pos(&ed, 0, 0), false);
+    for align in [libertum_model::Align::Start, libertum_model::Align::End] {
+        ed.format_paragraphs(&libertum_model::ParaFormat {
+            align: Some(align),
+            ..libertum_model::ParaFormat::default()
+        })
+        .unwrap();
+        assert_eq!(align_at(&ed, 0), align);
+        assert!(is_qr(&ed, 0), "still a code");
+    }
+}
+
+#[test]
+fn editing_a_qr_code_replaces_its_text_and_picture_and_undo_brings_them_back() {
+    let mut ed = editor(&[""]);
+    ed.set_caret(pos(&ed, 0, 0), false);
+    ed.insert_qr(png(10, 10), 144.0, "one").unwrap();
+    let block = ed.document().paragraph_at(0).unwrap().id;
+    let before = ed.document().clone();
+    ed.set_qr(block, 0, png(20, 20), "two").unwrap();
+    let image = &ed.document().paragraph_at(0).unwrap().images()[0];
+    assert_eq!(image.qr_text(), Some("two"));
+    assert_eq!(image.alt, "QR code: two");
+    assert_eq!(image.width_pt, 144.0, "its size is kept");
+    ed.undo().unwrap();
+    assert!(ed.document().content_eq(&before));
+}

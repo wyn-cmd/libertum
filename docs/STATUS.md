@@ -2,7 +2,30 @@
 
 Update this file at the end of every unit of work: what changed, what's verified, and what's next. Keep it short and current. History lives in `docs/decisions.md` (newest first) and `docs/spikes.md`.
 
-_Last updated: 2026-12-07 (release 0.7.2: Word 97-2003 import, Auto frame rate, MCP tools and bridge)._
+_Last updated: 2026-12-08 (release 0.8.0: QR codes, AO3 beta reader, checklist timeline)._
+
+## Release 0.8.0 (2026-12-08): QR codes, AO3 beta reader, checklist timeline
+
+- **QR codes:** new `libertum-qr` crate using `qrcodegen`; Insert > QR code has a live preview and
+  puts the code on its own centred line. A code is a `qr:<text>` picture, so DOCX, ODT and the
+  native format keep the text and Format > Edit QR code can change it. HTML and EPUB write the PNG.
+- **QR codes on AO3:** with no service chosen, an export says `[QR Code]`. After the writer
+  acknowledges the notice, Settings can use goQR.me or QR Gen, whose picture address is written
+  into the chapter; Libertum sends nothing itself. `rqrr` is a test-only dependency used to read
+  the codes back.
+- **AO3 beta reader:** View > AO3 beta reader exports each chapter as AO3 takes it and draws it
+  read-only in AO3's own styling, with browser and screen choices, find, select and copy. A
+  right-click on a selection highlights it or corrects the writer's paragraph.
+- **Checklist timeline:** points can be placed in story order with a chapter and a when/where
+  label, crossed off and undone.
+- **Settings from the start screen:** a gear beside "Choose a Template" opens Settings, which
+  gains "Page for new documents" for the next Blank or Book document.
+- **Sidebar and right click:** dragging the inspector edge resizes it and saves the width;
+  right-clicking selected text keeps the selection and opens the menu.
+- Notes: `docs/RELEASE-0.8.0.md`.
+- Verified: fmt, clippy with all features and `-D warnings`, and the full workspace test suite,
+  including QR round trips, the timeline, beta reader, settings and sidebar tests. Not checked:
+  a live AO3 page, work skins, Windows and macOS UI, or audio output on those systems.
 
 ## Release 0.7.2 (2026-12-07): Word 97-2003, Auto, MCP
 

@@ -118,12 +118,32 @@ pub struct ChecklistItem {
     pub done_in: Vec<ChapterRef>,
     /// Where the point appears. A file from before scopes reads as the whole story.
     pub scope: Scope,
+    /// When the point happens in the story, in the writer's own words ("Day 3, evening").
+    /// Only shown on the timeline.
+    pub time: String,
+    /// The chapter the point is labelled with on the timeline. A label only: it does not
+    /// decide where the point sits.
+    pub chapter: Option<ChapterRef>,
+    /// Crossed off on the timeline. Only decides anything for a point that appears in none of
+    /// the story's chapters (see [`ChecklistItem::has_happened`]): otherwise the chapter ticks do.
+    pub happened: bool,
 }
 
 impl ChecklistItem {
     /// Whether the item is ticked in `chapter`.
     pub fn is_done_in(&self, chapter: &ChapterRef) -> bool {
         refers_to(&self.done_in, chapter)
+    }
+
+    /// Whether the point has happened in the story. That is when it is ticked in every one of
+    /// `chapters` it appears in, so a point ticked in one chapter but still open in another has
+    /// not happened yet. A point that appears in none of them falls back to `happened`.
+    pub fn has_happened(&self, chapters: &[ChapterRef]) -> bool {
+        let mut applicable = chapters.iter().filter(|c| self.applies_to(c)).peekable();
+        if applicable.peek().is_none() {
+            return self.happened;
+        }
+        applicable.all(|chapter| self.is_done_in(chapter))
     }
 
     /// Whether the item appears in `chapter`.
@@ -146,6 +166,21 @@ impl ChecklistItem {
 pub struct Checklist {
     items: Vec<ChecklistItem>,
     next_id: u64,
+    /// The ids of the points on the timeline, in story order. A point not listed is unplaced.
+    timeline: Vec<u64>,
+}
+
+/// Where a point goes on the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineSpot {
+    /// Before every other point.
+    Start,
+    /// After every other point.
+    End,
+    /// Straight after this point. A point that is not on the timeline means the end.
+    After(u64),
+    /// Where it already is, or the end when it is not on the timeline yet.
+    Keep,
 }
 
 impl Checklist {
@@ -193,6 +228,78 @@ impl Checklist {
 
     pub fn remove(&mut self, id: u64) {
         self.items.retain(|item| item.id != id);
+        self.timeline.retain(|placed| *placed != id);
+    }
+
+    /// The points on the timeline, in story order.
+    pub fn timeline(&self) -> impl Iterator<Item = &ChecklistItem> {
+        self.timeline.iter().filter_map(|id| self.get(*id))
+    }
+
+    /// The points not on the timeline, in the order they were made.
+    pub fn unplaced(&self) -> impl Iterator<Item = &ChecklistItem> {
+        self.items
+            .iter()
+            .filter(|item| !self.timeline.contains(&item.id))
+    }
+
+    pub fn is_placed(&self, id: u64) -> bool {
+        self.timeline.contains(&id) && self.get(id).is_some()
+    }
+
+    /// Puts the point on the timeline at `spot`, moving it if it is already there.
+    pub fn place(&mut self, id: u64, spot: TimelineSpot) {
+        if self.get(id).is_none() {
+            return;
+        }
+        let was = self.timeline.iter().position(|placed| *placed == id);
+        if spot == TimelineSpot::Keep && was.is_some() {
+            return;
+        }
+        self.timeline.retain(|placed| *placed != id);
+        let at = match spot {
+            TimelineSpot::Start => 0,
+            TimelineSpot::End | TimelineSpot::Keep => self.timeline.len(),
+            TimelineSpot::After(other) => self
+                .timeline
+                .iter()
+                .position(|placed| *placed == other)
+                .map_or(self.timeline.len(), |at| at + 1),
+        };
+        self.timeline.insert(at, id);
+    }
+
+    /// Takes the point off the timeline. It stays on the checklist.
+    pub fn unplace(&mut self, id: u64) {
+        self.timeline.retain(|placed| *placed != id);
+    }
+
+    /// Sets the story time and chapter label the timeline shows for the point.
+    pub fn set_when(&mut self, id: u64, time: &str, chapter: Option<ChapterRef>) {
+        if let Some(item) = self.item_mut(id) {
+            item.time = time.trim().to_owned();
+            item.chapter = chapter;
+        }
+    }
+
+    /// Crosses a point off the timeline, or undoes it: it is ticked (or unticked) in every one of
+    /// `chapters` it appears in, so it is done (or open) across the whole story.
+    pub fn set_happened(&mut self, id: u64, chapters: &[ChapterRef], happened: bool) {
+        if let Some(item) = self.item_mut(id) {
+            item.happened = happened;
+            let applicable: Vec<&ChapterRef> =
+                chapters.iter().filter(|c| item.applies_to(c)).collect();
+            for chapter in applicable {
+                item.set_done(chapter, happened);
+            }
+        }
+    }
+
+    /// The first point on the timeline that has not happened yet.
+    pub fn next_on_timeline(&self, chapters: &[ChapterRef]) -> Option<u64> {
+        self.timeline()
+            .find(|item| !item.has_happened(chapters))
+            .map(|item| item.id)
     }
 
     pub fn set_text(&mut self, id: u64, text: String) {
@@ -227,6 +334,9 @@ pub enum ChecklistOrder {
     LeastCovered,
     /// The chapter uses the item's words most: probably what is being written now.
     MostRelevant,
+    /// The points that have a place in the story, in story order. Ranking is not used for it:
+    /// [`Checklist::timeline`] gives the order.
+    Timeline,
 }
 
 /// How often each word stem occurs in one chapter.
@@ -408,7 +518,7 @@ pub fn rank(
                 (Some(x), Some(y)) => {
                     let by_coverage = x.total_cmp(&y);
                     match order {
-                        ChecklistOrder::LeastCovered => by_coverage,
+                        ChecklistOrder::LeastCovered | ChecklistOrder::Timeline => by_coverage,
                         ChecklistOrder::MostRelevant => by_coverage.reverse(),
                     }
                 }
@@ -835,5 +945,152 @@ mod tests {
         let json = serde_json::to_string(&list).unwrap();
         assert_eq!(serde_json::from_str::<Checklist>(&json).unwrap(), list);
         assert!(serde_json::from_str::<Checklist>("{}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_timeline_keeps_the_order_points_are_placed_in() {
+        let mut list = Checklist::default();
+        let a = list.add("a").unwrap();
+        let b = list.add("b").unwrap();
+        let c = list.add("c").unwrap();
+        let d = list.add("d").unwrap();
+        list.place(a, TimelineSpot::End);
+        list.place(b, TimelineSpot::End);
+        list.place(c, TimelineSpot::Start);
+        list.place(d, TimelineSpot::After(c));
+        let ids = |list: &Checklist| list.timeline().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(&list), vec![c, d, a, b]);
+
+        // Moving a placed point, and keeping one where it is.
+        list.place(a, TimelineSpot::After(c));
+        assert_eq!(ids(&list), vec![c, a, d, b]);
+        list.place(a, TimelineSpot::Keep);
+        assert_eq!(ids(&list), vec![c, a, d, b]);
+        // After itself or an unknown point falls back to the end.
+        list.place(c, TimelineSpot::After(99));
+        assert_eq!(ids(&list), vec![a, d, b, c]);
+        assert_eq!(list.unplaced().count(), 0);
+    }
+
+    #[test]
+    fn a_removed_or_unplaced_point_leaves_the_timeline() {
+        let mut list = Checklist::default();
+        let a = list.add("a").unwrap();
+        let b = list.add("b").unwrap();
+        list.place(a, TimelineSpot::End);
+        list.place(b, TimelineSpot::End);
+        list.unplace(a);
+        assert_eq!(list.unplaced().map(|i| i.id).collect::<Vec<_>>(), vec![a]);
+        list.remove(b);
+        assert_eq!(list.timeline().count(), 0);
+        assert!(!list.is_placed(b));
+        // A keep-spot on an unplaced point puts it at the end.
+        list.place(a, TimelineSpot::Keep);
+        assert!(list.is_placed(a));
+    }
+
+    #[test]
+    fn crossing_off_moves_the_next_point_down_and_undo_brings_it_back() {
+        let mut list = Checklist::default();
+        let chapters = [ChapterRef::new(0, "One"), ChapterRef::new(1, "Two")];
+        let ids: Vec<u64> = ["a", "b", "c"]
+            .iter()
+            .map(|t| list.add(t).unwrap())
+            .collect();
+        for id in &ids {
+            list.place(*id, TimelineSpot::End);
+        }
+        assert_eq!(list.next_on_timeline(&chapters), Some(ids[0]));
+        list.set_happened(ids[0], &chapters, true);
+        list.set_happened(ids[1], &chapters, true);
+        assert_eq!(list.next_on_timeline(&chapters), Some(ids[2]));
+        // Undoing an earlier point makes it the next one again.
+        list.set_happened(ids[0], &chapters, false);
+        assert_eq!(list.next_on_timeline(&chapters), Some(ids[0]));
+        list.set_happened(ids[0], &chapters, true);
+        list.set_happened(ids[2], &chapters, true);
+        assert_eq!(list.next_on_timeline(&chapters), None);
+    }
+
+    #[test]
+    fn crossing_off_on_the_timeline_ticks_every_chapter_it_appears_in() {
+        let mut list = Checklist::default();
+        let one = ChapterRef::new(0, "One");
+        let two = ChapterRef::new(1, "Two");
+        let three = ChapterRef::new(2, "Three");
+        let chapters = [one.clone(), two.clone(), three.clone()];
+        let everywhere = list.add("everywhere").unwrap();
+        let only_two = list
+            .add_scoped("only two", Scope::only(two.clone()))
+            .unwrap();
+        list.set_happened(everywhere, &chapters, true);
+        list.set_happened(only_two, &chapters, true);
+        let item = list.get(everywhere).unwrap();
+        assert!(chapters.iter().all(|c| item.is_done_in(c)));
+        // A point for chapter Two is not ticked anywhere else.
+        let item = list.get(only_two).unwrap();
+        assert!(item.is_done_in(&two) && !item.is_done_in(&one) && !item.is_done_in(&three));
+        assert!(item.has_happened(&chapters));
+        // Undoing clears them again.
+        list.set_happened(everywhere, &chapters, false);
+        let item = list.get(everywhere).unwrap();
+        assert!(chapters.iter().all(|c| !item.is_done_in(c)));
+        assert!(!item.has_happened(&chapters));
+    }
+
+    #[test]
+    fn a_point_has_happened_only_when_every_chapter_it_appears_in_is_ticked() {
+        let mut list = Checklist::default();
+        let one = ChapterRef::new(0, "One");
+        let two = ChapterRef::new(1, "Two");
+        let chapters = [one.clone(), two.clone()];
+        let id = list.add("the storm").unwrap();
+        list.place(id, TimelineSpot::End);
+
+        // Ticked in one chapter, still open in the other: it stays on the timeline.
+        list.set_done(id, &one, true);
+        assert!(!list.get(id).unwrap().has_happened(&chapters));
+        assert_eq!(list.next_on_timeline(&chapters), Some(id));
+        // Ticked in both: the timeline crosses it out by itself.
+        list.set_done(id, &two, true);
+        assert!(list.get(id).unwrap().has_happened(&chapters));
+        assert_eq!(list.next_on_timeline(&chapters), None);
+        // Unticking one chapter opens it again.
+        list.set_done(id, &two, false);
+        assert!(!list.get(id).unwrap().has_happened(&chapters));
+
+        // A new chapter the point appears in also opens it again.
+        list.set_done(id, &two, true);
+        let more = [one, two, ChapterRef::new(2, "Three")];
+        assert!(!list.get(id).unwrap().has_happened(&more));
+
+        // Only for chapter One: ticking One is enough.
+        let solo = list
+            .add_scoped("only one", Scope::only(ChapterRef::new(0, "One")))
+            .unwrap();
+        list.set_done(solo, &more[0], true);
+        assert!(list.get(solo).unwrap().has_happened(&more));
+        // With no chapters to look at it falls back to the crossed-off flag.
+        let loose = list.add("loose").unwrap();
+        assert!(!list.get(loose).unwrap().has_happened(&[]));
+        list.set_happened(loose, &[], true);
+        assert!(list.get(loose).unwrap().has_happened(&[]));
+    }
+
+    #[test]
+    fn the_timeline_survives_a_round_trip_and_an_old_file_has_none() {
+        let mut list = Checklist::default();
+        let a = list.add("a").unwrap();
+        list.place(a, TimelineSpot::End);
+        list.set_when(a, "  Day 3, evening ", Some(ChapterRef::new(1, "Two")));
+        list.set_happened(a, &[], true);
+        let json = serde_json::to_string(&list).unwrap();
+        let read: Checklist = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, list);
+        assert_eq!(read.get(a).unwrap().time, "Day 3, evening");
+        let old = r#"{"items":[{"id":0,"text":"x"}],"next_id":1}"#;
+        let read: Checklist = serde_json::from_str(old).unwrap();
+        assert_eq!(read.timeline().count(), 0);
+        assert_eq!(read.unplaced().count(), 1);
     }
 }

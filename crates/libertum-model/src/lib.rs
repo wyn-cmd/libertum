@@ -31,7 +31,7 @@ pub use characters::{
 };
 pub use checklist::{
     ChapterProfile, ChapterRef, Checklist, ChecklistItem, ChecklistOrder, Ranked, Scope, Score,
-    rank, score,
+    TimelineSpot, rank, score,
 };
 pub use document::{
     BlockList, ChangeSet, DEFAULT_COLUMN_GUTTER_PT, DEFAULT_HEADER_FOOTER_DISTANCE_PT, Document,

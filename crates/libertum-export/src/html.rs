@@ -20,7 +20,7 @@ use crate::{Chapter, chapter_blocks};
 
 /// The tags this export emits, kept in one place so a future AO3 whitelist change has one
 /// place to look.
-pub const AO3_WHITELIST: &str = "p, h1-h6, em, strong, u, s, sup, sub, blockquote, ul, ol, li, table, tbody, tr, td, br, hr, img, video, a";
+pub const AO3_WHITELIST: &str = "p, h1-h6, em, strong, u, s, sup, sub, blockquote, ul, ol, li, table, tbody, tr, td, br, hr, img, video, a, div, pre";
 
 /// An image copied beside an EPUB chapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +41,51 @@ pub struct ChapterHtml {
 /// The AO3 fragment for one chapter: its body only, with the chapter heading left out (AO3
 /// has a separate title field). Pastes into AO3's HTML editor as-is.
 pub fn ao3_fragment(document: &Document, chapter: &Chapter) -> String {
-    render(document, chapter, None, true).body
+    render(document, chapter, None, true, QrOutput::default()).body
+}
+
+/// [`ao3_fragment`] with QR codes written as a picture from `service`, when there is one.
+///
+/// The caller passes a service **only after the writer chose and acknowledged it**: its
+/// address, with the text of each code in it, is written into the fragment, and it is the
+/// only service address this ever writes. `None` keeps the codes as text blocks.
+pub fn ao3_fragment_with(
+    document: &Document,
+    chapter: &Chapter,
+    service: Option<libertum_qr::Service>,
+) -> String {
+    let qr = service.map_or(QrOutput::default(), QrOutput::Picture);
+    render(document, chapter, None, true, qr).body
+}
+
+/// What an AO3 fragment holds where a QR code is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QrOutput<'a> {
+    /// A picture from the web service the writer chose and acknowledged.
+    Picture(libertum_qr::Service),
+    /// Text instead: AO3 cannot host a picture, so without a service there is no code.
+    /// `link` makes the text a link to that address (the beta reader uses it).
+    Placeholder {
+        text: &'a str,
+        link: Option<&'a str>,
+    },
+}
+
+/// What an exported chapter says where a QR code would be when no service is chosen.
+pub const QR_PLACEHOLDER: &str = "[QR Code]";
+
+impl Default for QrOutput<'_> {
+    fn default() -> Self {
+        QrOutput::Placeholder {
+            text: QR_PLACEHOLDER,
+            link: None,
+        }
+    }
+}
+
+/// [`ao3_fragment`] with the QR codes written as `qr` says.
+pub fn ao3_fragment_qr(document: &Document, chapter: &Chapter, qr: QrOutput<'_>) -> String {
+    render(document, chapter, None, true, qr).body
 }
 
 /// The words in the chapter text the AO3 fragment carries: the same blocks, so the chapter's
@@ -64,14 +108,15 @@ pub fn chapter_html(
     chapter: &Chapter,
     image_prefix: Option<&str>,
 ) -> ChapterHtml {
-    render(document, chapter, image_prefix, false)
+    render(document, chapter, image_prefix, false, QrOutput::default())
 }
 
-fn render(
+fn render<'a>(
     document: &Document,
     chapter: &Chapter,
     image_prefix: Option<&str>,
     align_attr: bool,
+    qr: QrOutput<'a>,
 ) -> ChapterHtml {
     let blocks = chapter_blocks(document, chapter);
     // The chapter's own heading is its title: AO3 shows the title separately and EPUB
@@ -81,6 +126,8 @@ fn render(
         document,
         image_prefix,
         align_attr,
+        qr,
+        skip_qr: false,
         images: Vec::new(),
         image_names: HashMap::new(),
     };
@@ -143,6 +190,10 @@ struct Renderer<'a> {
     image_prefix: Option<&'a str>,
     /// Write `align="..."` on paragraphs and headings (AO3 only).
     align_attr: bool,
+    /// Leave QR codes out of the paragraph being written: the caller puts them after it.
+    skip_qr: bool,
+    /// What an AO3 fragment holds where a QR code is.
+    qr: QrOutput<'a>,
     images: Vec<ImageAsset>,
     image_names: HashMap<u64, String>,
 }
@@ -231,10 +282,34 @@ impl Renderer<'_> {
                         let inner = self.paragraph_inner(p);
                         out.push_str(&inner);
                         out.push_str(&format!("</h{tag}>\n"));
+                    } else if self.align_attr && p.images().iter().any(|i| i.qr_text().is_some()) {
+                        // QR codes are blocks of text, which cannot sit inside a paragraph:
+                        // what else the line holds is a paragraph first, then each code.
+                        self.skip_qr = true;
+                        let inner = self.paragraph_inner(p);
+                        self.skip_qr = false;
+                        if !inner.trim().is_empty() {
+                            out.push_str(&self.open("p", p));
+                            out.push_str(&inner);
+                            out.push_str("</p>\n");
+                        }
+                        let align = self.block_align(p);
+                        for image in p.images() {
+                            if let Some(text) = image.qr_text() {
+                                self.qr_block(text, align, out);
+                            }
+                        }
                     } else if p.text().is_empty() && p.images().is_empty() {
                         out.push_str("<p><br /></p>\n");
                     } else {
-                        out.push_str(&self.open("p", p));
+                        // Plain HTML and EPUB have no `align` attribute to lean on, so a line
+                        // holding a QR code carries its alignment (centred by default) as style.
+                        match self.block_align_of_qr(p) {
+                            Some(value) => {
+                                out.push_str(&format!("<p style=\"text-align:{value}\">"));
+                            }
+                            None => out.push_str(&self.open("p", p)),
+                        }
                         let inner = self.paragraph_inner(p);
                         out.push_str(&inner);
                         out.push_str("</p>\n");
@@ -379,7 +454,72 @@ impl Renderer<'_> {
         }
     }
 
+    /// The `align` value for a block of QR text: centre for a justified paragraph (a code is
+    /// never justified), nothing for the default left.
+    fn block_align(&self, p: &Paragraph) -> Option<&'static str> {
+        match self.document.styles.resolve_props(&p.props).align {
+            libertum_model::Align::Justify | libertum_model::Align::Centre => Some("center"),
+            libertum_model::Align::End => Some("right"),
+            libertum_model::Align::Start => None,
+        }
+    }
+
+    /// The alignment a paragraph holding a QR code is written with outside AO3, or `None` for
+    /// a paragraph without one (and for left alignment, the default).
+    fn block_align_of_qr(&self, p: &Paragraph) -> Option<&'static str> {
+        if self.align_attr || !p.images().iter().any(|i| i.qr_text().is_some()) {
+            return None;
+        }
+        self.block_align(p)
+    }
+
+    /// A QR code in its own block: a `div` that carries its alignment.
+    fn qr_block(&self, text: &str, align: Option<&str>, out: &mut String) {
+        let block = self.qr_markup(text);
+        match align {
+            Some(value) => out.push_str(&format!("<div align=\"{value}\">{block}</div>\n")),
+            None => out.push_str(&format!("<div>{block}</div>\n")),
+        }
+    }
+
+    /// A QR code as AO3 takes it: a picture from the chosen web service, else the text block.
+    fn qr_markup(&self, text: &str) -> String {
+        match self.qr {
+            QrOutput::Picture(service) => {
+                if let Some(url) = service.url(text)
+                    && let Ok(px) = libertum_qr::Service::pixels(text)
+                {
+                    return format!(
+                        "<img src=\"{}\" alt=\"{}\" width=\"{px}\" height=\"{px}\">",
+                        escape_attr(&url),
+                        escape_attr(&format!("QR code: {text}")),
+                    );
+                }
+                // Text the service cannot take (too long): the same note as no service.
+                QR_PLACEHOLDER.to_string()
+            }
+            QrOutput::Placeholder { text, link } => {
+                let mut label = String::new();
+                escape_into(text, &mut label);
+                match link {
+                    Some(link) => format!("<a href=\"{}\">{label}</a>", escape_attr(link)),
+                    None => label,
+                }
+            }
+        }
+    }
+
     fn image(&mut self, image: &libertum_model::InlineImage, out: &mut String) {
+        // A code in a paragraph is written after it as its own block (`skip_qr`); this is
+        // for one in a list item or a table cell, where it has to go where the code is.
+        if self.align_attr
+            && let Some(text) = image.qr_text()
+        {
+            if !self.skip_qr {
+                out.push_str(&self.qr_markup(text));
+            }
+            return;
+        }
         // A linked video is always a link to it; a linked picture points at its address in
         // an AO3 chapter, which cannot host files (an EPUB keeps the preview it holds).
         if let Some(link) = image.link()
@@ -553,6 +693,12 @@ fn escape_into(text: &str, out: &mut String) {
 }
 
 /// Escapes a value for a double-quoted HTML attribute.
+fn escape_attr(text: &str) -> String {
+    let mut out = String::new();
+    escape_attr_into(text, &mut out);
+    out
+}
+
 fn escape_attr_into(text: &str, out: &mut String) {
     for ch in text.chars() {
         match ch {

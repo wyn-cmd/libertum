@@ -1,0 +1,19 @@
+[package]
+name = "libertum-qr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "QR codes for Libertum: the module matrix, a PNG for documents and a text block for AO3."
+
+[dependencies]
+# Nayuki's QR Code generator, ported to Rust (MIT, no dependencies, no unsafe code).
+qrcodegen = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Reads a QR code back out of a picture, so the tests check that what is generated scans
+# (MIT OR Apache-2.0, with ISC for one of its own dependencies). Tests only: it is not part of the app.
+rqrr = "0.11"

@@ -7,8 +7,12 @@ license.workspace = true
 
 [dependencies]
 libertum-model = { workspace = true }
+libertum-qr = { workspace = true }
 zip = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+libertum-qr = { workspace = true }
 

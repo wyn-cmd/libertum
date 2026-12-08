@@ -2227,3 +2227,38 @@ fn hyperlinks_round_trip_as_word_hyperlinks_and_the_link_look_stays_off_the_text
         paragraph.links()
     );
 }
+
+#[test]
+fn a_qr_code_is_a_picture_in_word_and_keeps_its_text_in_the_picture_name() {
+    let png = sample_png(40, 40).expect("png");
+    let text = "https://example.com/a?b=1&c=<2> \"q\"";
+    let mut paragraph = Paragraph::new(BlockId(1), "");
+    paragraph.props.format.align = Some(libertum_model::Align::Centre);
+    let mut image = InlineImage::fitted(0, png.clone(), 144.0);
+    image.name = InlineImage::qr_name(text);
+    image.alt = format!("QR code: {text}");
+    paragraph.set_images(vec![image]);
+    let doc = Document::from_blocks(vec![Block::Paragraph(paragraph)]);
+
+    let bytes = Docx::new(doc).to_bytes().expect("write");
+    let media: Vec<String> = zip_names(&bytes)
+        .into_iter()
+        .filter(|name| name.starts_with("word/media/"))
+        .collect();
+    assert_eq!(media.len(), 1);
+    assert!(media[0].ends_with(".png"), "a PNG picture: {media:?}");
+
+    let back = Docx::parse(&bytes).expect("read");
+    let read = back.document().paragraph_at(0).expect("p0");
+    assert_eq!(read.images().len(), 1);
+    assert_eq!(read.images()[0].media.bytes(), png.bytes());
+    assert_eq!(
+        read.images()[0].qr_text(),
+        Some(text),
+        "it is still a code when reopened"
+    );
+    assert_eq!(
+        back.document().styles.resolve_props(&read.props).align,
+        libertum_model::Align::Centre
+    );
+}

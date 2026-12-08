@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use libertum_model::{
-    Block, BlockId, ChangeSet, CrossRef, CrossRefKind, DateTimeField, DateTimeFormat,
+    Align, Block, BlockId, ChangeSet, CrossRef, CrossRefKind, DateTimeField, DateTimeFormat,
     DateTimeSource, EditKind, InlineImage, Link, MAX_IMAGE_PT, MIN_IMAGE_PT, Media, MediaLink,
     Operation, Paragraph, Ruby, Run, Table, TableCell, TableStyle,
 };
@@ -200,6 +200,56 @@ impl Editor {
         link: &MediaLink,
         title: &str,
     ) -> Result<ChangeSet, EditorError> {
+        let mut image = InlineImage::fitted(0, media, width_pt);
+        image.width_pt = width_pt;
+        image.height_pt = height_pt;
+        image.name = link.name();
+        image.alt = title.to_owned();
+        image.clamp_size();
+        self.insert_image_line(image, None)
+    }
+
+    /// Inserts a QR code for `text` on its own line at the caret, centred. `media` is its
+    /// picture and `width_pt` the side it is shown at (it is square). The text goes in the
+    /// picture's name, so the code can be edited again and AO3 gets it as text.
+    pub fn insert_qr(
+        &mut self,
+        media: Arc<Media>,
+        width_pt: f32,
+        text: &str,
+    ) -> Result<ChangeSet, EditorError> {
+        let mut image = InlineImage::fitted(0, media, width_pt);
+        image.width_pt = width_pt;
+        image.height_pt = width_pt;
+        image.name = InlineImage::qr_name(text);
+        image.alt = format!("QR code: {text}");
+        image.clamp_size();
+        self.insert_image_line(image, Some(Align::Centre))
+    }
+
+    /// Gives QR code `index` of `block` new text and the picture that shows it.
+    pub fn set_qr(
+        &mut self,
+        block: BlockId,
+        index: usize,
+        media: Arc<Media>,
+        text: &str,
+    ) -> Result<ChangeSet, EditorError> {
+        self.edit_image(block, index, |image| {
+            image.media = media;
+            image.name = InlineImage::qr_name(text);
+            image.alt = format!("QR code: {text}");
+        })
+    }
+
+    /// Puts `image` on a line of its own at the caret: the paragraph is split there when the
+    /// caret is inside text, the picture goes between the halves, and the caret lands on the
+    /// line after it. `align` is the picture's paragraph alignment when given.
+    fn insert_image_line(
+        &mut self,
+        image: InlineImage,
+        align: Option<Align>,
+    ) -> Result<ChangeSet, EditorError> {
         self.guard_caret()?;
         let caret = self.clamp(self.selection.head);
         let Some(paragraph) = self.doc.paragraph(caret.block) else {
@@ -208,14 +258,9 @@ impl Editor {
         if paragraph.props.toc_target.is_some() {
             return Err(EditorError::ReadOnly);
         }
-        let mut image = InlineImage::fitted(0, media, width_pt);
-        image.width_pt = width_pt;
-        image.height_pt = height_pt;
-        image.name = link.name();
-        image.alt = title.to_owned();
-        image.clamp_size();
 
         let text_len = paragraph.text().len();
+        let own_props = paragraph.props;
         let in_table = self.doc.index_of(caret.block).is_none();
         let mut b = EditBuilder::default();
         // Where the player's own paragraph goes.
@@ -242,6 +287,17 @@ impl Editor {
                     images,
                 },
             )?;
+            if let Some(align) = align {
+                let mut props = own_props;
+                props.format.align = Some(align);
+                b.apply(
+                    &mut self.doc,
+                    Operation::SetParaProps {
+                        block: caret.block,
+                        props,
+                    },
+                )?;
+            }
             let index = self.doc.index_of(caret.block).unwrap_or(0);
             let next = self.following_paragraph(&mut b, index)?;
             self.commit(&mut b, EditKind::Other, Instant::now())?;
@@ -271,6 +327,9 @@ impl Editor {
         let id = self.doc.alloc_id();
         let mut line = Paragraph::new(id, "");
         line.set_images(vec![image]);
+        if let Some(align) = align {
+            line.props.format.align = Some(align);
+        }
         b.apply(
             &mut self.doc,
             Operation::InsertBlock {

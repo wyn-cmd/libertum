@@ -22,6 +22,37 @@ pub const TEMPLATE_OPEN_FAILED: &str = "Could not open the template.";
 pub const TEMPLATE_REMOVE_FAILED: &str = "Could not remove the template.";
 pub const TEMPLATE_UNSUPPORTED: &str =
     "Only ODT, DOCX and Libertum (.lbtd) documents can be templates.";
+// AO3 beta reader.
+pub const VIEW_BETA: &str = "AO3 beta reader";
+pub const BETA_TITLE: &str = "AO3 beta reader";
+pub const BETA_CLOSE: &str = "Back to editing";
+pub const BETA_SETTINGS_TITLE: &str = "Beta reader settings";
+pub const BETA_BROWSER: &str = "Browser";
+pub const BETA_WIDTH: &str = "Screen";
+pub const BETA_FIREFOX: &str = "Firefox";
+pub const BETA_CHROME: &str = "Chrome";
+pub const BETA_SAFARI: &str = "Safari / WebKit";
+pub const BETA_WIDTH_DESKTOP: &str = "Computer";
+pub const BETA_WIDTH_TABLET: &str = "Tablet";
+pub const BETA_WIDTH_PHONE: &str = "Phone";
+pub const BETA_KNOWN_ISSUES: &str = "Known problems in this browser";
+pub const BETA_NO_ISSUES: &str = "None known.";
+pub const BETA_FONTS_HINT: &str = "Text uses AO3's own font list (Lucida Grande, Lucida Sans Unicode, Verdana, Helvetica), then this browser's usual default. It falls back to what is installed here, so another computer may differ.";
+pub const BETA_ISSUE_PRE: &str = "AO3 sets a text block (<pre>) in its normal proportional font and wraps long lines, so a QR code made of block characters lines up only as well as the reader's fonts and screen width allow.";
+pub const BETA_QR_UNAVAILABLE: &str = "[QR Code unavailable on AO3 without a provider]";
+pub const BETA_SELECTION_HINT: &str =
+    "Select text, then right-click it to highlight or correct it.";
+pub const BETA_HIGHLIGHT_YELLOW: &str = "Highlight yellow";
+pub const BETA_HIGHLIGHT_GREEN: &str = "Highlight green";
+pub const BETA_HIGHLIGHT_PINK: &str = "Highlight pink";
+pub const BETA_HIGHLIGHT_BLUE: &str = "Highlight blue";
+pub const BETA_HIGHLIGHT_NONE: &str = "Remove highlight";
+pub const BETA_CORRECT: &str = "Correct…";
+pub const BETA_CORRECT_TITLE: &str = "Correct the selected text";
+pub const BETA_CORRECT_PLACEHOLDER: &str = "Replace it with…";
+pub const BETA_CORRECT_APPLY: &str = "Correct";
+pub const BETA_NOT_FOUND: &str = "That text could not be matched to your document (AO3 may have changed it). Select words inside one ordinary paragraph.";
+pub const BETA_ONE_PARAGRAPH: &str = "Select text within one paragraph.";
 pub const HOME_OPEN: &str = "Open…";
 pub const TEMPLATE_BLANK: &str = "Blank";
 pub const TEMPLATE_BLANK_DESC: &str = "An empty page.";
@@ -174,7 +205,8 @@ pub const IMPORT_SITE_PRIVATE: &str = "That address points at this computer or a
 pub const IMPORT_SITE_HAVE: &str = "That site is already in the list.";
 pub const FOOTNOTES_EMPTY: &str = "No footnotes yet. Use Insert > Footnote.";
 pub const ENDNOTES_EMPTY: &str = "No endnotes yet. Use Insert > Endnote.";
-pub const CHECKLIST_EMPTY: &str = "No points yet. Add the beats this story has to hit, for example \"Show Mara's fear of water\".";
+pub const CHECKLIST_EMPTY: &str =
+    "No points yet. Add the beats this story has to hit, e.g. \"Show Mara's fear of water\".";
 pub const CHECKLIST_ADD_PLACEHOLDER: &str = "Add a point to cover";
 pub const CHECKLIST_ADD: &str = "Add";
 pub const CHECKLIST_ADD_POINT: &str = "Add point";
@@ -199,6 +231,21 @@ pub const CHECKLIST_ALIASES_PLACEHOLDER: &str = "Other words for it (thief, thef
 pub const CHECKLIST_NO_KEYWORDS: &str = "No keywords to look for";
 pub const CHECKLIST_COVERAGE: &str = "covered";
 pub const CHECKLIST_MENTIONS: &str = "mentions";
+pub const CHECKLIST_ORDER_TIMELINE: &str = "Timeline";
+pub const TIMELINE_EMPTY: &str = "Nothing on the timeline yet. Add a point and choose \"Put on the timeline\" to give it a place in the story.";
+pub const TIMELINE_UNPLACED: &str = "Not on the timeline";
+pub const TIMELINE_PLACE: &str = "Place";
+pub const TIMELINE_ALL_DONE: &str = "Every event on the timeline has happened.";
+pub const PLACE_TITLE: &str = "Timeline";
+pub const PLACE_ON: &str = "Put on the timeline";
+pub const PLACE_TIME_PLACEHOLDER: &str = "When it happens (Day 3, evening)";
+pub const PLACE_NO_CHAPTER: &str = "No chapter";
+pub const PLACE_CHAPTER_LABEL: &str = "Chapter";
+pub const PLACE_WHERE_LABEL: &str = "Where";
+pub const PLACE_KEEP: &str = "Keep current position";
+pub const PLACE_START: &str = "At the start";
+pub const PLACE_END: &str = "At the end";
+pub const PLACE_AFTER: &str = "After";
 pub const PANE_BOOKMARKS: &str = "Bookmarks";
 pub const BOOKMARKS_EMPTY: &str = "No bookmarks yet. Add one at the caret.";
 pub const BOOKMARKS_HINT: &str =
@@ -517,7 +564,7 @@ pub const INSERT_CHAPTER_HTML: &str = "Chapter from Copied HTML";
 pub const IMPORT_CHAPTER_TITLE: &str = "Import a Chapter";
 pub const IMPORT_CHAPTER_FILTER: &str =
     "Chapters (*.html, *.htm, *.epub, *.lbtd, *.odt, *.docx, *.md, *.rtf)";
-pub const IMPORT_CLIPBOARD_EMPTY: &str = "The clipboard has no text to import. Copy a chapter's HTML (for example from AO3's HTML editor) and try again.";
+pub const IMPORT_CLIPBOARD_EMPTY: &str = "The clipboard has no text to import. Copy a chapter's HTML (e.g. from AO3's HTML editor) and try again.";
 pub const IMPORT_CHAPTER_FAILED: &str = "The chapter could not be imported:";
 pub const IMPORT_READ_ONLY: &str = "Leave Compare with Posted before importing a chapter.";
 pub const EXT_EPUB: &str = "epub";
@@ -630,6 +677,35 @@ pub const CONTEXT_UNDERLINE: &str = "Underline";
 // Settings window.
 pub const SETTINGS_TITLE: &str = "Settings";
 pub const SETTINGS_THEME: &str = "Appearance";
+pub const SETTINGS_QR_SERVICE: &str = "QR codes in AO3 chapters";
+pub const QR_SERVICE_OFF: &str = "Text block";
+pub const QR_SERVICE_HINT: &str = "AO3 cannot host pictures, so a QR code needs a web service to draw it. Without one, an exported chapter says [QR Code] where the code goes. Pick a service to read what that means.";
+pub const QR_SERVICE_ACTIVE: &str = "On. AO3 chapters you export now link to a picture from";
+pub const QR_SERVICE_NOTICE_TITLE: &str = "Before you use";
+pub const QR_SERVICE_NOTICE: [&str; 5] = [
+    "It is a web service run by someone else, not Libertum or AO3.",
+    "The text of each QR code goes into the picture's web address, so the service, and anything between it and the reader, can see it. Do not use a service for anything private.",
+    "Every reader's browser contacts the service when the chapter loads, so the service can see their address too.",
+    "If the service changes, adds limits or closes, the picture in a chapter you have already posted breaks, and Libertum cannot fix it. Readers who hide images will not see the code.",
+    "Libertum itself sends nothing to the service. It only writes the address into the chapter text you copy, and only for the service you agree to here.",
+];
+pub const QR_SERVICE_AGREE: &str = "I understand, use";
+pub const BETA_QR_PICTURE: &str = "QR code picture from";
+pub const SETTINGS_NEW_DOCUMENTS: &str = "Page for new documents";
+pub const SETTINGS_NEW_DOCUMENTS_HINT: &str = "Used by the next Blank or Book document you create. Manuscript keeps its standard page, and documents you add as templates keep their own.";
+pub const SETTINGS_NEW_PAPER: &str = "Paper";
+pub const SETTINGS_NEW_ORIENTATION: &str = "Orientation";
+pub const SETTINGS_NEW_MARGINS: &str = "Margins";
+pub const NEW_PAPER_AUTO: &str = "Automatic";
+pub const NEW_PAPER_A4: &str = "A4";
+pub const NEW_PAPER_LETTER: &str = "Letter";
+pub const NEW_PAPER_A5: &str = "A5";
+pub const NEW_PAPER_LEGAL: &str = "Legal";
+pub const NEW_PORTRAIT: &str = "Portrait";
+pub const NEW_LANDSCAPE: &str = "Landscape";
+pub const NEW_MARGINS_NARROW: &str = "Narrow (0.5 in)";
+pub const NEW_MARGINS_NORMAL: &str = "Normal (1 in)";
+pub const NEW_MARGINS_WIDE: &str = "Wide (1.5 in)";
 pub const SETTINGS_FORMAT: &str = "Default format for new documents";
 pub const SETTINGS_AUTOSAVE: &str = "Autosave every";
 pub const SETTINGS_UNITS: &str = "Measurement units";
@@ -767,9 +843,9 @@ pub const RUNNER_TITLE: &str = "MCP tool runner";
 pub const RUNNER_HINT: &str = "Connect to another MCP program or web address, pick one of its tools and run it yourself. Nothing runs until you press a button, and no assistant is involved.";
 pub const RUNNER_SERVERS: &str = "Programs";
 pub const RUNNER_NO_SERVERS: &str = "None saved yet. Add one below.";
-pub const RUNNER_NAME_PLACEHOLDER: &str = "Name, for example Notes";
+pub const RUNNER_NAME_PLACEHOLDER: &str = "Name, e.g. Notes";
 pub const RUNNER_COMMAND_PLACEHOLDER: &str =
-    "Command or https:// address, for example npx -y some-mcp-server";
+    "Command or https:// address, e.g. npx -y some-mcp-server";
 pub const RUNNER_ADD: &str = "Add";
 pub const RUNNER_REMOVE: &str = "Remove";
 pub const RUNNER_CONNECT: &str = "Connect";
@@ -959,7 +1035,7 @@ pub const VIEW_EXIT_FULL_SCREEN: &str = "Exit Full Screen";
 
 // Watermark (Document pane).
 pub const SECTION_WATERMARK: &str = "Watermark";
-pub const WATERMARK_PLACEHOLDER: &str = "Text, for example DRAFT";
+pub const WATERMARK_PLACEHOLDER: &str = "Text, e.g. DRAFT";
 pub const WATERMARK_DIAGONAL: &str = "Diagonal";
 pub const WATERMARK_APPLY: &str = "Apply";
 pub const WATERMARK_REMOVE: &str = "Remove";
@@ -1108,6 +1184,21 @@ pub fn tags_hidden_for_work(count: usize) -> String {
 
 // Insert > Music: a player in the document, with an optional copy of the audio kept inside it.
 pub const INSERT_MUSIC: &str = "Music\u{2026}";
+pub const INSERT_QR: &str = "QR Code\u{2026}";
+pub const QR_ADD_TITLE: &str = "Insert QR code";
+pub const QR_EDIT_TITLE: &str = "Edit QR code";
+pub const QR_TEXT_PLACEHOLDER: &str = "Text or link (https://\u{2026})";
+pub const QR_HINT: &str = "The code goes on its own line, centred. AO3 cannot host pictures, so in an AO3 chapter it needs a web service (Settings), and says [QR Code] without one.";
+pub const QR_TOO_LONG: &str = "That is too long for a QR code.";
+pub const QR_LIMIT_REACHED: &str = "That is the most a QR code holds:";
+pub const QR_LIMIT_UNIT: &str =
+    "bytes (a letter is one, most accented letters and symbols two or more).";
+pub const QR_AO3_TOO_LONG: &str = "Too long for a QR code on AO3: the web services take at most";
+pub const QR_INSERT: &str = "Insert";
+pub const QR_SAVE: &str = "Save";
+pub const QR_EDIT: &str = "Edit QR code\u{2026}";
+pub const QR_VERSION: &str = "Version";
+pub const QR_MODULES: &str = "modules";
 pub const MUSIC_ADD_TITLE: &str = "Insert music";
 pub const MUSIC_PLAYER_HINT: &str = "A player with a progress bar goes on its own line at the caret. Press its button to play; it stops when the document closes.";
 pub const MUSIC_TITLE_PLACEHOLDER: &str = "Title";

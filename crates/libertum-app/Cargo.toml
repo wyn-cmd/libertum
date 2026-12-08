@@ -41,6 +41,7 @@ directories = { workspace = true }
 spellbook = { workspace = true }
 tracing = { workspace = true }
 image = { workspace = true }  # the window screenshot hook (src/shot.rs) writes PNGs
+libertum-qr = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
 
