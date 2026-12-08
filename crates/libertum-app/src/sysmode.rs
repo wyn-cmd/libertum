@@ -451,9 +451,13 @@ mod tests {
         );
         assert_eq!(detect_with(&kde), Some(true));
         let mut moved = machine("KDE");
-        moved.env.insert("XDG_CONFIG_HOME", "/cfg");
+        #[cfg(windows)]
+        let (cfg_home, cfg_file) = (r"C:\cfg", "C:/cfg/kdeglobals");
+        #[cfg(not(windows))]
+        let (cfg_home, cfg_file) = ("/cfg", "/cfg/kdeglobals");
+        moved.env.insert("XDG_CONFIG_HOME", cfg_home);
         moved.files.insert(
-            "/cfg/kdeglobals",
+            cfg_file,
             "[Colors:Window]\nBackgroundNormal=250,250,250\n",
         );
         moved.files.insert(
