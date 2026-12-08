@@ -1762,3 +1762,30 @@ fn a_qr_code_is_a_picture_in_opendocument_and_keeps_its_text_in_the_picture_name
         "it is still a code when reopened"
     );
 }
+
+#[test]
+fn mirrored_page_numbers_round_trip_through_a_left_page_block() {
+    let pos = PageNumberPos {
+        vertical: PageNumberVertical::Bottom,
+        horizontal: PageNumberHorizontal::Right,
+        mirror: true,
+    };
+    let mut document =
+        Document::from_blocks(vec![Block::Paragraph(Paragraph::new(BlockId(1), "Body"))]);
+    document.sections[0].page_numbers = Some(pos);
+    let bytes = Odt::new(document).to_bytes().expect("save");
+    let entries = zip_entries(&bytes);
+    let styles = entries
+        .iter()
+        .find(|(name, _, _)| name == "styles.xml")
+        .map(|(_, _, data)| String::from_utf8_lossy(data).into_owned())
+        .expect("styles.xml");
+    assert!(styles.contains("<style:footer-left>"), "{styles}");
+    assert!(
+        styles.matches("<text:page-number/>").count() >= 2,
+        "{styles}"
+    );
+    let back = Odt::parse(&bytes).expect("reopen");
+    assert_eq!(back.document().sections[0].page_numbers, Some(pos));
+    assert!(back.warnings().is_empty(), "{:?}", back.warnings());
+}

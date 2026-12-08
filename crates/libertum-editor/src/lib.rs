@@ -11,10 +11,10 @@ use std::time::Instant;
 use std::sync::Arc;
 
 use libertum_model::{
-    Align, BOLD, Block, BlockId, Bookmark, Borders, ChangeSet, CharFormat, Document, EditKind,
-    HeaderFooter, HfKind, HfVariant, History, HistoryEntry, Ligatures, LineSpacing, ListItem,
-    ListStyle, MAX_LIST_LEVEL, MIN_TABLE_COLUMN_PT, ModelError, Note, NoteKind, Operation,
-    PageNumbering, PageSetup, ParaFormat, ParaProps, Paragraph, REGULAR, ResolvedChar,
+    Align, BOLD, Block, BlockId, Bookmark, Borders, BoxKind, ChangeSet, CharFormat, Document,
+    EditKind, HeaderFooter, HfKind, HfVariant, History, HistoryEntry, Ligatures, LineSpacing,
+    ListItem, ListStyle, MAX_LIST_LEVEL, MIN_TABLE_COLUMN_PT, ModelError, Note, NoteKind,
+    Operation, PageNumbering, PageSetup, ParaFormat, ParaProps, Paragraph, REGULAR, ResolvedChar,
     ResolvedPara, Section, StyleId, Table, TableCell, TableCellLocation, TableRow, VerticalAlign,
     floor_char_boundary,
 };
@@ -740,19 +740,58 @@ impl Editor {
             return Ok(start);
         }
 
-        // Tail of the first block.
-        let start_len = self.paragraph_text(start.block).map_or(0, str::len);
-        if start.offset < start_len {
-            b.apply(
-                &mut self.doc,
-                Operation::DeleteRange {
-                    block: start.block,
-                    range: start.offset..start_len,
-                },
-            )?;
+        let start_table = self.doc.location_of(start.block).and_then(|l| l.table);
+        let end_table = self.doc.location_of(end.block).and_then(|l| l.table);
+
+        // Both ends in one table: clear the selected text in place. The cells, rows and
+        // paragraphs stay, so selecting across a table never takes its structure with it.
+        if let (Some(first), Some(last)) = (start_table, end_table)
+            && first.table == last.table
+        {
+            for index in si..=ei {
+                let Some(p) = self.doc.paragraph_at(index) else {
+                    continue;
+                };
+                let from = if index == si { start.offset } else { 0 };
+                let to = if index == ei { end.offset } else { p.len() };
+                if from < to {
+                    let id = p.id;
+                    b.apply(
+                        &mut self.doc,
+                        Operation::DeleteRange {
+                            block: id,
+                            range: from..to,
+                        },
+                    )?;
+                }
+            }
+            return Ok(start);
         }
-        // Head of the last block.
-        if end.offset > 0 {
+
+        // Otherwise work on top-level blocks. `si` and `ei` count table-cell paragraphs, so
+        // they are not body indices; a table counts as one block here.
+        let (Some(first_top), Some(last_top)) = (
+            self.doc.location_of(start.block).map(|l| l.block),
+            self.doc.location_of(end.block).map(|l| l.block),
+        ) else {
+            return Ok(start);
+        };
+
+        // A table that holds one end of the selection but not the other is only partly
+        // selected: it is left alone, and the text that is selected outside it is deleted.
+        if start_table.is_none() {
+            let start_len = self.paragraph_text(start.block).map_or(0, str::len);
+            if start.offset < start_len {
+                b.apply(
+                    &mut self.doc,
+                    Operation::DeleteRange {
+                        block: start.block,
+                        range: start.offset..start_len,
+                    },
+                )?;
+            }
+        }
+        if end_table.is_none() && end.offset > 0 {
             b.apply(
                 &mut self.doc,
                 Operation::DeleteRange {
@@ -761,17 +800,28 @@ impl Editor {
                 },
             )?;
         }
-        // Blocks in between, removed from the back so indices stay valid.
-        for index in (si + 1..ei).rev() {
+        // Whole blocks in between (tables included: they are inside the selection), removed
+        // from the back so indices stay valid.
+        for index in (first_top + 1..last_top).rev() {
             if let Some(id) = self.doc.body().id_at(index) {
                 b.apply(&mut self.doc, Operation::RemoveBlock { block: id })?;
             }
         }
-        // Bring the surviving tail of the last block up into the first block.
-        if self.doc.index_of(end.block).is_some() {
-            b.apply(&mut self.doc, Operation::MergeBlocks { first: start.block })?;
+        match (start_table, end_table) {
+            // Bring the surviving tail of the last paragraph up into the first one.
+            (None, None) => {
+                if self.doc.index_of(end.block).is_some() {
+                    b.apply(&mut self.doc, Operation::MergeBlocks { first: start.block })?;
+                }
+                Ok(start)
+            }
+            // The selection began inside a table: the caret goes where the deleted text was.
+            (Some(_), None) => Ok(DocPosition {
+                block: end.block,
+                offset: 0,
+            }),
+            (_, Some(_)) => Ok(start),
         }
-        Ok(start)
     }
 
     /// Ctrl/Cmd+Enter: splits the paragraph at the caret (replacing any selection) and starts
@@ -2753,6 +2803,73 @@ impl Editor {
         Ok(b.dirty)
     }
 
+    /// Inserts a text box or chapter item after the caret's block (or after the table or box
+    /// the caret is in), so what follows moves down and nothing is overwritten. The caret goes
+    /// into the body, ready to type; a chapter item's title is already filled in and is edited
+    /// like any text. A paragraph follows it at the end of the document.
+    pub fn insert_box(&mut self, kind: BoxKind, width_pt: f32) -> Result<ChangeSet, EditorError> {
+        let caret = self.clamp(self.selection.head);
+        let block_index = match self.doc.location_of(caret.block).and_then(|l| l.table) {
+            Some(cell) => self.doc.body().index_of(cell.table),
+            None => self.doc.body().index_of(caret.block),
+        };
+        let Some(block_index) = block_index else {
+            return Ok(ChangeSet::default());
+        };
+        let mut index = block_index + 1;
+        let table = self.doc.new_box(kind, width_pt);
+        let mut b = EditBuilder::default();
+        // Two tables that touch are one table to RTF and to Word, so a paragraph goes
+        // between a box and a table on either side of it.
+        if self
+            .doc
+            .body()
+            .at(block_index)
+            .is_some_and(|block| block.as_table().is_some())
+        {
+            let id = self.doc.alloc_id();
+            b.apply(
+                &mut self.doc,
+                Operation::InsertBlock {
+                    index,
+                    block: Block::Paragraph(Paragraph::new(id, "")),
+                },
+            )?;
+            index += 1;
+        }
+        let body = table
+            .rows
+            .last()
+            .and_then(|row| row.cells.first())
+            .and_then(|cell| cell.paragraphs.first())
+            .map(|p| p.id);
+        b.apply(&mut self.doc, Operation::InsertTable { index, table })?;
+        if self
+            .doc
+            .body()
+            .at(index + 1)
+            .is_none_or(|block| block.as_table().is_some())
+        {
+            let id = self.doc.alloc_id();
+            b.apply(
+                &mut self.doc,
+                Operation::InsertBlock {
+                    index: index + 1,
+                    block: Block::Paragraph(Paragraph::new(id, "")),
+                },
+            )?;
+        }
+        b.record(&mut self.history, EditKind::Other, Instant::now());
+        if let Some(id) = body {
+            self.selection = Selection::caret(DocPosition {
+                block: id,
+                offset: 0,
+            });
+        }
+        self.preferred_x = None;
+        Ok(b.dirty)
+    }
+
     /// Tab (or Shift+Tab) in a table cell: move to the next (previous) cell; Tab in the last
     /// cell adds a row, as Word does.
     pub fn tab_in_table(&mut self, backwards: bool) -> Result<ChangeSet, EditorError> {
@@ -2771,7 +2888,7 @@ impl Editor {
             self.move_to_cell(cell.table, row, index, backwards);
             return Ok(ChangeSet::default());
         }
-        if backwards {
+        if backwards || table.box_kind().is_some() {
             return Ok(ChangeSet::default());
         }
         let columns = table.columns().max(1);
@@ -2876,6 +2993,9 @@ impl Editor {
         let Some(old) = self.doc.table(cell.table).cloned() else {
             return Ok(ChangeSet::default());
         };
+        if old.box_kind().is_some() {
+            return Ok(ChangeSet::default());
+        }
         if old.rows.len() <= 1 {
             return self.delete_table();
         }
@@ -2893,6 +3013,9 @@ impl Editor {
         let Some(old) = self.doc.table(cell.table).cloned() else {
             return Ok(ChangeSet::default());
         };
+        if old.box_kind().is_some() {
+            return Ok(ChangeSet::default());
+        }
         if old.columns() <= 1 {
             return self.delete_table();
         }
@@ -2958,6 +3081,11 @@ impl Editor {
         row: usize,
         cell: usize,
     ) -> Result<ChangeSet, EditorError> {
+        // Rows and columns are not added to or taken from a text box or chapter item: its
+        // layout (a title row over a body) is what makes it one.
+        if old.box_kind().is_some() {
+            return Ok(ChangeSet::default());
+        }
         let id = old.id;
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::ReplaceTable { table: id, new })?;

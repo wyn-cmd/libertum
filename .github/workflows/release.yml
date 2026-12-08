@@ -184,8 +184,8 @@ jobs:
           notes="../docs/RELEASE-${version}.md"
           test -s "$notes"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file "$notes"
+            gh release edit "$TAG" --notes-file "$notes" --latest
           else
-            gh release create "$TAG" --title "Libertum $TAG" --target "$GITHUB_SHA" --notes-file "$notes"
+            gh release create "$TAG" --title "Libertum $TAG" --target "$GITHUB_SHA" --notes-file "$notes" --latest
           fi
           gh release upload "$TAG" ./* --clobber

@@ -3357,3 +3357,228 @@ fn editing_a_qr_code_replaces_its_text_and_picture_and_undo_brings_them_back() {
     ed.undo().unwrap();
     assert!(ed.document().content_eq(&before));
 }
+
+/// Paragraph texts and table markers of the body, for the table-deletion tests below.
+fn body_shape(ed: &Editor) -> Vec<String> {
+    ed.document()
+        .body()
+        .iter()
+        .map(|block| match block {
+            libertum_model::Block::Paragraph(p) => format!("P:{}", p.text()),
+            libertum_model::Block::Table(t) => format!("T:{}x{}", t.rows.len(), t.columns()),
+        })
+        .collect()
+}
+
+/// "aaa", a 3x3 table with an X in its first cell, then "bbb", "ccc", "ddd".
+fn table_after_aaa() -> Editor {
+    let mut ed = editor(&["aaa", "bbb", "ccc", "ddd"]);
+    ed.set_caret(pos(&ed, 0, 3), false);
+    ed.insert_table(3, 3, 400.0).unwrap();
+    ed.insert_text("X").unwrap();
+    ed
+}
+
+#[test]
+fn inserting_a_table_keeps_every_paragraph_below_it() {
+    let ed = table_after_aaa();
+    assert_eq!(
+        body_shape(&ed),
+        ["P:aaa", "T:3x3", "P:bbb", "P:ccc", "P:ddd"]
+    );
+}
+
+#[test]
+fn deleting_a_selection_below_a_table_removes_only_what_is_selected() {
+    let mut ed = table_after_aaa();
+    let n = ed.document().paragraph_count();
+    ed.set_selection(pos(&ed, n - 3, 0), pos(&ed, n - 1, 3));
+    ed.delete_backward().unwrap();
+    assert_eq!(body_shape(&ed), ["P:aaa", "T:3x3", "P:"]);
+}
+
+#[test]
+fn a_selection_that_ends_after_a_table_does_not_eat_the_paragraphs_beyond_it() {
+    let mut ed = table_after_aaa();
+    let n = ed.document().paragraph_count();
+    ed.set_selection(pos(&ed, 0, 1), pos(&ed, n - 3, 1));
+    ed.delete_backward().unwrap();
+    // The table was inside the selection, so it goes; "ccc" and "ddd" must stay.
+    assert_eq!(body_shape(&ed), ["P:abb", "P:ccc", "P:ddd"]);
+    ed.undo().unwrap();
+    assert_eq!(
+        body_shape(&ed),
+        ["P:aaa", "T:3x3", "P:bbb", "P:ccc", "P:ddd"]
+    );
+}
+
+#[test]
+fn a_selection_that_only_reaches_into_a_table_leaves_the_table_whole() {
+    let mut ed = table_after_aaa();
+    // From inside "aaa" into the first cell: the table is only partly selected. The UI never
+    // builds such a selection, but macros and tools can.
+    ed.selection = Selection {
+        anchor: pos(&ed, 0, 1),
+        head: pos(&ed, 1, 1),
+    };
+    ed.delete_backward().unwrap();
+    assert_eq!(body_shape(&ed)[..2], ["P:a", "T:3x3"]);
+    assert_eq!(body_shape(&ed).len(), 5);
+    // And from the last cell out into "bbb".
+    let mut ed = table_after_aaa();
+    let n = ed.document().paragraph_count();
+    ed.selection = Selection {
+        anchor: pos(&ed, n - 4, 0),
+        head: pos(&ed, n - 3, 1),
+    };
+    ed.delete_backward().unwrap();
+    assert_eq!(
+        body_shape(&ed),
+        ["P:aaa", "T:3x3", "P:bb", "P:ccc", "P:ddd"]
+    );
+}
+
+#[test]
+fn a_selection_across_cells_clears_text_but_keeps_the_table() {
+    let mut ed = table_after_aaa();
+    ed.selection = Selection {
+        anchor: pos(&ed, 1, 0),
+        head: pos(&ed, 4, 0),
+    };
+    ed.delete_backward().unwrap();
+    assert_eq!(
+        body_shape(&ed),
+        ["P:aaa", "T:3x3", "P:bbb", "P:ccc", "P:ddd"]
+    );
+    assert_eq!(text_at(&ed, 1), "");
+}
+
+#[test]
+fn typing_over_a_selection_that_spans_a_table_keeps_the_text_after_it() {
+    let mut ed = table_after_aaa();
+    let n = ed.document().paragraph_count();
+    ed.set_selection(pos(&ed, 0, 1), pos(&ed, n - 3, 1));
+    ed.insert_text("Z").unwrap();
+    assert_eq!(body_shape(&ed), ["P:aZbb", "P:ccc", "P:ddd"]);
+}
+
+#[test]
+fn delete_table_leaves_the_paragraphs_around_it() {
+    let mut ed = table_after_aaa();
+    ed.set_caret(pos(&ed, 1, 0), false);
+    ed.delete_table().unwrap();
+    assert_eq!(body_shape(&ed), ["P:aaa", "P:bbb", "P:ccc", "P:ddd"]);
+}
+
+#[test]
+fn backspace_and_delete_beside_a_table_do_not_pull_it_into_the_text() {
+    let mut ed = table_after_aaa();
+    let n = ed.document().paragraph_count();
+    ed.set_caret(pos(&ed, n - 3, 0), false);
+    let _ = ed.delete_backward();
+    ed.set_caret(pos(&ed, 0, 3), false);
+    let _ = ed.delete_forward();
+    assert_eq!(
+        body_shape(&ed),
+        ["P:aaa", "T:3x3", "P:bbb", "P:ccc", "P:ddd"]
+    );
+}
+
+#[test]
+fn a_chapter_item_is_inserted_below_the_caret_and_nothing_is_overwritten() {
+    let mut ed = editor(&["one", "two", "three"]);
+    ed.set_caret(pos(&ed, 0, 3), false);
+    let original = ed.document().clone();
+    ed.insert_box(BoxKind::ChapterSummary, 400.0).unwrap();
+    assert_eq!(body_shape(&ed), ["P:one", "T:2x1", "P:two", "P:three"]);
+    let doc = ed.document();
+    let table = doc.body().at(1).and_then(|b| b.as_table()).expect("box");
+    assert_eq!(table.box_kind(), Some(BoxKind::ChapterSummary));
+    assert_eq!(table.box_title().as_deref(), Some("Chapter Summary"));
+    assert_eq!(table.header_rows, 1);
+    assert!(table.box_body().iter().all(|p| p.text().is_empty()));
+    // The caret is in the body, so typing fills the box, not its title.
+    ed.insert_text("A short summary").unwrap();
+    let table = ed
+        .document()
+        .body()
+        .at(1)
+        .and_then(|b| b.as_table())
+        .unwrap();
+    assert_eq!(table.box_title().as_deref(), Some("Chapter Summary"));
+    assert_eq!(table.box_body()[0].text(), "A short summary");
+    // One undo takes back the typing, another the box; the text around it is untouched.
+    ed.undo().unwrap();
+    ed.undo().unwrap();
+    assert!(ed.document().content_eq(&original));
+}
+
+#[test]
+fn a_text_box_has_no_title_and_follows_the_last_paragraph_with_one_to_type_in() {
+    let mut ed = editor(&["only"]);
+    ed.set_caret(pos(&ed, 0, 2), false);
+    ed.insert_box(BoxKind::Plain, 300.0).unwrap();
+    assert_eq!(body_shape(&ed), ["P:only", "T:1x1", "P:"]);
+    let table = ed
+        .document()
+        .body()
+        .at(1)
+        .and_then(|b| b.as_table())
+        .unwrap();
+    assert_eq!(table.box_kind(), Some(BoxKind::Plain));
+    assert_eq!(table.box_title(), None);
+    assert_eq!(table.header_rows, 0);
+}
+
+#[test]
+fn a_new_box_goes_after_the_box_the_caret_is_in() {
+    let mut ed = editor(&["one", "two"]);
+    ed.set_caret(pos(&ed, 0, 0), false);
+    ed.insert_box(BoxKind::ChapterNotes, 400.0).unwrap();
+    ed.insert_box(BoxKind::ChapterEndNotes, 400.0).unwrap();
+    // A paragraph keeps the two boxes apart.
+    assert_eq!(body_shape(&ed), ["P:one", "T:2x1", "P:", "T:2x1", "P:two"]);
+    let kinds: Vec<_> = ed
+        .document()
+        .body()
+        .iter()
+        .filter_map(|b| b.as_table())
+        .map(|t| t.box_kind())
+        .collect();
+    assert_eq!(
+        kinds,
+        [Some(BoxKind::ChapterNotes), Some(BoxKind::ChapterEndNotes)]
+    );
+}
+
+#[test]
+fn rows_columns_merging_and_table_styles_leave_a_box_as_it_is() {
+    let mut ed = editor(&["one"]);
+    ed.set_caret(pos(&ed, 0, 0), false);
+    ed.insert_box(BoxKind::ChapterSummary, 400.0).unwrap();
+    let before = ed.document().clone();
+    ed.insert_row_below().unwrap();
+    ed.insert_row_above().unwrap();
+    ed.insert_column_right().unwrap();
+    ed.insert_column_left().unwrap();
+    ed.delete_row().unwrap();
+    ed.delete_column().unwrap();
+    ed.merge_cell_below().unwrap();
+    ed.split_cell().unwrap();
+    ed.set_table_style(Some("Grid")).unwrap();
+    ed.set_table_style(None).unwrap();
+    ed.tab_in_table(false).unwrap();
+    assert!(ed.document().content_eq(&before));
+    assert_eq!(
+        ed.document()
+            .body()
+            .at(1)
+            .and_then(|b| b.as_table())
+            .unwrap()
+            .box_kind(),
+        Some(BoxKind::ChapterSummary)
+    );
+    // The box can still be removed as a whole.
+    ed.delete_table().unwrap();
+    assert_eq!(body_shape(&ed), ["P:one", "P:"]);
+}

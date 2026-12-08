@@ -1410,7 +1410,12 @@ impl<'a> Writer<'a> {
             HfVariant::First => {
                 section.hide_first_page || (set.different_first && first_text.is_some())
             }
-            HfVariant::Even => set.different_even_odd && even_text.is_some(),
+            // Mirrored page numbers need a left-page block of their own, with the number on
+            // the other side.
+            HfVariant::Even => {
+                (set.different_even_odd && even_text.is_some())
+                    || page_number.is_some_and(|pos| pos.mirror)
+            }
         };
         if !active {
             return None;
@@ -1420,7 +1425,7 @@ impl<'a> Writer<'a> {
             HfVariant::First if set.different_first && first_text.is_some() => first_text,
             // Page numbers hidden on the first page must not take the header text with them.
             HfVariant::First => set.default.as_ref(),
-            HfVariant::Even => even_text,
+            HfVariant::Even => even_text.or(set.default.as_ref()),
         }
         .filter(|text| !text.is_empty());
         let include_number = page_number.is_some()
@@ -1431,7 +1436,19 @@ impl<'a> Writer<'a> {
 
         let mut out = String::new();
         if let (true, Some(pos)) = (include_number, page_number) {
-            let style = match pos.horizontal {
+            let side = match (variant, pos.mirror) {
+                (HfVariant::Even, true) => match pos.horizontal {
+                    libertum_model::PageNumberHorizontal::Left => {
+                        libertum_model::PageNumberHorizontal::Right
+                    }
+                    libertum_model::PageNumberHorizontal::Right => {
+                        libertum_model::PageNumberHorizontal::Left
+                    }
+                    centre => centre,
+                },
+                _ => pos.horizontal,
+            };
+            let style = match side {
                 libertum_model::PageNumberHorizontal::Left => "Page_20_Number",
                 libertum_model::PageNumberHorizontal::Centre => "HFPageNumberCentre",
                 libertum_model::PageNumberHorizontal::Right => "HFPageNumberRight",

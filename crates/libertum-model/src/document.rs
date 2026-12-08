@@ -965,6 +965,43 @@ impl Document {
         table
     }
 
+    /// A new text box or chapter item, `width_pt` wide: one column, a bold title row (for a
+    /// chapter item) over an empty body. It is a table carrying the style of its kind.
+    pub fn new_box(&mut self, kind: crate::BoxKind, width_pt: f32) -> Table {
+        let id = self.alloc_id();
+        let (style, borders) = crate::TableStyle::box_style(kind);
+        let mut rows = Vec::with_capacity(2);
+        if kind.has_title() {
+            let title = kind.default_title();
+            let mut paragraph = Paragraph::new(self.alloc_id(), title);
+            paragraph.set_runs(vec![crate::paragraph::Run {
+                range: 0..title.len(),
+                format: crate::format::CharFormat {
+                    weight: Some(700),
+                    ..crate::format::CharFormat::default()
+                },
+            }]);
+            rows.push(TableRow {
+                cells: vec![TableCell::new(paragraph)],
+                min_height_pt: 0.0,
+                keep_together: true,
+            });
+        }
+        rows.push(TableRow {
+            cells: vec![TableCell::new(Paragraph::new(self.alloc_id(), ""))],
+            min_height_pt: 0.0,
+            keep_together: false,
+        });
+        Table {
+            id,
+            widths_pt: vec![width_pt.max(MIN_TABLE_COLUMN_PT)],
+            rows,
+            header_rows: u8::from(kind.has_title()),
+            borders,
+            style: Some(style),
+        }
+    }
+
     /// Allocates a stable block id.
     pub fn alloc_id(&mut self) -> BlockId {
         let id = BlockId(self.next_id);

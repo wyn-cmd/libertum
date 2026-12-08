@@ -1099,6 +1099,8 @@ pub struct AppState {
     pub open_swatch: Option<SwatchTarget>,
     /// The Export menu's chapter list is open beside it.
     pub ao3_open: bool,
+    /// The Insert menu's Chapter Items submenu is showing.
+    pub chapter_items_open: bool,
     /// Chapters of the open document, computed when the list is opened.
     pub ao3_chapters: Vec<libertum_export::Chapter>,
     /// The caret is in a table cell (the Table menu's row/column commands apply).
@@ -1173,6 +1175,7 @@ impl Default for AppState {
             open_menu: None,
             open_swatch: None,
             ao3_open: false,
+            chapter_items_open: false,
             ao3_chapters: Vec::new(),
             in_table: false,
             fullscreen: false,
@@ -1282,6 +1285,9 @@ impl AppState {
         self.open_menu = if closing { None } else { Some(menu) };
         if closing || self.open_menu != Some(Menu::Export) {
             self.ao3_open = false;
+        }
+        if closing || self.open_menu != Some(Menu::Insert) {
+            self.chapter_items_open = false;
         }
     }
 

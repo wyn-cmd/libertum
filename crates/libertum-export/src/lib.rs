@@ -18,8 +18,8 @@ pub use autotags::{
 };
 pub use epub::{EpubError, build_epub};
 pub use html::{
-    AO3_WHITELIST, QR_PLACEHOLDER, QrOutput, ao3_fragment, ao3_fragment_qr, ao3_fragment_with,
-    ao3_word_count, chapter_html,
+    AO3_WHITELIST, ChapterItem, QR_PLACEHOLDER, QrOutput, ao3_chapter_items, ao3_fragment,
+    ao3_fragment_qr, ao3_fragment_with, ao3_word_count, chapter_html,
 };
 pub use tag_cache::{
     CacheSource, CachedTag, MAX_CACHED_TAGS, STARTER_LIST, TagCache, parse_tag_import, starter_tags,

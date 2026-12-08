@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use libertum_model::{
-    Block, Document, ListStyle, Paragraph, ResolvedChar, StyleId, Table, VerticalAlign,
+    Block, BoxKind, Document, ListStyle, Paragraph, ResolvedChar, StyleId, Table, VerticalAlign,
 };
 
 use crate::{Chapter, chapter_blocks};
@@ -97,8 +97,69 @@ pub fn ao3_word_count(document: &Document, chapter: &Chapter) -> usize {
     blocks[skip.min(blocks.len())..]
         .iter()
         .filter(|block| !matches!(block, Block::Paragraph(p) if p.props.toc_target.is_some()))
+        .filter(|block| !is_chapter_item(block))
         .map(|block| block.word_count())
         .sum()
+}
+
+/// Whether `block` is a chapter summary or a chapter's notes, which AO3 takes in fields of
+/// their own.
+pub(crate) fn is_chapter_item(block: &Block) -> bool {
+    matches!(block, Block::Table(table) if table.box_kind().is_some_and(BoxKind::is_chapter_item))
+}
+
+/// One chapter item (a summary, notes or end notes) ready for AO3's field of that name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChapterItem {
+    pub kind: BoxKind,
+    /// The body of every box of this kind in the chapter, as an AO3 fragment. The box's
+    /// title is only a label in the document and is not part of it.
+    pub html: String,
+    pub words: usize,
+}
+
+/// The chapter's summary, notes and end notes, in that order, each with its own fragment. A
+/// kind the chapter has no (or only empty) box of is left out. When a chapter has several
+/// boxes of a kind, their bodies follow each other in document order.
+pub fn ao3_chapter_items(
+    document: &Document,
+    chapter: &Chapter,
+    qr: QrOutput<'_>,
+) -> Vec<ChapterItem> {
+    let blocks = chapter_blocks(document, chapter);
+    BoxKind::CHAPTER_ITEMS
+        .into_iter()
+        .filter_map(|kind| {
+            let body: Vec<Block> = blocks
+                .iter()
+                .filter_map(|block| block.as_table())
+                .filter(|table| table.box_kind() == Some(kind))
+                .flat_map(|table| table.box_body())
+                .map(|paragraph| Block::Paragraph(paragraph.clone()))
+                .collect();
+            if body.iter().all(|block| {
+                block
+                    .as_paragraph()
+                    .is_none_or(|paragraph| paragraph.text().trim().is_empty())
+            }) {
+                return None;
+            }
+            let mut renderer = Renderer {
+                document,
+                image_prefix: None,
+                align_attr: true,
+                qr,
+                skip_qr: false,
+                images: Vec::new(),
+                image_names: HashMap::new(),
+            };
+            let refs: Vec<&Block> = body.iter().collect();
+            let mut html = String::new();
+            renderer.blocks(&refs, &mut html);
+            let words = body.iter().map(Block::word_count).sum();
+            Some(ChapterItem { kind, html, words })
+        })
+        .collect()
 }
 
 /// Renders `chapter` as a fragment. `image_prefix` is the URL prefix an `<img>` needs, or
@@ -132,7 +193,19 @@ fn render<'a>(
         image_names: HashMap::new(),
     };
     let mut body = String::new();
-    renderer.blocks(&blocks[skip.min(blocks.len())..], &mut body);
+    let rest = &blocks[skip.min(blocks.len())..];
+    if align_attr {
+        // The AO3 form: the summary and the notes have fields of their own on AO3, so the
+        // chapter items come out of the chapter text (see [`ao3_chapter_items`]).
+        let kept: Vec<&Block> = rest
+            .iter()
+            .copied()
+            .filter(|block| !is_chapter_item(block))
+            .collect();
+        renderer.blocks(&kept, &mut body);
+    } else {
+        renderer.blocks(rest, &mut body);
+    }
     ChapterHtml {
         body,
         images: renderer.images,

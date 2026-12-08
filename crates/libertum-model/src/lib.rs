@@ -63,7 +63,7 @@ pub use paragraph::{
 };
 pub use ruby::Ruby;
 pub use table::{
-    DEFAULT_CELL_MARGIN_PT, MIN_TABLE_COLUMN_PT, Table, TableBorders, TableCell, TableRow,
+    BoxKind, DEFAULT_CELL_MARGIN_PT, MIN_TABLE_COLUMN_PT, Table, TableBorders, TableCell, TableRow,
     TableStyle,
 };
 

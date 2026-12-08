@@ -8290,3 +8290,75 @@ fn the_qr_pop_ups_limit_is_exactly_what_a_document_code_holds() {
     assert!(libertum_qr::Qr::new(&most, DOCUMENT_LEVEL).is_ok());
     assert!(libertum_qr::Qr::new(&format!("{most}a"), DOCUMENT_LEVEL).is_err());
 }
+
+#[test]
+fn chapter_items_and_text_boxes_insert_below_the_caret_without_overwriting() {
+    use libertum_model::BoxKind;
+    let mut app = home();
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    let before = app.doc().document().paragraph_count();
+    let _ = app.update(Message::OpenChapterItems);
+    assert!(app.state.chapter_items_open);
+    assert_eq!(app.state.open_menu, Some(Menu::Insert));
+    let _ = app.update(Message::InsertBox(BoxKind::ChapterSummary));
+    assert!(
+        !app.state.chapter_items_open,
+        "the menu closes after a pick"
+    );
+    assert_eq!(app.state.open_menu, None);
+    let _ = app.update(Message::InsertBox(BoxKind::Plain));
+    let kinds: Vec<_> = app
+        .doc()
+        .document()
+        .body()
+        .iter()
+        .filter_map(|block| block.as_table())
+        .map(|table| table.box_kind())
+        .collect();
+    assert_eq!(kinds, [Some(BoxKind::ChapterSummary), Some(BoxKind::Plain)]);
+    // The paragraph that was there is still there; the boxes only added to the document.
+    assert!(app.doc().document().paragraph_count() > before);
+    app.doc_mut().undo().expect("undo the text box");
+    app.doc_mut().undo().expect("undo the chapter summary");
+    assert_eq!(app.doc().document().paragraph_count(), before);
+}
+
+#[test]
+fn the_ao3_chapter_window_has_a_copy_button_for_each_chapter_item() {
+    use libertum_model::BoxKind;
+    let mut app = home();
+    let _ = app.update(Message::CreateDocument(TemplateId::Book));
+    let _ = app.update(Message::InsertBox(BoxKind::ChapterNotes));
+    let _ = app.doc_mut().edit(|ed| ed.insert_text("Read this first"));
+    let _ = app.update(Message::OpenAo3Chapters);
+    let _ = app.update(Message::Ao3Chapter(0));
+    let Some(Modal::Ao3Chapter { items, html, .. }) = &app.modal else {
+        panic!("the chapter window is open");
+    };
+    // Which chapter the box landed in depends on the caret; find the one that holds it.
+    let _ = (items, html);
+    let mut found = false;
+    for index in 0..app.state.ao3_chapters.len() {
+        let _ = app.update(Message::Ao3Chapter(index));
+        if let Some(Modal::Ao3Chapter { items, html, .. }) = &app.modal
+            && let Some(item) = items.iter().find(|item| item.kind == BoxKind::ChapterNotes)
+        {
+            assert!(item.html.contains("Read this first"), "{}", item.html);
+            assert!(
+                !html.contains("Read this first"),
+                "kept out of the chapter text"
+            );
+            let _ = app.update(Message::CopyAo3Item(BoxKind::ChapterNotes));
+            assert!(matches!(
+                app.modal,
+                Some(Modal::Ao3Chapter {
+                    item_copied: Some(BoxKind::ChapterNotes),
+                    ..
+                })
+            ));
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "a chapter holds the notes box");
+}

@@ -565,3 +565,36 @@ fn a_qr_code_keeps_its_text_in_a_libertum_file() {
     let kept = read.document().paragraph_at(0).expect("p0");
     assert_eq!(kept.images()[0].qr_text(), Some(text));
 }
+
+#[test]
+fn page_numbering_survives_a_round_trip() {
+    use libertum_model::{PageNumberHorizontal, PageNumberPos, PageNumberVertical, PageNumbering};
+    let mut document =
+        Document::from_blocks(vec![Block::Paragraph(Paragraph::new(BlockId(1), "Body"))]);
+    let pos = PageNumberPos {
+        vertical: PageNumberVertical::Top,
+        horizontal: PageNumberHorizontal::Right,
+        mirror: true,
+    };
+    let numbering = PageNumbering {
+        show: true,
+        position: pos,
+        hide_first_page: true,
+        start_page: 2,
+        start_at: 5,
+    };
+    document.set_page_numbering(Some(numbering));
+    document.sections[0].page_numbers = Some(pos);
+    document.sections[0].first_page_number = Some(5);
+    document.sections[0].hide_first_page = true;
+
+    let bytes = Native::new(document).to_bytes().expect("save");
+    let back = Native::parse(&bytes).expect("open");
+    let document = back.document();
+    assert_eq!(document.page_numbering(), numbering);
+    assert!(document.has_page_numbering());
+    let section = &document.sections[0];
+    assert_eq!(section.page_numbers, Some(pos));
+    assert_eq!(section.first_page_number, Some(5));
+    assert!(section.hide_first_page);
+}
