@@ -2934,6 +2934,7 @@ fn a_snapshot_swaps_its_pictures_only_when_the_direction_changes() {
         media: std::sync::Arc::new(
             libertum_model::Media::new(libertum_model::test_png_header(3, 1)).expect("header"),
         ),
+        role: crate::ImageRole::Picture,
     });
     p.set_vertical(true);
     p.set_vertical(true);
@@ -3237,4 +3238,41 @@ fn a_justified_paragraph_with_a_qr_code_is_centred_and_other_alignments_stay() {
     assert_eq!(snapshot(Align::Centre, true), Align::Centre);
     // An ordinary picture is justified like any other paragraph.
     assert_eq!(snapshot(Align::Justify, false), Align::Justify);
+}
+
+#[test]
+fn a_snapshot_says_what_each_picture_stands_for() {
+    use crate::ImageRole;
+    use libertum_model::{BlockId, InlineImage, Paragraph, StyleSheet};
+    let media = std::sync::Arc::new(
+        libertum_model::Media::new(libertum_model::test_png_header(3, 1)).expect("header"),
+    );
+    let image = |name: String| InlineImage {
+        offset: 0,
+        media: media.clone(),
+        width_pt: 30.0,
+        height_pt: 10.0,
+        alt: String::new(),
+        name,
+    };
+    let mut p = Paragraph::new(BlockId(1), "");
+    p.set_images(vec![
+        image("photo.png".into()),
+        image(InlineImage::qr_name("hello")),
+        image("video:https://example.com/clip".into()),
+        image("audio:https://example.com/track".into()),
+        image("https://example.com/picture.png".into()),
+    ]);
+    let snapshot = ParagraphSnapshot::from_model(&p, &StyleSheet::default(), None);
+    let roles: Vec<_> = snapshot.images.iter().map(|i| i.role).collect();
+    assert_eq!(
+        roles,
+        [
+            ImageRole::Picture,
+            ImageRole::QrCode,
+            ImageRole::Video,
+            ImageRole::Audio,
+            ImageRole::Picture,
+        ]
+    );
 }

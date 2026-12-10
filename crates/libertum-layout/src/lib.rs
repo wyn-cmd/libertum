@@ -25,7 +25,7 @@ pub use paginate::{
     RowSnapshot, SelectionRect, TableDraw, TableSnapshot, TocLink, WATERMARK_COLOUR, WatermarkDraw,
     column_layout, table_snapshots,
 };
-pub use spike::{ImageSnapshot, ParagraphSnapshot, SpanStyle, SpikeParagraph};
+pub use spike::{ImageRole, ImageSnapshot, ParagraphSnapshot, SpanStyle, SpikeParagraph};
 
 /// Re-export so downstream crates (render) use exactly the parley we use.
 pub use parley;

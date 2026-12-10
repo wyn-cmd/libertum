@@ -397,6 +397,7 @@ impl Exporter<'_> {
                     y,
                     width,
                     height,
+                    ..
                 } => {
                     let id = self.image(&media)?;
                     if self.vertical {

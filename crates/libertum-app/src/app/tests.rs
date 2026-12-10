@@ -5882,6 +5882,7 @@ fn the_performance_overlay_is_off_until_switched_on_in_settings() {
 
 #[test]
 fn antialiasing_is_a_setting_that_changes_how_strips_are_keyed() {
+    let _lock = crate::docview::lock_previews_for_test();
     let mut app = app();
     assert!(app.settings.antialiasing);
     assert!(crate::docview::antialias());
@@ -5924,6 +5925,7 @@ fn page_previews_are_off_until_the_setting_turns_them_on() {
 
 #[test]
 fn the_page_theme_is_a_view_only_setting_that_recolours_the_strips() {
+    let _lock = crate::docview::lock_previews_for_test();
     let mut app = app();
     assert_eq!(app.settings.page_theme, PageTheme::Document);
     let colour = app.doc().editor().page_colour();
@@ -8361,4 +8363,82 @@ fn the_ao3_chapter_window_has_a_copy_button_for_each_chapter_item() {
         }
     }
     assert!(found, "a chapter holds the notes box");
+}
+
+#[test]
+fn focus_mode_is_a_view_only_pageless_column_that_hands_the_view_back_on_exit() {
+    let _lock = crate::docview::lock_previews_for_test();
+    let mut app = app();
+    assert!(!app.state.pageless);
+    assert!(!app.doc().pageless);
+    let dirty = app.dirty;
+
+    let _ = app.update(Message::View(ViewAction::Focus));
+    assert!(app.state.focus);
+    assert!(app.doc().pageless, "the document reads as one column");
+    assert!(
+        !app.state.pageless,
+        "the writer's own choice is kept, so a save does not record focus"
+    );
+    assert!(
+        crate::docview::lite(),
+        "pages are drawn the lightweight way"
+    );
+    let _ = app.view();
+    assert_eq!(app.dirty, dirty, "focus mode is not an edit");
+
+    // The Pageless menu item is not reachable in focus mode, and does nothing if sent.
+    let _ = app.update(Message::View(ViewAction::Pageless));
+    assert!(app.doc().pageless && !app.state.pageless);
+
+    // Escape with nothing else in front leaves focus mode.
+    let _ = app.update(Message::Shortcut(Shortcut::CloseMenu));
+    assert!(!app.state.focus);
+    assert!(!app.doc().pageless, "the paged view is back");
+    assert!(!app.state.pageless);
+    assert!(!crate::docview::lite());
+    assert_eq!(app.dirty, dirty);
+}
+
+#[test]
+fn focus_mode_gives_back_a_pageless_view_that_was_already_on() {
+    let _lock = crate::docview::lock_previews_for_test();
+    let mut app = app();
+    let _ = app.update(Message::View(ViewAction::Pageless));
+    assert!(app.state.pageless);
+    let _ = app.update(Message::Shortcut(Shortcut::Focus));
+    assert!(app.state.focus && app.doc().pageless && app.state.pageless);
+    let _ = app.update(Message::Shortcut(Shortcut::Focus));
+    assert!(!app.state.focus);
+    assert!(
+        app.doc().pageless && app.state.pageless,
+        "still pageless, as it was chosen"
+    );
+}
+
+#[test]
+fn focus_mode_redraws_the_pages_and_ends_with_the_document() {
+    let _lock = crate::docview::lock_previews_for_test();
+    let mut app = app();
+    let doc = libertum_layout::spike::generate_model_document(2, 3);
+    let mut st = libertum_layout::LayoutState::from_document(
+        &doc,
+        libertum_layout::PageGeometry::a4(),
+        libertum_layout::LayoutOptions::default(),
+    );
+    st.paginate_until(1);
+    let theme = PageTheme::Document;
+    let full = crate::docview::plan_bands_for(&st, 0, 1.0, theme, false).expect("plan");
+    let lite = crate::docview::plan_bands_for(&st, 0, 1.0, theme, true).expect("plan");
+    assert_ne!(
+        full.keys, lite.keys,
+        "switching weight redraws without clearing anything"
+    );
+
+    let _ = app.update(Message::View(ViewAction::Focus));
+    assert!(crate::docview::lite());
+    // Going to the home screen ends focus mode: the next document opens as it always does.
+    app.go_home();
+    assert!(!app.state.focus);
+    assert!(!crate::docview::lite());
 }

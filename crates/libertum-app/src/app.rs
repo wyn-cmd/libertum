@@ -2619,6 +2619,7 @@ impl App {
         self.state.word_count = doc.word_count();
         self.state.page_count = doc.page_total();
         self.state.current_page = 1;
+        self.reset_focus();
         self.doc = Some(doc);
         self.file = None;
         self.file_context = None;
@@ -2668,6 +2669,7 @@ impl App {
         self.state.word_count = doc.word_count();
         self.state.page_count = doc.page_total();
         self.state.current_page = 1;
+        self.reset_focus();
         self.doc = Some(doc);
         self.file = None;
         // Keep the template's package so a save in the same format keeps the parts the
@@ -2812,7 +2814,7 @@ impl App {
     /// visible part of the column (plus one either side) are rendered, a few milliseconds
     /// each, and far-away ones are dropped so the cache stays small.
     fn refresh_thumbnails(&mut self) {
-        if !self.state.thumbnails || self.state.pageless {
+        if !self.state.thumbnails || self.state.pageless || self.state.focus {
             return;
         }
         let Some(doc) = self.doc.as_mut() else {
@@ -3239,7 +3241,11 @@ impl App {
             return;
         };
         let current = self.state.current_page.saturating_sub(1);
-        let mut near = pages.clone();
+        let mut near = if self.state.focus {
+            Vec::new()
+        } else {
+            pages.clone()
+        };
         near.sort_by_key(|page| page.abs_diff(current));
         near.truncate(crate::docview::PIN_CHAPTERS);
         if let Some(doc) = &self.doc {
@@ -3750,7 +3756,12 @@ impl App {
         perf::timed("refresh.thumbnails", || self.refresh_thumbnails());
         // The lists only change with the text or the pagination, never with a scroll.
         let stamp = self.pane_stamp();
+        // Focus mode has no sidebar, so there is nothing to keep up to date; leaving it catches up.
+        let sidebar_lists = !self.state.focus;
         perf::timed("refresh.panes", || {
+            if !sidebar_lists {
+                return;
+            }
             if self.state.inspector == Inspector::Headers && self.pane_stamps[0] != stamp {
                 self.headings = self.headings();
                 self.pane_stamps[0] = stamp;
@@ -5009,6 +5020,7 @@ impl App {
         self.state.word_count = doc.word_count();
         self.state.page_count = doc.page_total();
         self.state.current_page = 1;
+        self.reset_focus();
         self.doc = Some(doc);
         self.reveal_caret_pending = restored;
         self.remember_recent(&path);
@@ -5223,6 +5235,7 @@ impl App {
     /// Closes the document and shows the home screen with its templates and recent files.
     fn go_home(&mut self) {
         self.persist_view();
+        self.reset_focus();
         self.saved_view = None;
         self.reveal_caret_pending = false;
         self.doc = None;
@@ -5276,6 +5289,7 @@ impl App {
         self.state.word_count = doc.word_count();
         self.state.page_count = doc.page_total();
         self.state.current_page = 1;
+        self.reset_focus();
         self.doc = Some(doc);
         self.file = None;
         self.file_context = None;
@@ -5333,6 +5347,7 @@ impl App {
         self.state.word_count = doc.word_count();
         self.state.page_count = doc.page_total();
         self.state.current_page = 1;
+        self.reset_focus();
         self.doc = Some(doc);
         self.file_context = meta
             .path
@@ -6372,6 +6387,9 @@ impl App {
                         self.reanchor(old, old_vp);
                         self.refresh_view();
                     }
+                    ViewAction::Focus => self.toggle_focus(),
+                    // Focus mode owns the layout while it is on.
+                    ViewAction::Pageless if self.state.focus => {}
                     ViewAction::Pageless => {
                         let old = self.metrics();
                         let old_vp = self.viewport_physical();
@@ -7381,6 +7399,7 @@ impl App {
             Message::Shortcut(Shortcut::SaveAs) => return self.save_document(true),
             Message::Shortcut(Shortcut::Open) => return self.choose_open_file(),
             Message::Shortcut(Shortcut::ToggleSidebar) => self.toggle_sidebar(),
+            Message::Shortcut(Shortcut::Focus) => self.toggle_focus(),
             Message::Shortcut(
                 shortcut @ (Shortcut::Bold | Shortcut::Italic | Shortcut::Underline),
             ) => {
@@ -7474,7 +7493,12 @@ impl App {
                 }
                 self.state.open_menu = None;
                 self.state.open_swatch = None;
-                // With nothing else in front, Escape leaves full screen first.
+                // With nothing else in front, Escape leaves focus mode, then full screen.
+                if self.state.focus && !something_open {
+                    self.escape_presses = (0, Instant::now());
+                    self.toggle_focus();
+                    return Task::none();
+                }
                 if self.state.fullscreen && !something_open {
                     self.escape_presses = (0, Instant::now());
                     return self.toggle_full_screen();
@@ -8800,6 +8824,56 @@ impl App {
         Task::none()
     }
 
+    /// Focus mode on or off. On: the view goes pageless (the writer's own choice is kept and
+    /// comes back on leaving), the sidebar, thumbnails and full toolbar are hidden, and pages are
+    /// drawn the lightweight way. The document itself is untouched.
+    fn toggle_focus(&mut self) {
+        self.state.open_menu = None;
+        self.state.open_swatch = None;
+        if self.doc.is_none() || self.beta.is_some() {
+            return;
+        }
+        let old = self.metrics();
+        let old_vp = self.viewport_physical();
+        let on = !self.state.focus;
+        if let Some(doc) = self.doc.as_mut() {
+            if on {
+                self.state.focus_restore_pageless = doc.pageless;
+                doc.set_pageless(true);
+            } else {
+                doc.set_pageless(self.state.focus_restore_pageless);
+            }
+        }
+        self.state.focus = on;
+        crate::docview::set_lite(on);
+        if let Some(doc) = &self.doc {
+            doc.source.set_lite_budget(on);
+            if on {
+                // The chapter pages are kept ready for the sidebar, which focus mode hides.
+                doc.source.set_chapter_pins(Vec::new());
+            }
+        }
+        self.reanchor(old, old_vp);
+        self.refresh_document();
+        self.refresh_view();
+        self.refresh_format();
+        if !on {
+            // The sidebar lists did not follow the document while it was hidden.
+            self.refresh_checklist(true);
+        }
+    }
+
+    /// A different document is taking over (or none): focus mode belongs to the one it was
+    /// turned on for, so it ends here without touching the new document's view.
+    fn reset_focus(&mut self) {
+        self.state.focus = false;
+        self.state.focus_restore_pageless = false;
+        crate::docview::set_lite(false);
+        if let Some(doc) = &self.doc {
+            doc.source.set_lite_budget(false);
+        }
+    }
+
     fn toggle_sidebar(&mut self) {
         self.state.open_menu = None;
         self.state.toggle_sidebar();
@@ -9772,7 +9846,13 @@ impl App {
             return;
         };
         let document = doc.editor().document();
-        self.state.pageless = doc.pageless;
+        // Focus mode makes the view pageless without it being the writer's choice: the choice
+        // is what the file remembers and what leaving focus goes back to.
+        self.state.pageless = if self.state.focus {
+            self.state.focus_restore_pageless
+        } else {
+            doc.pageless
+        };
         let setup = doc.editor().page_setup_at_caret();
         let language = self.doc_language();
         let language2 = self.doc_language2();
@@ -9896,6 +9976,8 @@ impl App {
                 Some(_) => stack![home, self.modal_layer(t)].into(),
             };
         };
+        // Focus mode: the document alone on its own paper colour, drawn the lightweight way.
+        let focus = self.state.focus && self.beta.is_none();
         let (compare_added, compare_removed) = self.compare_rects();
         // The canvas uses the geometry the document is laid out with, so a page-setup change
         // resizes the pages as soon as `DocView` has re-paginated.
@@ -9924,7 +10006,12 @@ impl App {
                 selection: doc.selection_rects_on(self.pages_near_view()),
                 find: self.find_match_rects(),
                 spell: self.spell_rects(),
-                players: self.player_overlays(),
+                // Players are placeholders in focus mode: nothing to click or play.
+                players: if focus {
+                    Vec::new()
+                } else {
+                    self.player_overlays()
+                },
                 compare_added: compare_added.clone(),
                 compare_removed: compare_removed.clone(),
                 preedit: self.preedit_overlay(),
@@ -9937,15 +10024,25 @@ impl App {
             },
             Message::Canvas,
         );
+        // In focus mode the window behind the text is the paper itself, so the words sit on one
+        // surface instead of on a page over a separate background.
+        let canvas_colour = if focus {
+            crate::pagetheme::paper(self.settings.page_theme, doc.editor().page_colour())
+                .map_or(iced::Color::WHITE, |[r, g, b, _]| {
+                    iced::Color::from_rgb8(r, g, b)
+                })
+        } else {
+            t.canvas
+        };
         let mut canvas_stack = stack![
             container(canvas)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(move |_| container::background(t.canvas))
+                .style(move |_| container::background(canvas_colour))
         ]
         .width(Length::Fill)
         .height(Length::Fill);
-        if self.state.show_word_count && self.beta.is_none() {
+        if self.state.show_word_count && self.beta.is_none() && !focus {
             canvas_stack = canvas_stack.push(self.word_count_pill(t));
         }
         if self.settings.show_performance {
@@ -9956,7 +10053,7 @@ impl App {
         }
 
         let mut main = row![].height(Length::Fill);
-        if self.state.thumbnails && !doc.pageless {
+        if self.state.thumbnails && !doc.pageless && !focus {
             main = main.push(self.thumbnails_panel(doc.page_total(), t));
         }
         main = main.push(canvas_stack);
@@ -10011,12 +10108,15 @@ impl App {
             draft,
             t,
         ) && self.beta.is_none()
+            && !focus
         {
             main = main.push(sidebar);
         }
 
         let page = if self.beta.is_some() {
             column![self.beta_bar(t), main]
+        } else if focus {
+            column![crate::focus::bar(&self.state, t), main]
         } else {
             column![
                 toolbar::view(&self.state, self.metrics().percent(), t),

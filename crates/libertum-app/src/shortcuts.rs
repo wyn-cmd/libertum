@@ -45,6 +45,8 @@ pub enum Shortcut {
     NewDocument,
     /// F11 (Windows and Linux) or Ctrl+Cmd+F (macOS): full screen on or off.
     FullScreen,
+    /// Cmd/Ctrl+Shift+F: focus mode on or off.
+    Focus,
 }
 
 /// Resolve a key press to a shortcut, if one is bound.
@@ -109,8 +111,12 @@ pub fn lookup(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
         if c.eq_ignore_ascii_case("o") && !modifiers.shift() {
             return Some(Shortcut::Open);
         }
-        if c.eq_ignore_ascii_case("f") && !modifiers.shift() {
-            return Some(Shortcut::Find);
+        if c.eq_ignore_ascii_case("f") {
+            return Some(if modifiers.shift() {
+                Shortcut::Focus
+            } else {
+                Shortcut::Find
+            });
         }
         if c == "," && !modifiers.shift() {
             return Some(Shortcut::Settings);
@@ -270,6 +276,13 @@ pub fn label(shortcut: Shortcut) -> &'static str {
                 "Cmd+F"
             } else {
                 "Ctrl+F"
+            }
+        }
+        Shortcut::Focus => {
+            if cfg!(target_os = "macos") {
+                "Shift+Cmd+F"
+            } else {
+                "Ctrl+Shift+F"
             }
         }
         Shortcut::FindNext => "F3",

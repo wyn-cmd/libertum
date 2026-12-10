@@ -1,4 +1,4 @@
-//! `libertum-model` — document tree, operations, transactions and undo/redo (PLAN §4.1).
+//! `libertum-model` holds the document tree, operations, transactions and undo/redo (PLAN §4.1).
 //!
 //! No I/O, no UI, no layout. Paragraphs own their own text; every mutation goes through an
 //! [`Operation`] whose inverse restores the previous state exactly.

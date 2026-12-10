@@ -15,7 +15,7 @@ use libertum_model::{
 
 use crate::engine::{Engine, EngineStats, FontReport, LayoutOptions, ParagraphLayout};
 use crate::geometry::{Margins, PageGeometry};
-use crate::spike::{ParagraphSnapshot, SpanStyle};
+use crate::spike::{ImageRole, ParagraphSnapshot, SpanStyle};
 
 /// A position in the flow: (paragraph index, line index within the paragraph).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -179,6 +179,7 @@ pub enum Decoration {
         y: f32,
         width: f32,
         height: f32,
+        role: ImageRole,
     },
 }
 
@@ -1895,6 +1896,7 @@ impl LayoutState {
                     y: geo.margins.top + s.y + (image.y - first.top),
                     width: image.width,
                     height: image.height,
+                    role: image.role,
                 });
             }
         }
@@ -2426,6 +2428,7 @@ impl LayoutState {
                     y,
                     width,
                     height,
+                    role,
                 } => {
                     (
                         media.hash(),
@@ -2433,6 +2436,7 @@ impl LayoutState {
                         y.to_bits(),
                         width.to_bits(),
                         height.to_bits(),
+                        role,
                     )
                         .hash(&mut h);
                     (*y, *y + *height)

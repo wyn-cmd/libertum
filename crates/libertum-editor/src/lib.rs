@@ -1,4 +1,4 @@
-//! `libertum-editor` — selection, movement, typing, deletion and plain-text clipboard
+//! `libertum-editor` handles selection, movement, typing, deletion and plain-text clipboard
 //! (PLAN §4.3). UI-agnostic: it can be tested without a window.
 //!
 //! The editor owns the [`Document`] and derives every mutation from a [`DocPosition`], never

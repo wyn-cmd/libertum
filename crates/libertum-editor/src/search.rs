@@ -3,7 +3,7 @@
 //! Search runs over paragraph text only, in body order (table cells included, generated table
 //! of contents entries excluded because they are read-only). A match is a byte range inside
 //! one paragraph, which is exactly what a selection is, so the app can show a match by
-//! selecting it — no separate highlight state, no layout change.
+//! selecting it, with no separate highlight state and no layout change.
 //!
 //! `replace_all` applies every replacement in one undo step: the delete and insert
 //! operations are gathered into a single [`EditBuilder`] transaction, paragraph by paragraph

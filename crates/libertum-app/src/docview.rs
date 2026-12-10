@@ -66,6 +66,9 @@ const PLAN_MARGIN: usize = 128;
 /// moment the visible pages change: they are re-rendered if the reader returns, which a
 /// 200 MB cache of long-passed pages never made cheaper.
 const KEEP_PAGES: usize = 15;
+/// [`KEEP_PAGES`] in the lightweight (focus) view: a page that scrolls back in is drawn again in
+/// a millisecond or two, so far fewer need to stay in memory.
+const LITE_KEEP_PAGES: usize = 6;
 /// The previous plan at the same scale (the page as it was before an edit) stands in for the
 /// current one when at least this much of the page is cached; below it, any other plan that
 /// covers more is used instead.
@@ -88,6 +91,9 @@ const PIN_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// Cap on cached strip bitmaps (bytes of RGBA). A 600 MB working-set ceiling
 /// (2026-11-09); this leaves room for the layout caches and iced's GPU atlas.
 const HANDLE_CACHE_BYTES: usize = 200 * 1024 * 1024;
+/// The strip cache's cap in the lightweight (focus) view, for lower-end machines. Strips are
+/// cheap to draw again, and focus mode has no thumbnails or chapter list to feed.
+const LITE_HANDLE_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// iced_wgpu uploads an image synchronously (in the frame that draws it) only when it is
 /// smaller than this (`MAX_SYNC_SIZE` in `iced_wgpu::image::cache`, 0.14).
 const SYNC_UPLOAD_BYTES: u32 = 2 * 1024 * 1024;
@@ -494,6 +500,19 @@ pub fn set_antialias(on: bool) {
     ANTIALIAS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static LITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether pages are drawn the lightweight way (focus mode): plain tables, no watermark, large
+/// pictures reduced and dithered, linked video and audio as placeholders. It is part of each
+/// strip's identity, like antialiasing, so switching redraws the pages without clearing anything.
+pub fn lite() -> bool {
+    LITE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_lite(on: bool) {
+    LITE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Rows per strip for a page bitmap `width` pixels wide: as tall as possible below the
 /// synchronous-upload limit, capped at [`MAX_BAND_ROWS`].
 pub fn band_rows(width: u32) -> u32 {
@@ -546,11 +565,24 @@ pub fn plan_bands(state: &LayoutState, page: usize, scale: f32) -> Option<BandPl
 
 /// [`plan_bands`] for a given page theme, so a worker keys the strips by the theme it colours
 /// them with.
+#[cfg(test)]
 pub fn plan_bands_with(
     state: &LayoutState,
     page: usize,
     scale: f32,
     theme: crate::settings::PageTheme,
+) -> Option<BandPlan> {
+    plan_bands_for(state, page, scale, theme, lite())
+}
+
+/// [`plan_bands_with`] for a given rendering weight too, so a worker keys the strips by the
+/// weight it draws them with even if focus mode is switched meanwhile.
+pub fn plan_bands_for(
+    state: &LayoutState,
+    page: usize,
+    scale: f32,
+    theme: crate::settings::PageTheme,
+    lite: bool,
 ) -> Option<BandPlan> {
     let page_hash = state.page_content_hash(page)?;
     let (width, height) = page_pixel_size(state, page, scale);
@@ -563,7 +595,7 @@ pub fn plan_bands_with(
         let r = rows.min(height - y0);
         let (top, bottom) = (y0 as f32 / scale, (y0 + r) as f32 / scale);
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (width, r, scale.to_bits(), antialias(), theme).hash(&mut h);
+        (width, r, scale.to_bits(), antialias(), theme, lite).hash(&mut h);
         let mut empty = true;
         // A vertical page's strips cut across its columns, so every strip shows part of every
         // item: the page's items are all in each strip's key, and no strip is blank.
@@ -635,6 +667,28 @@ impl HandleCache {
             tick: 0,
             pinned: std::collections::HashSet::new(),
         }
+    }
+
+    /// Changes the cap, dropping the least recently used strips (pinned ones last) to fit it.
+    fn resize(&mut self, cap: usize) {
+        self.cap = cap;
+        while self.bytes > self.cap && self.map.len() > 1 {
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(k, e)| (self.is_pinned(k), e.tick))
+                .map(|(k, _)| *k);
+            let Some(k) = oldest else { break };
+            if let Some(e) = self.map.remove(&k) {
+                self.bytes -= e.bytes;
+            }
+        }
+    }
+
+    /// Drops every strip (they were drawn the other way and will not be asked for again).
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
     }
 
     /// Replaces the set of pinned (page, scale) pairs.
@@ -1009,6 +1063,18 @@ impl PageSource {
         q.pin_scale = scale;
     }
 
+    /// Switches the strip memory between the normal and the lightweight (focus) budget. The
+    /// strips held were drawn the other way, so they are let go rather than left to age out.
+    pub fn set_lite_budget(&self, on: bool) {
+        let mut cache = lock(&self.cache);
+        cache.clear();
+        cache.resize(if on {
+            LITE_HANDLE_CACHE_BYTES
+        } else {
+            HANDLE_CACHE_BYTES
+        });
+    }
+
     /// Sets the chapter and table-of-contents pages to keep as small pictures, nearest the
     /// reader first (at most [`PIN_CHAPTERS`] are used). They are drawn when the worker has
     /// nothing else to do, and stay in the cache until the set changes.
@@ -1103,8 +1169,8 @@ impl PageSource {
             }
             q.span = Some((lo, hi));
             self.pace.moved();
-            lock(&self.cache)
-                .retain_pages(lo.saturating_sub(KEEP_PAGES), hi.saturating_add(KEEP_PAGES));
+            let keep = if lite() { LITE_KEEP_PAGES } else { KEEP_PAGES };
+            lock(&self.cache).retain_pages(lo.saturating_sub(keep), hi.saturating_add(keep));
         }
         self.pace.want(hi + 1);
         let dir = q.dir;
@@ -2180,6 +2246,7 @@ impl DocView {
                         y,
                         width,
                         height,
+                        ..
                     } if x_pt >= x && x_pt <= x + width && y_pt >= y && y_pt <= y + height => {
                         Some(media.hash())
                     }
@@ -2216,6 +2283,7 @@ impl DocView {
                                 y,
                                 width,
                                 height,
+                                ..
                             } if height > 1.0 && (width / height - PLAYER_ASPECT).abs() < 0.25 => {
                                 Some((
                                     page,
@@ -2771,9 +2839,11 @@ fn spawn_render_worker(
                 // Read once, before the plan, so the strips match the keys they are cached under
                 // even if the setting changes meanwhile (the next request replans).
                 let theme = page_theme();
+                let lite = lite();
+                renderer.set_lite(lite);
                 {
                     let st = layout.read().unwrap_or_else(|e| e.into_inner());
-                    let Some(plan) = plan_bands_with(&st, page, scale, theme) else {
+                    let Some(plan) = plan_bands_for(&st, page, scale, theme, lite) else {
                         continue;
                     };
                     lock(&plans).set(page, scale, plan.clone());
@@ -3853,7 +3923,47 @@ mod tests {
     }
 
     #[test]
+    fn the_lightweight_budget_holds_less_and_lets_go_of_the_strips_of_the_other_view() {
+        let _lite = lock_previews_for_test();
+        let source = queue_source(400);
+        let key = |page| BandKey {
+            page,
+            band: 0,
+            hash: 1,
+            scale_bits: 1.0f32.to_bits(),
+        };
+        let h = || Handle::from_rgba(1, 1, vec![255u8; 4]);
+        source.set_lite_budget(false);
+        {
+            let mut cache = lock(&source.cache);
+            for page in 0..50 {
+                cache.insert(key(page), h(), 1024 * 1024);
+            }
+            assert_eq!(cache.len(), 50, "the normal cap holds fifty megabytes");
+        }
+        source.set_lite_budget(true);
+        assert_eq!(lock(&source.cache).len(), 0, "the other view's strips go");
+        {
+            let mut cache = lock(&source.cache);
+            for page in 0..100 {
+                cache.insert(key(page), h(), 1024 * 1024);
+            }
+            assert_eq!(cache.len(), 48, "the lightweight cap is 48 MB");
+            assert!(cache.contains(&key(99)), "the newest stay");
+            assert!(!cache.contains(&key(0)), "the oldest go");
+        }
+        source.set_lite_budget(false);
+        assert_eq!(lock(&source.cache).len(), 0);
+        let mut cache = lock(&source.cache);
+        for page in 0..100 {
+            cache.insert(key(page), h(), 1024 * 1024);
+        }
+        assert_eq!(cache.len(), 100, "back to the normal cap");
+    }
+
+    #[test]
     fn a_long_scroll_keeps_only_the_strips_near_where_the_view_is() {
+        let _lite = lock_previews_for_test();
         let source = queue_source(400);
         let h = || Handle::from_rgba(1, 1, vec![255u8; 4]);
         let key = |page| BandKey {
