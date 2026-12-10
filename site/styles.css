@@ -97,8 +97,11 @@ img {
 
 .wordmark {
   display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 10px;
+  white-space: nowrap;
   font-family: var(--serif);
   font-size: 1.25rem;
   font-weight: 700;
@@ -109,6 +112,7 @@ img {
 .wordmark-logo {
   width: 30px;
   height: 30px;
+  flex-shrink: 0;
   border-radius: 7px;
   transition: transform 0.28s var(--ease);
 }
@@ -163,9 +167,9 @@ img {
 
 .intro-grid {
   display: grid;
-  grid-template-columns: 1.25fr 0.75fr;
-  gap: 32px;
-  align-items: end;
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: 40px;
+  align-items: center;
   margin-bottom: 36px;
   animation: fade-up 0.55s var(--ease) both;
 }
