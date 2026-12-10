@@ -8,7 +8,15 @@
   <link rel="icon" href="assets/logo.ico" sizes="any">
   <link rel="icon" type="image/png" href="assets/logo.png">
   <link rel="apple-touch-icon" href="assets/logo.png">
-  <link rel="stylesheet" href="styles.css?v=2">
+  <link rel="stylesheet" href="styles.css?v=3">
+  <script>
+    (function () {
+      var saved = localStorage.getItem("libertum-theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.dataset.theme = saved;
+      }
+    })();
+  </script>
 </head>
 <body>
   <header class="topbar">
@@ -22,6 +30,22 @@
         <a href="#formats">Formats</a>
         <a href="#download">Download</a>
         <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener">GitHub</a>
+        <button type="button" id="site-theme-toggle" class="theme-toggle" aria-label="Switch light or dark theme" title="Switch light or dark theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path>
+            <path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path>
+            <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
       </nav>
     </div>
   </header>
@@ -190,6 +214,31 @@
 
     btnLight.addEventListener("click", () => setHeroShot("assets/main-light.png", btnLight, btnDark));
     btnDark.addEventListener("click", () => setHeroShot("assets/main-dark.png", btnDark, btnLight));
+
+    const themeToggle = document.getElementById("site-theme-toggle");
+    function isDarkActive() {
+      const explicit = document.documentElement.dataset.theme;
+      if (explicit === "dark") return true;
+      if (explicit === "light") return false;
+      return window.matchMedia("(prefers-color-scheme: dark)").matches;
+    }
+
+    if (isDarkActive()) {
+      heroShot.src = "assets/main-dark.png";
+      btnDark.classList.add("active");
+      btnLight.classList.remove("active");
+    }
+
+    themeToggle.addEventListener("click", () => {
+      const next = isDarkActive() ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem("libertum-theme", next);
+      if (next === "dark") {
+        setHeroShot("assets/main-dark.png", btnDark, btnLight);
+      } else {
+        setHeroShot("assets/main-light.png", btnLight, btnDark);
+      }
+    });
 
     const lightbox = document.getElementById("lightbox");
     const lightboxImg = document.getElementById("lightbox-img");
