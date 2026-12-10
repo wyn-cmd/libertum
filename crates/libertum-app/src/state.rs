@@ -1013,6 +1013,7 @@ choice_enum!(ViewAction {
     WordCount => s::VIEW_WORD_COUNT,
     Booklet => s::VIEW_BOOKLET,
     Pageless => s::VIEW_PAGELESS,
+    Focus => s::VIEW_FOCUS,
 });
 
 choice_enum!(InsertAction {
@@ -1146,6 +1147,11 @@ pub struct AppState {
     pub compare: bool,
     /// Pageless view: one endless column instead of pages.
     pub pageless: bool,
+    /// Focus mode: just the words on the paper, a minimal formatting bar, no sidebar, and a
+    /// lighter way of drawing the document. `pageless` keeps the writer's own choice while it
+    /// is on: [`AppState::focus_restore_pageless`] is what leaving goes back to.
+    pub focus: bool,
+    pub focus_restore_pageless: bool,
     pub format: FormatState,
     /// The font popup's list: the machine's installed families once a document is open.
     pub fonts: Vec<FontName>,
@@ -1200,6 +1206,8 @@ impl Default for AppState {
             booklet: false,
             compare: false,
             pageless: false,
+            focus: false,
+            focus_restore_pageless: false,
             format: FormatState::default(),
             fonts: FONT_FAMILIES
                 .iter()

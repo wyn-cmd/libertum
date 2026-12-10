@@ -2,7 +2,16 @@
 
 Update this file at the end of every unit of work: what changed, what's verified, and what's next. Keep it short and current. History lives in `docs/decisions.md` (newest first) and `docs/spikes.md`.
 
-_Last updated 2026-12-10 (release 0.8.3, frame rate options and cheaper typing)._
+_Last updated 2026-12-10 (release 0.9.0, Focus Mode and lightweight rendering)._
+
+## Release 0.9.0 (2026-12-10) Focus Mode and lightweight rendering
+
+- **Focus Mode.** View > Focus Mode (Ctrl+Shift+F or Shift+Cmd+F on macOS) hides the full toolbar, sidebar and page thumbnails, enters pageless layout while active, and restores the previous layout on exit.
+- **Focus bar.** A minimal top bar provides bold, italic, underline, H1 to H3, bulleted lists and Exit Focus.
+- **Lightweight rendering.** Focus Mode turns on `PageRenderer::set_lite`, skipping watermarks, drawing plain tables, reducing and dithering large pictures while keeping QR codes sharp, and showing placeholders for linked video and audio. It also lowers the strip cache and kept-page budgets in `docview` and clears chapter pins while active.
+- **Measurement.** Added `crates/libertum-app/examples/focus_cost.rs` to compare cold and warm rasterisation times with and without lite rendering.
+- Notes `docs/RELEASE-0.9.0.md`.
+- Verified fmt and the workspace test suite.
 
 ## Release 0.8.3 (2026-12-10) frame rate options, cheaper typing, Chapter Items card
 

@@ -13,6 +13,7 @@ mod bench;
 mod beta;
 mod canvas;
 mod docview;
+mod focus;
 mod fps;
 mod home;
 mod icons;

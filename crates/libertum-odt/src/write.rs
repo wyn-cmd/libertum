@@ -4,8 +4,8 @@
 //! kept (pictures, meta data, settings, custom parts) stays in the package unchanged, and the
 //! `mimetype` entry is written first and stored by [`Package::write_odf`].
 //!
-//! Common paragraph styles come from the model's style sheet. Direct formatting — a
-//! paragraph's `ParaFormat`, a run's `CharFormat` — is written as automatic styles, generated
+//! Common paragraph styles come from the model's style sheet. Direct formatting (a
+//! paragraph's `ParaFormat`, a run's `CharFormat`) is written as automatic styles, generated
 //! once per distinct property set and reused, as PLAN §6.3 asks.
 
 use std::collections::{HashMap, HashSet};

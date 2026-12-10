@@ -19,7 +19,7 @@ use libertum_model::{
     Align, Ligatures, LineSpacing, MAX_TAB_STOPS, TabStopKind, TabStops, VerticalAlign,
 };
 
-use crate::spike::{SpanStyle, SpikeParagraph};
+use crate::spike::{ImageRole, SpanStyle, SpikeParagraph};
 
 /// Brush carried through parley for each span: its straight RGBA colour, its highlight if
 /// any (the renderer paints that behind the glyphs), and how far superscript or subscript
@@ -363,6 +363,7 @@ pub struct PlacedImage {
     pub width: f32,
     pub height: f32,
     pub media: Arc<libertum_model::Media>,
+    pub role: ImageRole,
 }
 
 /// Ruby text placed over its base: the reading's own layout, and where it goes in the
@@ -1156,6 +1157,7 @@ impl Engine {
                         width: b.width,
                         height: b.height,
                         media: image.media.clone(),
+                        role: image.role,
                     });
                 }
             }

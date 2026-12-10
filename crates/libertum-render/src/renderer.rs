@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use libertum_layout::parley::PositionedLayoutItem;
-use libertum_layout::{Decoration, INK_OVERHANG, LEADER_PITCH_PT, LayoutState, ParagraphLayout};
+use libertum_layout::{
+    Decoration, INK_OVERHANG, ImageRole, LEADER_PITCH_PT, LayoutState, ParagraphLayout,
+};
 use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
 
 use crate::glyphs::{GlyphCache, GlyphRequest};
@@ -35,6 +37,9 @@ pub struct PageRenderer {
     watermark: Option<(u64, Arc<Pixmap>, f32)>,
     /// Smooth (antialiased) text, dots and turned images; false gives hard pixel edges.
     antialias: bool,
+    /// The lightweight (focus) view: no watermark, plain tables, large pictures reduced and
+    /// dithered, linked video and audio as placeholders.
+    lite: bool,
 }
 
 impl Default for PageRenderer {
@@ -52,7 +57,18 @@ impl PageRenderer {
             images: ImageCache::new(),
             watermark: None,
             antialias: true,
+            lite: false,
         }
+    }
+
+    /// Turns the lightweight rendering of the focus view on or off (off by default). It is part
+    /// of the page cache key, so cached pages are never served stale.
+    pub fn set_lite(&mut self, on: bool) {
+        self.lite = on;
+    }
+
+    pub fn lite(&self) -> bool {
+        self.lite
     }
 
     /// Turns antialiasing of text, leader dots and turned images on or off (on by default).
@@ -93,7 +109,8 @@ impl PageRenderer {
         let key = PageKey {
             page: page_index,
             content_hash: state.page_content_hash(page_index)?
-                ^ if self.antialias { 0 } else { HARD_EDGE_SALT },
+                ^ if self.antialias { 0 } else { HARD_EDGE_SALT }
+                ^ if self.lite { LITE_SALT } else { 0 },
             scale_bits: scale.to_bits(),
         };
         if let Some(p) = self.pages.get(&key) {
@@ -140,8 +157,10 @@ impl PageRenderer {
         let shift = y0 as f32 / scale;
         let band_end = (y0 + rows) as f32 / scale;
 
-        // The watermark lies under everything else.
-        if let Some(watermark) = state.page_watermark(page_index) {
+        // The watermark lies under everything else (the lightweight view leaves it out).
+        if !self.lite
+            && let Some(watermark) = state.page_watermark(page_index)
+        {
             self.draw_watermark(&mut pm, &watermark, shift, scale, None);
         }
 
@@ -152,6 +171,7 @@ impl PageRenderer {
             shift,
             Some(band_end),
             false,
+            self.lite,
             &mut |x, y, w, h, colour| {
                 fill_rect(&mut pm, x, y, w, h, colour, scale);
             },
@@ -200,6 +220,7 @@ impl PageRenderer {
                     y,
                     width,
                     height,
+                    role,
                 } => {
                     // Skip images wholly outside the band; they are never decoded for it.
                     if y + height < shift || y > band_end {
@@ -209,10 +230,13 @@ impl PageRenderer {
                     let top = ((y - shift) * scale).round();
                     let w = (width * scale).round().max(1.0) as u32;
                     let h = (height * scale).round().max(1.0) as u32;
-                    if !self
-                        .images
-                        .draw(&mut pm, &media, left as i32, top as i32, w, h)
-                    {
+                    if !self.draw_picture(
+                        &mut pm,
+                        &media,
+                        role,
+                        (left as i32, top as i32, w, h),
+                        scale,
+                    ) {
                         // A damaged image: a grey box where it would be.
                         fill_rect(
                             &mut pm,
@@ -228,6 +252,40 @@ impl PageRenderer {
             }
         }
         Some(pm)
+    }
+
+    /// Draws one picture into the device rectangle `(left, top, width, height)`. Returns false
+    /// for a picture that does not decode (the caller draws its own placeholder).
+    ///
+    /// The lightweight view draws a linked video or audio player as a placeholder box, keeps a
+    /// QR code and any small picture as they are, and reduces and dithers the rest.
+    fn draw_picture(
+        &mut self,
+        pm: &mut Pixmap,
+        media: &libertum_model::Media,
+        role: ImageRole,
+        (left, top, width, height): (i32, i32, u32, u32),
+        scale: f32,
+    ) -> bool {
+        if !self.lite {
+            return self.images.draw(pm, media, left, top, width, height);
+        }
+        match role {
+            ImageRole::Video | ImageRole::Audio => {
+                draw_media_placeholder(pm, role, (left, top, width, height));
+                true
+            }
+            ImageRole::QrCode => self.images.draw(pm, media, left, top, width, height),
+            ImageRole::Picture => {
+                let longest = width.max(height) as f32 / scale.max(0.01);
+                if longest <= crate::images::LITE_SMALL_PT {
+                    self.images.draw(pm, media, left, top, width, height)
+                } else {
+                    self.images
+                        .draw_reduced(pm, media, left, top, width, height)
+                }
+            }
+        }
     }
 
     /// Draws a watermark into a band whose top is `shift` page points down the page.
@@ -349,12 +407,23 @@ impl PageRenderer {
             shift: y0 as f32 / scale,
             y0: y0 as i32,
         };
-        if let Some(watermark) = state.page_watermark(page_index) {
+        if !self.lite
+            && let Some(watermark) = state.page_watermark(page_index)
+        {
             self.draw_watermark(&mut pm, &watermark, turn.shift, scale, Some(turn));
         }
-        draw_tables(page, &geo, 0.0, None, false, &mut |x, y, w, h, colour| {
-            fill_turned(&mut pm, turn, x, y, w, h, colour, scale);
-        });
+        let lite = self.lite;
+        draw_tables(
+            page,
+            &geo,
+            0.0,
+            None,
+            false,
+            lite,
+            &mut |x, y, w, h, colour| {
+                fill_turned(&mut pm, turn, x, y, w, h, colour, scale);
+            },
+        );
         // Upright tables are on the sheet itself, drawn as on any horizontal page.
         draw_tables(
             page,
@@ -362,6 +431,7 @@ impl PageRenderer {
             turn.shift,
             None,
             true,
+            lite,
             &mut |x, y, w, h, colour| {
                 fill_rect(&mut pm, x, y, w, h, colour, scale);
             },
@@ -445,6 +515,7 @@ impl PageRenderer {
                     y,
                     width,
                     height,
+                    role,
                 } => {
                     // The layout box of a picture on a vertical page has its width and height
                     // swapped (`ParagraphSnapshot::set_vertical`), so turned back onto the sheet
@@ -457,7 +528,7 @@ impl PageRenderer {
                     let top = (by * scale).round() as i32 - turn.y0;
                     let w_px = (bw * scale).round().max(1.0) as u32;
                     let h_px = (bh * scale).round().max(1.0) as u32;
-                    if !self.images.draw(&mut pm, &media, left, top, w_px, h_px) {
+                    if !self.draw_picture(&mut pm, &media, role, (left, top, w_px, h_px), scale) {
                         fill_turned(&mut pm, turn, x, y, width, height, IMAGE_PLACEHOLDER, scale);
                     }
                 }
@@ -780,6 +851,7 @@ fn draw_tables(
     shift: f32,
     band_end: Option<f32>,
     upright: bool,
+    lite: bool,
     fill: &mut dyn FnMut(f32, f32, f32, f32, [u8; 4]),
 ) {
     for table in page.tables.iter().filter(|t| t.upright == upright) {
@@ -787,7 +859,8 @@ fn draw_tables(
         if band_end.is_some_and(|end| top + table.height < 0.0 || top > end) {
             continue;
         }
-        for cell in &table.cells {
+        // The lightweight view draws no cell shading, and keeps every border to a hairline.
+        for cell in table.cells.iter().filter(|_| !lite) {
             if let Some(colour) = cell.fill {
                 fill(
                     geo.margins.left + cell.x,
@@ -800,7 +873,11 @@ fn draw_tables(
         }
         if table.borders.is_visible() {
             let colour = table.borders.colour;
-            let line = table.borders.width_pt.max(0.5);
+            let line = if lite {
+                LITE_BORDER_PT
+            } else {
+                table.borders.width_pt.max(0.5)
+            };
             let x = geo.margins.left + table.x;
             // The top line, cell by cell: a cell that continues the one above has none.
             for cell in table.cells.iter().filter(|cell| cell.top) {
@@ -832,6 +909,12 @@ fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: [u8; 4], sc
     }
 }
 
+/// Mixed into a page's cache key in the lightweight view.
+const LITE_SALT: u64 = 0xC2B2_AE3D_27D4_EB4F;
+
+/// Width of every table border in the lightweight view, points.
+const LITE_BORDER_PT: f32 = 0.75;
+
 /// Mixed into a page's cache key when antialiasing is off.
 const HARD_EDGE_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -840,6 +923,57 @@ const WATERMARK_MAX_RASTER_SCALE: f32 = 2.0;
 
 /// Fill of the box drawn in place of an image that does not decode.
 pub const IMAGE_PLACEHOLDER: [u8; 4] = [214, 214, 214, 255];
+
+/// The box the lightweight view draws for a linked video or audio player: a flat grey panel with
+/// a frame, and a play triangle (video) or level bars (audio) in the middle. Device pixels.
+fn draw_media_placeholder(pm: &mut Pixmap, role: ImageRole, (x, y, w, h): (i32, i32, u32, u32)) {
+    let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+    let mut paint = Paint {
+        anti_alias: false,
+        ..Paint::default()
+    };
+    let mut rect = |rx: f32, ry: f32, rw: f32, rh: f32, colour: [u8; 4]| {
+        paint.set_color_rgba8(colour[0], colour[1], colour[2], colour[3]);
+        if let Some(r) = Rect::from_xywh(rx, ry, rw.max(1.0), rh.max(1.0)) {
+            pm.fill_rect(r, &paint, Transform::identity(), None);
+        }
+    };
+    const FRAME: [u8; 4] = [150, 150, 150, 255];
+    const MARK: [u8; 4] = [96, 96, 96, 255];
+    rect(x, y, w, h, IMAGE_PLACEHOLDER);
+    rect(x, y, w, 1.0, FRAME);
+    rect(x, y + h - 1.0, w, 1.0, FRAME);
+    rect(x, y, 1.0, h, FRAME);
+    rect(x + w - 1.0, y, 1.0, h, FRAME);
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let unit = (h.min(w) * 0.5).max(4.0);
+    match role {
+        ImageRole::Video => {
+            // A right-pointing triangle, one scanline at a time.
+            let half = unit / 2.0;
+            let rows = unit.round() as i32;
+            for i in 0..rows {
+                let t = (i as f32 + 0.5) / rows as f32;
+                let across = (1.0 - (2.0 * t - 1.0).abs()) * unit * 0.8;
+                rect(cx - half * 0.6, cy - half + i as f32, across, 1.0, MARK);
+            }
+        }
+        _ => {
+            // Four level bars, like an equaliser.
+            let bar = (unit / 6.0).max(1.0).round();
+            for (i, share) in [0.4_f32, 0.8, 0.55, 0.3].into_iter().enumerate() {
+                let bh = (unit * share).max(2.0).round();
+                rect(
+                    cx - bar * 4.0 + i as f32 * bar * 2.0,
+                    cy + unit / 2.0 - bh,
+                    bar,
+                    bh,
+                    MARK,
+                );
+            }
+        }
+    }
+}
 
 /// Size of a leader dot, points.
 const LEADER_DOT_PT: f32 = 0.9;

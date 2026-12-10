@@ -210,6 +210,14 @@ fn a_table_draws_its_cell_fill_and_borders() {
 }
 
 fn image_state(media: std::sync::Arc<libertum_model::Media>, size_pt: (f32, f32)) -> LayoutState {
+    named_image_state(media, size_pt, "")
+}
+
+fn named_image_state(
+    media: std::sync::Arc<libertum_model::Media>,
+    size_pt: (f32, f32),
+    name: &str,
+) -> LayoutState {
     use libertum_model::{BlockId, Document, InlineImage, Paragraph};
     let mut p = Paragraph::new(BlockId(1), "");
     p.set_images(vec![InlineImage {
@@ -218,7 +226,7 @@ fn image_state(media: std::sync::Arc<libertum_model::Media>, size_pt: (f32, f32)
         width_pt: size_pt.0,
         height_pt: size_pt.1,
         alt: String::new(),
-        name: String::new(),
+        name: name.to_owned(),
     }]);
     let doc = Document::from_paragraphs(vec![p]);
     let mut s = LayoutState::from_document(&doc, PageGeometry::a4(), LayoutOptions::default());
@@ -780,4 +788,180 @@ fn a_picture_in_a_column_is_centred_on_the_text_not_hung_from_its_left() {
     // 11 pt text share a centre line (within 3 pt), where hung from the left it would be 24 pt off.
     let gap = (middle(&red) - middle(&dark)).abs() / 2.0;
     assert!(gap < 3.0, "picture and text centres are {gap} pt apart");
+}
+
+// ------------------------------------------------------------- lightweight (focus) rendering
+
+/// A picture with many colours (a gradient), so reducing and dithering it is visible.
+fn gradient(side: u32) -> std::sync::Arc<libertum_model::Media> {
+    let mut rgba = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            rgba.extend([(x * 255 / side) as u8, (y * 255 / side) as u8, 128, 255]);
+        }
+    }
+    libertum_formats_common::media::png_from_rgba(side, side, rgba).expect("png")
+}
+
+fn lite_renderer() -> PageRenderer {
+    let mut r = PageRenderer::default();
+    r.set_lite(true);
+    r
+}
+
+/// Distinct colours inside the rectangle (x, y, w, h) of a page.
+fn colours_in(pm: &libertum_render::Pixmap, (x, y, w, h): (u32, u32, u32, u32)) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for yy in y..y + h {
+        for xx in x..x + w {
+            seen.insert(pixel(pm, xx, yy));
+        }
+    }
+    seen.len()
+}
+
+#[test]
+fn lite_rendering_draws_no_table_shading_but_keeps_the_borders() {
+    use libertum_model::{BlockId, Document, Operation, Paragraph};
+    let mut doc = Document::from_paragraphs(vec![Paragraph::new(BlockId(1), "Before")]);
+    let mut table = doc.new_table(1, 1, 300.0);
+    table.rows[0].cells[0].fill = Some([220, 30, 30, 255]);
+    table.rows[0].cells[0].paragraphs[0].insert_text(0, "inside");
+    doc.apply(Operation::InsertTable { index: 1, table })
+        .expect("table");
+    let mut st = LayoutState::from_document(&doc, PageGeometry::a4(), LayoutOptions::default());
+    st.paginate_all();
+    let draw = st.pages()[0].tables.first().expect("table draw");
+    let left = (st.geometry().margins.left + draw.x) as u32;
+    let top = (st.geometry().margins.top + draw.y) as u32;
+
+    let full = PageRenderer::default()
+        .render_page(&st, 0, 1.0)
+        .expect("page");
+    let lite = lite_renderer().render_page(&st, 0, 1.0).expect("page");
+    let [r, g, _] = pixel(&full, left + 6, top + 6);
+    assert!(r > 170 && g < 90, "the full render shades the cell");
+    assert_eq!(
+        pixel(&lite, left + 6, top + 6),
+        [255, 255, 255],
+        "lite leaves it unshaded"
+    );
+    let [r, g, b] = pixel(&lite, left + 40, top);
+    assert!(r < 120 && g < 120 && b < 120, "lite still draws the border");
+}
+
+#[test]
+fn lite_rendering_leaves_out_the_watermark() {
+    use libertum_model::{BlockId, Document, Paragraph, Watermark};
+    let mut doc = Document::from_paragraphs(vec![Paragraph::new(BlockId(1), "")]);
+    doc.sections[0].watermark = Watermark::new("WATERMARK", false);
+    let mut s = LayoutState::from_document(&doc, PageGeometry::a4(), LayoutOptions::default());
+    s.paginate_all();
+    if !has_fonts(&s) {
+        return;
+    }
+    let (cx, cy) = (298, 421);
+    let area = (cx - 200, cy - 40, 400, 80);
+    let full = PageRenderer::default()
+        .render_page(&s, 0, 1.0)
+        .expect("page");
+    let lite = lite_renderer().render_page(&s, 0, 1.0).expect("page");
+    assert!(
+        colours_in(&full, area) > 1,
+        "the full render has a watermark"
+    );
+    assert_eq!(colours_in(&lite, area), 1, "lite has bare paper there");
+}
+
+#[test]
+fn lite_rendering_reduces_and_dithers_large_pictures_and_keeps_small_ones() {
+    let media = gradient(600);
+    // Large: 300 pt on a side. Reduced to few levels per channel (4 levels: at most 4^3 colours).
+    let big = image_state(media.clone(), (300.0, 300.0));
+    if !has_fonts(&big) {
+        return;
+    }
+    let area = (72, 72, 300, 300);
+    let full = PageRenderer::default()
+        .render_page(&big, 0, 1.0)
+        .expect("page");
+    let lite = lite_renderer().render_page(&big, 0, 1.0).expect("page");
+    assert!(
+        colours_in(&full, area) > 200,
+        "the full render keeps the gradient"
+    );
+    let reduced = colours_in(&lite, area);
+    assert!(
+        reduced > 4 && reduced <= 64,
+        "lite is dithered to a few colours: {reduced}"
+    );
+
+    // Small: 60 pt, the same pixels in both.
+    let small = image_state(media, (60.0, 60.0));
+    let full = PageRenderer::default()
+        .render_page(&small, 0, 1.0)
+        .expect("page");
+    let lite = lite_renderer().render_page(&small, 0, 1.0).expect("page");
+    for (x, y) in [(75, 75), (100, 100), (120, 90), (130, 130)] {
+        assert_eq!(
+            pixel(&lite, x, y),
+            pixel(&full, x, y),
+            "small pictures are untouched"
+        );
+    }
+}
+
+#[test]
+fn lite_rendering_keeps_a_qr_code_crisp_at_any_size() {
+    let media = gradient(300);
+    let s = named_image_state(media, (250.0, 250.0), "qr:hello");
+    if !has_fonts(&s) {
+        return;
+    }
+    let full = PageRenderer::default()
+        .render_page(&s, 0, 1.0)
+        .expect("page");
+    let lite = lite_renderer().render_page(&s, 0, 1.0).expect("page");
+    for (x, y) in [(80, 80), (150, 200), (250, 120), (300, 300)] {
+        assert_eq!(pixel(&lite, x, y), pixel(&full, x, y));
+    }
+}
+
+#[test]
+fn lite_rendering_shows_linked_video_and_audio_as_placeholders() {
+    let media = gradient(300);
+    for name in [
+        "video:https://example.com/clip",
+        "audio:https://example.com/track",
+    ] {
+        let s = named_image_state(media.clone(), (200.0, 120.0), name);
+        if !has_fonts(&s) {
+            return;
+        }
+        let full = PageRenderer::default()
+            .render_page(&s, 0, 1.0)
+            .expect("page");
+        let lite = lite_renderer().render_page(&s, 0, 1.0).expect("page");
+        assert_ne!(
+            pixel(&full, 76, 76),
+            [214, 214, 214],
+            "the full render shows the preview"
+        );
+        assert_eq!(
+            pixel(&lite, 76, 76),
+            [214, 214, 214],
+            "lite shows a grey box for {name}"
+        );
+    }
+}
+
+#[test]
+fn lite_pages_have_their_own_cache_entries() {
+    let s = state();
+    let mut renderer = PageRenderer::default();
+    let a = renderer.cached_page(&s, 0, 1.0).expect("page");
+    renderer.set_lite(true);
+    let b = renderer.cached_page(&s, 0, 1.0).expect("page");
+    assert!(!std::sync::Arc::ptr_eq(&a, &b));
+    assert_eq!(renderer.stats().page_cache_pages, 2);
 }

@@ -202,7 +202,7 @@ fn zoom_button<'a>(
 
 /// The look of every toolbar button: clear at rest, tinted while its menu is open, shaded on
 /// hover and press.
-fn tool_style(t: Tokens, active: bool, status: button::Status) -> button::Style {
+pub fn tool_style(t: Tokens, active: bool, status: button::Status) -> button::Style {
     let background = match status {
         button::Status::Pressed => Some(t.pressed.into()),
         button::Status::Hovered => Some(t.hover.into()),
@@ -536,6 +536,15 @@ fn entries(menu: Menu, state: &AppState) -> Vec<Entry> {
             Entry::item(s::VIEW_PAGELESS, Message::View(ViewAction::Pageless))
                 .checked(state.pageless),
             Entry::item(
+                if state.focus {
+                    s::VIEW_EXIT_FOCUS
+                } else {
+                    s::VIEW_FOCUS
+                },
+                Message::View(ViewAction::Focus),
+            )
+            .shortcut(shortcuts::label(Shortcut::Focus)),
+            Entry::item(
                 s::VIEW_COMPARE,
                 Message::Compare(crate::app::CompareMsg::Toggle),
             )
@@ -709,7 +718,7 @@ fn table_entries(state: &AppState) -> Vec<Entry> {
 
 const MENU_WIDTH: f32 = 232.0;
 /// A menu taller than this scrolls (the Insert menu grows when the caret is in a table).
-const MENU_MAX_HEIGHT: f32 = 420.0;
+const MENU_MAX_HEIGHT: f32 = 440.0;
 
 /// The open dropdown, positioned under its toolbar button. Fills the window so the caller can
 /// stack it directly.

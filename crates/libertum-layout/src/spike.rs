@@ -150,6 +150,18 @@ fn image_aware_align(p: &Paragraph, align: Align) -> Align {
     }
 }
 
+/// What an inline image stands for. Layout draws every role the same; a renderer that wants
+/// to be cheap (the focus view) treats them differently: a QR code stays crisp, a linked video
+/// or audio player becomes a placeholder, and a large picture is reduced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageRole {
+    #[default]
+    Picture,
+    QrCode,
+    Video,
+    Audio,
+}
+
 /// An inline image as layout sees it: where it sits, how large it is drawn and what it
 /// shows. The bytes are shared with the model (`Arc`), never copied or decoded here.
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +170,7 @@ pub struct ImageSnapshot {
     pub width_pt: f32,
     pub height_pt: f32,
     pub media: Arc<libertum_model::Media>,
+    pub role: ImageRole,
 }
 
 /// A note as layout sees it: kind, anchor, text and computed number.
@@ -304,6 +317,15 @@ impl ParagraphSnapshot {
                     width_pt: image.width_pt,
                     height_pt: image.height_pt,
                     media: image.media.clone(),
+                    role: if image.qr_text().is_some() {
+                        ImageRole::QrCode
+                    } else {
+                        match image.link().map(|link| link.kind) {
+                            Some(libertum_model::MediaKind::Video) => ImageRole::Video,
+                            Some(libertum_model::MediaKind::Audio) => ImageRole::Audio,
+                            _ => ImageRole::Picture,
+                        }
+                    },
                 })
                 .collect(),
         }

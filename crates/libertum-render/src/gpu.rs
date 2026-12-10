@@ -246,6 +246,7 @@ pub fn build_scene(state: &LayoutState, page_index: usize) -> Option<Scene> {
                 y,
                 width,
                 height,
+                ..
             } => {
                 let target = Rect::new(
                     f64::from(x),
