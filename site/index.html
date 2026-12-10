@@ -8,7 +8,7 @@
   <link rel="icon" href="assets/logo.ico" sizes="any">
   <link rel="icon" type="image/png" href="assets/logo.png">
   <link rel="apple-touch-icon" href="assets/logo.png">
-  <link rel="stylesheet" href="styles.css?v=3">
+  <link rel="stylesheet" href="styles.css?v=4">
   <script>
     (function () {
       var saved = localStorage.getItem("libertum-theme");
@@ -147,30 +147,37 @@
     <section id="download" class="band">
       <div class="wrap">
         <div class="download-head">
-          <h2>Download Libertum 0.9.0</h2>
-          <p>Prebuilt installers and packages are published on GitHub Releases with SHA-256 checksums.</p>
+          <h2>Download Libertum <span data-release-version>0.9.0</span></h2>
+          <p>Click a card or pick a package format below to download directly from GitHub Releases. Checksums are in <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener" class="link-subtle">SHA256SUMS</a>.</p>
         </div>
         <div class="platforms">
-          <div class="platform">
+          <a class="platform platform-link" data-asset="Libertum-Setup.exe" href="https://github.com/wyn-cmd/libertum/releases/latest/download/Libertum-Setup.exe">
             <div>
               <h3>Windows</h3>
               <p>64-bit installer (Libertum-Setup.exe) for Windows 10 and 11.</p>
             </div>
-            <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener">Download for Windows <span class="arrow" aria-hidden="true">-&gt;</span></a>
-          </div>
-          <div class="platform">
+            <span class="platform-cta">Download .exe <span class="arrow" aria-hidden="true">-&gt;</span></span>
+          </a>
+          <div class="platform platform-clickable" data-default-download="macos-arm64.dmg">
             <div>
               <h3>macOS</h3>
-              <p>DMG and ZIP bundles for both Apple Silicon and Intel Macs.</p>
+              <p>DMG bundles for Apple Silicon and Intel Macs.</p>
             </div>
-            <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener">Download for macOS <span class="arrow" aria-hidden="true">-&gt;</span></a>
+            <div class="pkg-links">
+              <a class="pkg-btn primary" data-asset-match="macos-arm64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/Libertum-0.9.0-macos-arm64.dmg">Apple Silicon (.dmg)</a>
+              <a class="pkg-btn" data-asset-match="macos-x64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/Libertum-0.9.0-macos-x64.dmg">Intel (.dmg)</a>
+            </div>
           </div>
-          <div class="platform">
+          <div class="platform platform-clickable" data-default-download=".AppImage">
             <div>
               <h3>Linux</h3>
-              <p>Packages in .deb, .rpm, and portable .AppImage formats for x86_64.</p>
+              <p>Packages in AppImage, deb, and rpm formats for x86_64.</p>
             </div>
-            <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener">Download for Linux <span class="arrow" aria-hidden="true">-&gt;</span></a>
+            <div class="pkg-links">
+              <a class="pkg-btn primary" data-asset-match=".AppImage" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/Libertum-0.9.0-x86_64.AppImage">.AppImage</a>
+              <a class="pkg-btn" data-asset-match="_amd64.deb" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/libertum_0.9.0_amd64.deb">.deb</a>
+              <a class="pkg-btn" data-asset-match=".x86_64.rpm" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/libertum-0.9.0-1.x86_64.rpm">.rpm</a>
+            </div>
           </div>
         </div>
         <p class="fine-print">Release builds are currently unsigned. Windows SmartScreen may warn on first run, and on macOS you can right-click the app and choose Open.</p>
@@ -263,6 +270,38 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") closeLightbox();
     });
+
+    // Make multi-package download cards clickable anywhere on the card
+    document.querySelectorAll(".platform-clickable").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("a")) return;
+        const primary = card.querySelector(".pkg-btn.primary");
+        if (primary && primary.href) {
+          window.location.href = primary.href;
+        }
+      });
+    });
+
+    // Keep direct download links synced to the latest GitHub release assets
+    fetch("https://api.github.com/repos/wyn-cmd/libertum/releases/latest")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((rel) => {
+        if (!rel || !Array.isArray(rel.assets) || rel.assets.length === 0) return;
+        const ver = (rel.tag_name || "").replace(/^v/, "");
+        if (ver) {
+          document.querySelectorAll("[data-release-version]").forEach((el) => {
+            el.textContent = ver;
+          });
+        }
+        document.querySelectorAll("[data-asset-match]").forEach((link) => {
+          const suffix = link.getAttribute("data-asset-match");
+          const found = rel.assets.find((a) => a.name && a.name.endsWith(suffix));
+          if (found && found.browser_download_url) {
+            link.href = found.browser_download_url;
+          }
+        });
+      })
+      .catch(() => {});
   </script>
 </body>
 </html>

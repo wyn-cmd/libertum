@@ -540,6 +540,7 @@ img {
   flex-direction: column;
   justify-content: space-between;
   gap: 16px;
+  cursor: pointer;
   transition: transform 0.24s var(--ease), border-color 0.24s var(--ease), box-shadow 0.24s var(--ease);
 }
 
@@ -559,7 +560,7 @@ img {
   font-size: 0.9rem;
 }
 
-.platform a {
+.platform-cta {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -568,13 +569,50 @@ img {
   color: var(--accent);
 }
 
-.platform a .arrow {
+.platform-cta .arrow {
   display: inline-block;
   transition: transform 0.2s var(--ease);
 }
 
-.platform:hover a .arrow {
+.platform:hover .platform-cta .arrow {
   transform: translateX(4px);
+}
+
+.pkg-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pkg-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 0.82rem;
+  font-weight: 600;
+  transition: background 0.18s var(--ease), border-color 0.18s var(--ease), color 0.18s var(--ease), transform 0.18s var(--ease);
+}
+
+.pkg-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.pkg-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.pkg-btn.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #ffffff;
 }
 
 .fine-print {
