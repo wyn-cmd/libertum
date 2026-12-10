@@ -812,7 +812,19 @@ pub fn ao3_layer<'a>(state: &AppState, window_width: f32, t: Tokens) -> Element<
 
 /// The three chapter items, shown beside the Insert menu while Chapter Items is open. Each
 /// inserts a box with its title already written.
-pub fn chapter_items_layer<'a>(window_width: f32, t: Tokens) -> Element<'a, Message> {
+pub fn chapter_items_layer<'a>(
+    state: &AppState,
+    window_width: f32,
+    t: Tokens,
+) -> Element<'a, Message> {
+    // Level with the Chapter Items row, not the top of the menu: the card's own padding
+    // (4 + 2) puts its first row at the card's top plus 6, so start that far above the row.
+    let rows_above = entries(Menu::Insert, state)
+        .iter()
+        .take_while(|entry| !matches!(entry, Entry::Item { submenu: true, .. }))
+        .map(entry_height)
+        .sum::<f32>();
+    let top = HEIGHT - 4.0 + MENU_PADDING + rows_above - 6.0;
     let x = (menu_x(Menu::Insert, window_width) + MENU_WIDTH + 8.0)
         .min((window_width - AO3_WIDTH - 8.0).max(0.0));
     let rows: Vec<Element<'a, Message>> = [
@@ -869,7 +881,7 @@ pub fn chapter_items_layer<'a>(window_width: f32, t: Tokens) -> Element<'a, Mess
         });
     container(card)
         .padding(Padding {
-            top: HEIGHT - 4.0,
+            top,
             left: x,
             right: 0.0,
             bottom: 0.0,
@@ -1118,14 +1130,18 @@ fn compact_panel<'a>(entries: Vec<(&'static str, Message)>, t: Tokens) -> Elemen
 /// list scrolls; counting every row as 30 px pushed the View menu over the limit, so it
 /// reserved 420 px and left a quarter of the panel empty below the last item.
 fn natural_height(entries: &[Entry]) -> f32 {
-    entries
-        .iter()
-        .map(|entry| match entry {
-            Entry::Separator => 9.0,
-            Entry::Item { .. } => 24.0,
-        })
-        .sum::<f32>()
-        + 10.0
+    entries.iter().map(entry_height).sum::<f32>() + 2.0 * MENU_PADDING
+}
+
+/// The padding around a menu's rows.
+const MENU_PADDING: f32 = 5.0;
+
+/// About how tall one row of a menu is.
+fn entry_height(entry: &Entry) -> f32 {
+    match entry {
+        Entry::Separator => 9.0,
+        Entry::Item { .. } => 24.0,
+    }
 }
 
 /// The menu panel: its rows, paper, border and shadow.

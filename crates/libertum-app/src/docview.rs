@@ -399,9 +399,16 @@ impl PageMap {
     /// Recomputes hashes from `from` onward after an edit that cannot change earlier pages.
     /// The caller must have checked that the document has no `{pages}` fields or TOC entries,
     /// whose hashes can depend on pages before the edit.
-    pub fn refresh_from(&self, state: &LayoutState, from: usize) {
+    ///
+    /// With `to` given, only pages `from..to` are re-hashed. The caller guarantees that every
+    /// later page is the very page the last publish saw (re-pagination converged on a break it
+    /// already had). That only holds while the page count is unchanged and nothing was
+    /// published in between, so when the stored hashes do not cover exactly the pages the
+    /// layout has, this falls back to re-hashing up to the end.
+    pub fn refresh_range(&self, state: &LayoutState, from: usize, to: Option<usize>) {
         let mut m = lock(&self.0);
         let count = state.page_count();
+        let to = to.filter(|_| m.hashes.len() == count).map(|t| t.min(count));
         let from = from.min(count);
         if m.hashes.len() > count {
             m.hashes.truncate(count);
@@ -411,7 +418,7 @@ impl PageMap {
             m.hashes
                 .push(state.page_content_hash(page).unwrap_or_default());
         }
-        for page in from..count {
+        for page in from..to.unwrap_or(count) {
             let Some(hash) = state.page_content_hash(page) else {
                 continue;
             };
@@ -1763,7 +1770,9 @@ impl DocView {
         };
         let mut relayout = false;
         {
-            let mut layout = self.layout.write().unwrap_or_else(|e| e.into_inner());
+            let mut layout = perf::timed("sync.lock", || {
+                self.layout.write().unwrap_or_else(|e| e.into_inner())
+            });
             // Where the first edited paragraph is before the edit lands: a paragraph that grows
             // can be pushed to the next page (widow/orphan or keep-together rules), and the page
             // it leaves has changed even though the paragraph is no longer on it.
@@ -1775,8 +1784,15 @@ impl DocView {
                 .map(|index| layout.page_of_para(index));
             // Structural edits can renumber lists after them.
             let mut relabel = change.structural;
+            // Set by a plain text edit that re-paginated only up to a page it already had.
+            let mut converged_to: Option<usize> = None;
             if change.structural {
                 // Drop blocks the document no longer has, from the back.
+                // When the tables change `set_tables` below drops every page, so re-paginating
+                // after each paragraph that comes or goes (four for a new row, each from its
+                // page to the end of the document) is work thrown away.
+                let tables = table_snapshots(doc);
+                let tables_changed = tables != layout.tables();
                 let live: std::collections::HashSet<u64> =
                     doc.paragraph_ids().map(|id| id.0).collect();
                 let mut i = layout.paragraph_count();
@@ -1784,12 +1800,26 @@ impl DocView {
                     i -= 1;
                     let id = layout.paragraphs()[i].id;
                     if !live.contains(&id) {
-                        layout.remove_paragraph(i);
+                        if tables_changed {
+                            layout.remove_paragraph_unpaginated(i);
+                        } else {
+                            layout.remove_paragraph(i);
+                        }
                     }
                 }
                 // Walk the document in order (table cell paragraphs included): replace dirty
                 // paragraphs, insert new blocks.
-                for (index, p) in doc.paragraphs().enumerate() {
+                // Only paragraphs that are new or changed need a snapshot: building one for each
+                // of the others cost about 1.3 µs apiece (160 ms at 120,000 paragraphs) and the
+                // result was thrown away. `relabel` is already set for a structural edit.
+                for (index, id) in doc.paragraph_ids().enumerate() {
+                    let same = layout.paragraphs().get(index).map(|s| s.id) == Some(id.0);
+                    if same && !change.dirty.contains(&id) {
+                        continue;
+                    }
+                    let Some(p) = doc.paragraph(id) else {
+                        continue;
+                    };
                     let mut snapshot = snap(p);
                     if let Some(old) = layout.paragraphs().get(index)
                         && old.id == snapshot.id
@@ -1797,19 +1827,17 @@ impl DocView {
                         relabel |= old.list != snapshot.list;
                         snapshot.list_label = old.list_label.clone();
                     }
-                    let same = layout.paragraphs().get(index).map(|s| s.id) == Some(snapshot.id);
                     if same {
-                        if change.dirty.contains(&p.id) {
-                            layout.replace_paragraph(index, snapshot);
-                        }
+                        layout.replace_paragraph(index, snapshot);
+                    } else if tables_changed {
+                        layout.insert_paragraph_unpaginated(index, snapshot);
                     } else {
                         layout.insert_paragraph(index, snapshot);
                     }
                 }
                 // A table's structure may have changed (insert, delete, replace). Rebuilding
                 // the snapshots is O(paragraphs) and only happens on structural edits.
-                let tables = table_snapshots(doc);
-                if tables != layout.tables() {
+                if tables_changed {
                     layout.set_tables(tables);
                     relayout = true;
                 }
@@ -1830,17 +1858,32 @@ impl DocView {
                 }
                 relayout |= layout.replace_paragraphs_deferred(items);
             } else {
+                // Where re-pagination stopped, when every edit converged on a break the layout
+                // already had: the pages after it are untouched, so they are not re-hashed.
+                let mut rebuilt_to = Some(0usize);
                 for id in &change.dirty {
                     if let (Some(index), Some(p)) = (doc.index_of(*id), doc.paragraph(*id)) {
                         let mut snapshot = snap(p);
+                        // Footnote numbers can change on pages far after the edit.
+                        let mut notes = !snapshot.notes.is_empty();
                         if let Some(old) = layout.paragraphs().get(index) {
                             // Typing in a list item keeps its number; a list change renumbers.
                             relabel |= old.list != snapshot.list;
                             snapshot.list_label = old.list_label.clone();
+                            notes |= !old.notes.is_empty();
                         }
-                        layout.replace_paragraph(index, snapshot);
+                        let stats = perf::timed("sync.replace", || {
+                            layout.replace_paragraph(index, snapshot)
+                        });
+                        rebuilt_to = match (rebuilt_to, stats) {
+                            (Some(to), Some(s)) if s.converged && !notes => {
+                                Some(to.max(s.first_page + s.pages_rebuilt))
+                            }
+                            _ => None,
+                        };
                     }
                 }
+                converged_to = rebuilt_to;
             }
             if change.all_styles {
                 // The document defaults changed: every paragraph re-resolves.
@@ -1938,13 +1981,13 @@ impl DocView {
             }
             // Pages before the edit cannot change unless a `{pages}` field or TOC entry can
             // see it. Structural and style changes conservatively start from page 0.
-            let first_page = if self.final_page_fields
+            let whole_document = self.final_page_fields
                 || change.structural
                 || change.sections
                 || change.all_styles
                 || !change.styles.is_empty()
-                || relabel
-            {
+                || relabel;
+            let first_page = if whole_document {
                 0
             } else {
                 let page_after = change
@@ -1959,11 +2002,16 @@ impl DocView {
                     .map_or(page_after, |before| before.min(page_after))
                     .saturating_sub(1)
             };
-            if first_page == 0 {
-                self.source.pages.refresh(&layout);
-            } else {
-                self.source.pages.refresh_from(&layout, first_page);
-            }
+            perf::timed("sync.hashes", || {
+                if whole_document {
+                    self.source.pages.refresh(&layout);
+                } else {
+                    // One page of slack past where re-pagination stopped. An edit on the first
+                    // page starts at page 0 too, and still stops where re-pagination did.
+                    let to = converged_to.filter(|_| !relayout).map(|t| t + 1);
+                    self.source.pages.refresh_range(&layout, first_page, to);
+                }
+            });
         }
         if relayout {
             self.restart_paginator();
@@ -2829,6 +2877,67 @@ mod tests {
             "the paragraph has to reach the second page for this to test anything"
         );
         assert!(bad.is_empty(), "published page hashes were stale: {bad:?}");
+    }
+
+    /// Typing in a long document re-hashes only the pages the edit rebuilt, and the published
+    /// hashes still match a layout built from scratch after every keystroke: at the start (where
+    /// the first changed page is 0), in the middle and at the end.
+    #[test]
+    fn typing_publishes_the_same_hashes_as_a_fresh_layout() {
+        for place in [0, 2, 4] {
+            typing_matches_a_fresh_layout_at(place);
+        }
+    }
+
+    /// `place` of 4 is the start of the document, 2 the middle, 0 the end (in quarters of it
+    /// counting back from the end).
+    fn typing_matches_a_fresh_layout_at(place: usize) {
+        use libertum_editor::DocPosition;
+
+        let (mut view, _rx) = DocView::open(generate_model_document(40, 11));
+        view.paginate_everything();
+        let doc = view.document();
+        let count = doc.paragraph_count();
+        let from = count.saturating_sub(1) * (4 - place) / 4;
+        let target = (from..count)
+            .filter_map(|i| doc.paragraph_at(i))
+            .find(|p| p.text().len() > 300)
+            .expect("a long paragraph")
+            .id;
+        let mut bad = Vec::new();
+        for step in 0..120 {
+            view.edit(|ed| {
+                if step == 0 {
+                    ed.set_caret(
+                        DocPosition {
+                            block: target,
+                            offset: 40,
+                        },
+                        false,
+                    );
+                }
+                ed.insert_text(if step % 7 == 0 { " " } else { "ab" })
+            })
+            .expect("type");
+            let live: Vec<Option<u64>> = (0..view.page_total())
+                .map(|p| view.source.pages.hash(p))
+                .collect();
+            let doc = view.document();
+            let geometry = PageGeometry::from_setup(&doc.page_setup());
+            let mut fresh = LayoutState::from_document(doc, geometry, LayoutOptions::default());
+            fresh.paginate_all();
+            let truth: Vec<Option<u64>> = (0..fresh.page_count())
+                .map(|p| fresh.page_content_hash(p))
+                .collect();
+            if live != truth {
+                bad.push(step);
+            }
+            view.paginate_everything();
+        }
+        assert!(
+            bad.is_empty(),
+            "stale published hashes at steps {bad:?} (place {place})"
+        );
     }
 
     fn vertical_view() -> (DocView, BlockId) {

@@ -10050,7 +10050,11 @@ impl App {
             };
         let base: Element<'_, Message> =
             if self.state.open_menu == Some(Menu::Insert) && self.state.chapter_items_open {
-                stack![base, toolbar::chapter_items_layer(self.window_width, t)].into()
+                stack![
+                    base,
+                    toolbar::chapter_items_layer(&self.state, self.window_width, t)
+                ]
+                .into()
             } else {
                 base
             };
@@ -10981,6 +10985,8 @@ impl App {
                     (FrameCap::Fps30, Content::Label(s::FRAME_CAP_30)),
                     (FrameCap::Fps60, Content::Label(s::FRAME_CAP_60)),
                     (FrameCap::Fps90, Content::Label(s::FRAME_CAP_90)),
+                    (FrameCap::Fps120, Content::Label(s::FRAME_CAP_120)),
+                    (FrameCap::Fps144, Content::Label(s::FRAME_CAP_144)),
                 ],
                 Some(self.settings.frame_cap),
                 Message::SetFrameCap,
