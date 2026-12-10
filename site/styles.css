@@ -96,6 +96,9 @@ img {
 }
 
 .wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   font-family: var(--serif);
   font-size: 1.25rem;
   font-weight: 700;
@@ -103,8 +106,19 @@ img {
   transition: color 0.2s var(--ease);
 }
 
+.wordmark-logo {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  transition: transform 0.28s var(--ease);
+}
+
 .wordmark:hover {
   color: var(--accent);
+}
+
+.wordmark:hover .wordmark-logo {
+  transform: scale(1.08) rotate(-3deg);
 }
 
 .nav {
@@ -543,6 +557,18 @@ footer {
   align-items: center;
   flex-wrap: wrap;
   gap: 14px;
+}
+
+.footer-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.footer-logo {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
 }
 
 .footer-links {
