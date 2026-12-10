@@ -158,6 +158,7 @@ impl ImageCache {
         if let Some(entry) = self.lite.get(&media.hash()) {
             return entry.clone();
         }
+        self.decodes += 1;
         let entry = reduce(media).map(Arc::new);
         if self.lite.len() >= MAX_LITE_ENTRIES {
             self.lite.clear();

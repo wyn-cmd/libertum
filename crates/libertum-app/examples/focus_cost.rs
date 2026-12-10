@@ -34,10 +34,11 @@ fn main() {
         opened.elapsed().as_secs_f64() * 1000.0
     );
     let geometry = PageGeometry::from_setup(&document.page_setup());
+    let layout_started = Instant::now();
     let mut state = LayoutState::from_document(&document, geometry, LayoutOptions::default());
     println!(
         "layout state built in {:.0} ms",
-        opened.elapsed().as_secs_f64() * 1000.0
+        layout_started.elapsed().as_secs_f64() * 1000.0
     );
     let started = Instant::now();
     state.paginate_all();
@@ -57,8 +58,7 @@ fn main() {
             for pass in 0..2 {
                 let t = Instant::now();
                 for &p in &pages {
-                    let (_, h) = (0, 4000);
-                    let _ = renderer.render_band(&state, p, scale, 0, h);
+                    let _ = renderer.render_band(&state, p, scale, 0, 4000);
                 }
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 if pass == 0 { cold = ms } else { warm = ms }

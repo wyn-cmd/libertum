@@ -2859,10 +2859,12 @@ fn closing_or_replacing_the_document_stops_the_music_and_closes_the_device() {
     app.set_audio(libertum_model::Soundtrack::default());
     assert_eq!(app.music.snap, libertum_audio::Snapshot::default());
     let start = Instant::now();
-    while open.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+    while open.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || app.music.player.snapshot().clip.is_some()
+    {
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "the device stayed open"
+            "the device stayed open or clip did not clear"
         );
         std::thread::sleep(Duration::from_millis(5));
     }

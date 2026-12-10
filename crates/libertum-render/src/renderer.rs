@@ -856,7 +856,7 @@ fn draw_tables(
 ) {
     for table in page.tables.iter().filter(|t| t.upright == upright) {
         let top = geo.margins.top + table.y - shift;
-        if band_end.is_some_and(|end| top + table.height < 0.0 || top > end) {
+        if band_end.is_some_and(|end| top + table.height < 0.0 || top + shift > end) {
             continue;
         }
         // The lightweight view draws no cell shading, and keeps every border to a hairline.

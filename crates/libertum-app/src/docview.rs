@@ -672,13 +672,19 @@ impl HandleCache {
     /// Changes the cap, dropping the least recently used strips (pinned ones last) to fit it.
     fn resize(&mut self, cap: usize) {
         self.cap = cap;
-        while self.bytes > self.cap && self.map.len() > 1 {
-            let oldest = self
-                .map
-                .iter()
-                .min_by_key(|(k, e)| (self.is_pinned(k), e.tick))
-                .map(|(k, _)| *k);
-            let Some(k) = oldest else { break };
+        if self.bytes <= self.cap || self.map.len() <= 1 {
+            return;
+        }
+        let mut order: Vec<(bool, u64, BandKey)> = self
+            .map
+            .iter()
+            .map(|(k, e)| (self.is_pinned(k), e.tick, *k))
+            .collect();
+        order.sort_unstable_by_key(|(pinned, tick, _)| (*pinned, *tick));
+        for (_, _, k) in order {
+            if self.bytes <= self.cap || self.map.len() <= 1 {
+                break;
+            }
             if let Some(e) = self.map.remove(&k) {
                 self.bytes -= e.bytes;
             }
