@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Libertum, a free desktop word processor</title>
+  <meta name="description" content="Libertum is a free, lightweight document editor built for writers and AO3 authors on Windows, macOS, and Linux.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a href="#" class="wordmark">Libertum</a>
+      <nav class="nav">
+        <a href="#writing">Writing</a>
+        <a href="#formats">Formats</a>
+        <a href="#download">Download</a>
+        <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="intro">
+      <div class="wrap">
+        <div class="intro-grid">
+          <h1>A quiet, fast word processor for long drafts and books.</h1>
+          <div class="intro-side">
+            <p>Libertum is a free, lightweight document editor built for writers, including AO3 writers with dedicated chapter, tag, and beta reader tools. Your drafts stay on your machine, with no account, no subscription, and no telemetry.</p>
+            <div class="actions">
+              <a href="#download" class="btn-primary">Download 0.9.0</a>
+              <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener" class="link-subtle">Source on GitHub</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="showcase">
+          <div class="showcase-bar">
+            <span>Libertum 0.9.0 running on Linux</span>
+            <div class="theme-switch" role="group" aria-label="Switch screenshot theme">
+              <button type="button" id="btn-light" class="active">Light</button>
+              <button type="button" id="btn-dark">Dark</button>
+            </div>
+          </div>
+          <div class="shot-frame" data-zoom>
+            <img id="hero-shot" src="assets/main-light.png" alt="Libertum editor window showing a formatted chapter with headings, a bulleted list, a table, and the Format inspector sidebar.">
+            <span class="shot-hint">Click to enlarge</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="writing" class="band">
+      <div class="wrap feature-row">
+        <div class="feature-copy">
+          <h2>Start from a template or open your own files</h2>
+          <p>Create a blank document, a double-spaced submission manuscript, or a book with a title page and table of contents. You can also save any ODT, DOCX, or Libertum file as a reusable template.</p>
+          <p>When you want fewer distractions, press Ctrl+Shift+F (or Shift+Cmd+F on macOS) to enter Focus Mode. It hides the full toolbar, sidebar, and thumbnails, switches to a pageless column, and lowers memory use until you exit.</p>
+        </div>
+        <div class="shot-frame" data-zoom>
+          <img src="assets/home-light.png" alt="Libertum start screen showing Blank, Manuscript, and Book templates alongside Library, Stitch, Open, and Create buttons." loading="lazy">
+          <span class="shot-hint">Click to enlarge</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap feature-row reverse">
+        <div class="feature-copy">
+          <h2>Preview chapters in the AO3 beta reader</h2>
+          <p>If you publish serial fiction, the built-in beta reader renders each chapter in AO3 styling so you can check spacing, headings, and tables before posting. Highlight or correct text directly from a selection.</p>
+          <p>Chapter Summary, Chapter Notes, and Chapter End Notes live in their own styled boxes and copy straight into the matching AO3 fields without counting toward your chapter word count.</p>
+        </div>
+        <div class="shot-frame" data-zoom>
+          <img src="assets/ao3-beta-light.png" alt="Libertum AO3 beta reader previewing a formatted chapter in browser styling." loading="lazy">
+          <span class="shot-hint">Click to enlarge</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap feature-row">
+        <div class="feature-copy">
+          <h2>Story timeline, notes, and offline spellcheck</h2>
+          <p>Keep plot points, character notes, footnotes, and endnotes in the sidebar right beside your draft. The Story tab lets you place beats on a timeline, cross them off, and jump back to where they belong.</p>
+          <p>Offline spellchecking ships with bundled dictionaries and works without sending a single word over the network.</p>
+        </div>
+        <div class="shot-frame" data-zoom>
+          <img src="assets/timeline-light.png" alt="Libertum editor with the Notes inspector open to the Story Timeline tab showing ordered story points across chapters." loading="lazy">
+          <span class="shot-hint">Click to enlarge</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="formats" class="band">
+      <div class="wrap two-col">
+        <div>
+          <h2>File formats you already use</h2>
+          <p>Libertum opens and saves standard document formats without locking your drafts into a proprietary cloud service.</p>
+          <ul class="format-list">
+            <li><span class="format-ext">.lbtd</span><span class="format-desc">Native Libertum format</span></li>
+            <li><span class="format-ext">.docx / .odt / .rtf</span><span class="format-desc">Open and save</span></li>
+            <li><span class="format-ext">.doc</span><span class="format-desc">Word 97-2003 import</span></li>
+            <li><span class="format-ext">.md / .html</span><span class="format-desc">Markdown and HTML</span></li>
+            <li><span class="format-ext">.pdf / .epub</span><span class="format-desc">Print and e-book export</span></li>
+          </ul>
+        </div>
+        <div>
+          <h2>Built to stay fast on long books</h2>
+          <p>Pages are laid out and rasterised incrementally in Rust, so typing in a 500-page manuscript only rebuilds the paragraphs you touched.</p>
+          <p>Switch between print pages, pageless scrolling, two-up booklet spreads, and vertical text with ruby annotations. You can also insert tables, hyperlinks, text boxes, and live-previewed QR codes.</p>
+          <p>Libertum is free to use and open source, with the full code available on GitHub.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="download" class="band">
+      <div class="wrap">
+        <div class="download-head">
+          <h2>Download Libertum 0.9.0</h2>
+          <p>Prebuilt installers and packages are published on GitHub Releases with SHA-256 checksums.</p>
+        </div>
+        <div class="platforms">
+          <div class="platform">
+            <div>
+              <h3>Windows</h3>
+              <p>64-bit installer (Libertum-Setup.exe) for Windows 10 and 11.</p>
+            </div>
+            <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener">Download for Windows <span class="arrow" aria-hidden="true">-&gt;</span></a>
+          </div>
+          <div class="platform">
+            <div>
+              <h3>macOS</h3>
+              <p>DMG and ZIP bundles for both Apple Silicon and Intel Macs.</p>
+            </div>
+            <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener">Download for macOS <span class="arrow" aria-hidden="true">-&gt;</span></a>
+          </div>
+          <div class="platform">
+            <div>
+              <h3>Linux</h3>
+              <p>Packages in .deb, .rpm, and portable .AppImage formats for x86_64.</p>
+            </div>
+            <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener">Download for Linux <span class="arrow" aria-hidden="true">-&gt;</span></a>
+          </div>
+        </div>
+        <p class="fine-print">Release builds are currently unsigned. Windows SmartScreen may warn on first run, and on macOS you can right-click the app and choose Open.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <span>Libertum, a free lightweight document editor for writers</span>
+      <div class="footer-links">
+        <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener">Source</a>
+        <a href="https://github.com/wyn-cmd/libertum/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/wyn-cmd/libertum/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="lightbox" id="lightbox" aria-hidden="true">
+    <img id="lightbox-img" src="" alt="">
+  </div>
+
+  <script>
+    const btnLight = document.getElementById("btn-light");
+    const btnDark = document.getElementById("btn-dark");
+    const heroShot = document.getElementById("hero-shot");
+
+    function setHeroShot(src, activeBtn, inactiveBtn) {
+      if (heroShot.getAttribute("src") === src) return;
+      heroShot.classList.add("fading");
+      setTimeout(() => {
+        heroShot.src = src;
+        heroShot.classList.remove("fading");
+      }, 130);
+      activeBtn.classList.add("active");
+      inactiveBtn.classList.remove("active");
+    }
+
+    btnLight.addEventListener("click", () => setHeroShot("assets/main-light.png", btnLight, btnDark));
+    btnDark.addEventListener("click", () => setHeroShot("assets/main-dark.png", btnDark, btnLight));
+
+    const lightbox = document.getElementById("lightbox");
+    const lightboxImg = document.getElementById("lightbox-img");
+
+    document.querySelectorAll("[data-zoom]").forEach((frame) => {
+      frame.addEventListener("click", () => {
+        const img = frame.querySelector("img");
+        if (!img) return;
+        lightboxImg.src = img.src;
+        lightboxImg.alt = img.alt;
+        lightbox.classList.add("open");
+        lightbox.setAttribute("aria-hidden", "false");
+      });
+    });
+
+    function closeLightbox() {
+      lightbox.classList.remove("open");
+      lightbox.setAttribute("aria-hidden", "true");
+    }
+
+    lightbox.addEventListener("click", closeLightbox);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeLightbox();
+    });
+  </script>
+</body>
+</html>

@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/wyn-cmd/libertum/actions/workflows/ci.yml/badge.svg)](https://github.com/wyn-cmd/libertum/actions/workflows/ci.yml)
 
+Product page at [wyn-cmd.github.io/libertum](https://wyn-cmd.github.io/libertum/).
+
 Libertum is a desktop word processor for long manuscripts. It runs on Windows, macOS and
 Linux, and it is written in Rust.
 
