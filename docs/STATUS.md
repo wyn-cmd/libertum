@@ -2,7 +2,16 @@
 
 Update this file at the end of every unit of work: what changed, what's verified, and what's next. Keep it short and current. History lives in `docs/decisions.md` (newest first) and `docs/spikes.md`.
 
-_Last updated: 2026-12-08 (release 0.8.2, audio, About and Auto theme)._
+_Last updated 2026-12-10 (release 0.8.3, frame rate options and cheaper typing)._
+
+## Release 0.8.3 (2026-12-10) frame rate options, cheaper typing, Chapter Items card
+
+- **Frame rate.** Settings > Frame rate limit gains fixed caps of 120 and 144. Auto is unchanged. The new caps were unit tested, not tried on a real high refresh rate display.
+- **Typing.** `DocView::sync` skips snapshots for untouched paragraphs, refreshes hashes only up to the last page an edit rebuilt when the page count held, and re-paginates table structure edits once instead of once per paragraph. A new test compares published hashes with a fresh layout after each of 120 keystrokes at three places in a long document.
+- **Chapter Items.** The hover card now starts at the Chapter Items row rather than at the top of the Insert menu, with menu row heights shared between the two.
+- **Measurement.** New layout benches for tables and table structure, and app examples for building a manuscript and timing one typed character.
+- Notes `docs/RELEASE-0.8.3.md`.
+- Verified fmt and the workspace test suite. Not checked on a real 120 Hz or 144 Hz display, and no timing figures are promised for other machines.
 
 ## Release 0.8.2 (2026-12-08) audio on Windows and macOS, About, Auto theme
 

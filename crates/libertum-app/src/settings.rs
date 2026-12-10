@@ -150,6 +150,8 @@ pub enum FrameCap {
     Fps30,
     Fps60,
     Fps90,
+    Fps120,
+    Fps144,
 }
 
 impl FrameCap {
@@ -161,6 +163,8 @@ impl FrameCap {
             Self::Fps30 => Some(30),
             Self::Fps60 => Some(60),
             Self::Fps90 => Some(90),
+            Self::Fps120 => Some(120),
+            Self::Fps144 => Some(144),
         }
     }
 }
@@ -788,6 +792,8 @@ mod tests {
             (FrameCap::Fps30, 30),
             (FrameCap::Fps60, 60),
             (FrameCap::Fps90, 90),
+            (FrameCap::Fps120, 120),
+            (FrameCap::Fps144, 144),
         ] {
             let saved = Settings {
                 frame_cap: cap,

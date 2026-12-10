@@ -1294,6 +1294,27 @@ impl LayoutState {
         self.run(first, start, None, Vec::new(), None, new_resume)
     }
 
+    /// Inserts a paragraph without re-paginating: every page is dropped, to be laid out again by
+    /// `paginate_until` and `paginate_all`. For an edit that changes the table structure, where
+    /// `set_tables` drops every page anyway, so re-paginating after each insert (several for a
+    /// new row, each one from its page to the end of the document) is work thrown away.
+    pub fn insert_paragraph_unpaginated(&mut self, index: usize, snapshot: ParagraphSnapshot) {
+        let index = index.min(self.paragraphs.len());
+        self.paragraphs.insert(index, snapshot);
+        self.renumber_notes();
+        self.invalidate_pages();
+    }
+
+    /// Removes a paragraph without re-paginating; see
+    /// [`insert_paragraph_unpaginated`](Self::insert_paragraph_unpaginated).
+    pub fn remove_paragraph_unpaginated(&mut self, index: usize) {
+        if index < self.paragraphs.len() {
+            self.paragraphs.remove(index);
+            self.renumber_notes();
+            self.invalidate_pages();
+        }
+    }
+
     /// Removes a paragraph (a merge) and re-paginates from its page.
     pub fn remove_paragraph(&mut self, index: usize) -> Option<PaginationStats> {
         if index >= self.paragraphs.len() {

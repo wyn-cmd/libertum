@@ -17,3 +17,11 @@ criterion = { workspace = true }
 [[bench]]
 name = "pagination"
 harness = false
+
+[[bench]]
+name = "tables"
+harness = false
+
+[[bench]]
+name = "table_structure"
+harness = false
