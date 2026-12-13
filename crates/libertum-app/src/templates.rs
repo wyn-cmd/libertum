@@ -353,9 +353,22 @@ fn manuscript(page: PageSetup) -> NewDocument {
         styled(5, "", StyleId::BODY),
     ]);
     document.styles = styles;
+    let surname = s::MANUSCRIPT_BYLINE
+        .split_whitespace()
+        .next_back()
+        .unwrap_or(s::MANUSCRIPT_BYLINE);
+    let running_header = format!("{surname} / {}", s::MANUSCRIPT_TITLE);
     document.sections = vec![Section {
         page,
         page_numbers: Some(PageNumberPos::TOP_RIGHT),
+        headers: libertum_model::HeadersFooters {
+            different_first: true,
+            default: Some(libertum_model::HeaderFooter {
+                align: Align::End,
+                ..libertum_model::HeaderFooter::new(running_header)
+            }),
+            ..libertum_model::HeadersFooters::default()
+        },
         ..Section::default()
     }];
     NewDocument { document, options }
