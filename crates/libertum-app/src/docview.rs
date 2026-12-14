@@ -714,7 +714,8 @@ impl HandleCache {
             .filter(|(key, _)| self.is_pinned(key))
             .map(|(_, e)| e.bytes)
             .sum();
-        held <= PIN_BUDGET_BYTES
+        // Never let pins take more than half the cache, or pages in view get evicted as fast as they are drawn
+        held <= PIN_BUDGET_BYTES.min(self.cap / 2)
     }
     pub fn contains(&self, key: &BandKey) -> bool {
         self.map.contains_key(key)
@@ -3926,6 +3927,33 @@ mod tests {
         assert!(cache.contains(&key(BLANK_BAND_PAGE, 0)));
         assert!(!cache.contains(&key(4, 0)));
         assert!(!cache.contains(&key(9, 0)));
+    }
+
+    #[test]
+    fn pinned_strips_cannot_fill_a_small_cache_and_push_out_the_pages_in_view() {
+        // The lightweight cache is 48 MB, and pinned ends alone can exceed that at a large scale.
+        let mut cache = HandleCache::new(48 * 1024 * 1024);
+        let h = || Handle::from_rgba(1, 1, vec![255u8; 4]);
+        let scale = 1.0f32.to_bits();
+        let key = |page| BandKey {
+            page,
+            band: 0,
+            hash: 1,
+            scale_bits: scale,
+        };
+        let mb = 1024 * 1024;
+        cache.set_pinned([(0, scale), (1, scale), (98, scale), (99, scale)].into());
+        for page in [0, 1, 98, 99] {
+            cache.insert(key(page), h(), 16 * mb);
+        }
+        // Three pages in view at 16 MB each, more than the cache can hold beside the pins.
+        for page in 50..53 {
+            cache.insert(key(page), h(), 16 * mb);
+        }
+        assert!(
+            cache.contains(&key(51)) && cache.contains(&key(52)),
+            "the pages in view should survive after pins over the cap are evicted"
+        );
     }
 
     #[test]

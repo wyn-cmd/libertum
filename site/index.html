@@ -8,11 +8,11 @@
   <link rel="icon" href="assets/logo.ico" sizes="any">
   <link rel="icon" type="image/png" href="assets/logo.png">
   <link rel="apple-touch-icon" href="assets/logo.png">
-  <link rel="stylesheet" href="styles.css?v=4">
+  <link rel="stylesheet" href="styles.css?v=5">
   <script>
     (function () {
       var saved = localStorage.getItem("libertum-theme");
-      if (saved === "light" || saved === "dark") {
+      if (saved === "light" || saved === "dark" || saved === "midnight") {
         document.documentElement.dataset.theme = saved;
       }
     })();
@@ -30,7 +30,7 @@
         <a href="#formats">Formats</a>
         <a href="#download">Download</a>
         <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener">GitHub</a>
-        <button type="button" id="site-theme-toggle" class="theme-toggle" aria-label="Switch light or dark theme" title="Switch light or dark theme">
+        <button type="button" id="site-theme-toggle" class="theme-toggle" aria-label="Switch between light, dark and midnight themes" title="Switch between light, dark and midnight themes">
           <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"></circle>
             <path d="M12 2v2"></path>
@@ -41,6 +41,9 @@
             <path d="M20 12h2"></path>
             <path d="m6.34 17.66-1.41 1.41"></path>
             <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l2.4 5.6L20 9.2l-4.2 3.9L17 19l-5-3-5 3 1.2-5.9L4 9.2l5.6-.6L12 3Z"></path>
           </svg>
           <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
@@ -58,7 +61,7 @@
           <div class="intro-side">
             <p>Libertum is a free, lightweight document editor built for writers, including AO3 writers with dedicated chapter, tag, and beta reader tools. Your drafts stay on your machine, with no account, no subscription, and no telemetry.</p>
             <div class="actions">
-              <a href="#download" class="btn-primary">Download 0.9.0</a>
+              <a href="#download" class="btn-primary">Download <span data-release-version>0.9.1</span></a>
               <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener" class="link-subtle">Source on GitHub</a>
             </div>
           </div>
@@ -66,14 +69,15 @@
 
         <div class="showcase">
           <div class="showcase-bar">
-            <span>Libertum 0.9.0 running on Linux</span>
+            <span>Libertum <span data-release-version>0.9.1</span> running on Linux</span>
             <div class="theme-switch" role="group" aria-label="Switch screenshot theme">
               <button type="button" id="btn-light" class="active">Light</button>
               <button type="button" id="btn-dark">Dark</button>
+              <button type="button" id="btn-midnight">Midnight</button>
             </div>
           </div>
           <div class="shot-frame" data-zoom>
-            <img id="hero-shot" src="assets/main-light.png" alt="Libertum editor window showing a formatted chapter with headings, a bulleted list, a table, and the Format inspector sidebar.">
+            <img id="hero-shot" src="assets/main-light.png" alt="Libertum editor window showing the story &quot;The Lantern Map&quot; with headings, emphasis, a bulleted list, a table, and the Format inspector sidebar.">
             <span class="shot-hint">Click to enlarge</span>
           </div>
         </div>
@@ -88,7 +92,7 @@
           <p>When you want fewer distractions, press Ctrl+Shift+F (or Shift+Cmd+F on macOS) to enter Focus Mode. It hides the full toolbar, sidebar, and thumbnails, switches to a pageless column, and lowers memory use until you exit.</p>
         </div>
         <div class="shot-frame" data-zoom>
-          <img src="assets/home-light.png" alt="Libertum start screen showing Blank, Manuscript, and Book templates alongside Library, Stitch, Open, and Create buttons." loading="lazy">
+          <img src="assets/home-light.png" data-shot="home" alt="Libertum start screen showing Blank, Manuscript, and Book templates alongside Library, Stitch, Open, and Create buttons." loading="lazy">
           <span class="shot-hint">Click to enlarge</span>
         </div>
       </div>
@@ -102,7 +106,7 @@
           <p>Chapter Summary, Chapter Notes, and Chapter End Notes live in their own styled boxes and copy straight into the matching AO3 fields without counting toward your chapter word count.</p>
         </div>
         <div class="shot-frame" data-zoom>
-          <img src="assets/ao3-beta-light.png" alt="Libertum AO3 beta reader previewing a formatted chapter in browser styling." loading="lazy">
+          <img src="assets/ao3-beta-light.png" data-shot="ao3-beta" alt="Libertum AO3 beta reader previewing a formatted chapter in browser styling." loading="lazy">
           <span class="shot-hint">Click to enlarge</span>
         </div>
       </div>
@@ -116,8 +120,33 @@
           <p>Offline spellchecking ships with bundled dictionaries and works without sending a single word over the network.</p>
         </div>
         <div class="shot-frame" data-zoom>
-          <img src="assets/timeline-light.png" alt="Libertum editor with the Notes inspector open to the Story Timeline tab showing ordered story points across chapters." loading="lazy">
+          <img src="assets/timeline-light.png" data-shot="timeline" alt="Libertum editor with the Notes inspector open to the Story Timeline tab showing ordered story points across chapters." loading="lazy">
           <span class="shot-hint">Click to enlarge</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap">
+        <div class="feature-copy compare-intro">
+          <h2>Midnight mode and dark pages</h2>
+          <p>Dark theme darkens the window around your writing but leaves the page white, as it will print. Turn on Dark under Page theme in Settings and the page itself goes dark for late-night drafting. Only the view changes, so your document keeps its own colours and so does every export.</p>
+        </div>
+        <div class="compare-grid">
+          <figure>
+            <div class="shot-frame" data-zoom>
+              <img src="assets/main-dark.png" alt="Libertum in the dark theme with the page left white." loading="lazy">
+              <span class="shot-hint">Click to enlarge</span>
+            </div>
+            <figcaption>Dark theme, page as the document has it</figcaption>
+          </figure>
+          <figure>
+            <div class="shot-frame" data-zoom>
+              <img src="assets/main-midnight.png" alt="Libertum in midnight mode, dark theme with the Dark page option on, so the page is dark too." loading="lazy">
+              <span class="shot-hint">Click to enlarge</span>
+            </div>
+            <figcaption>Midnight, dark theme with Dark pages on</figcaption>
+          </figure>
         </div>
       </div>
     </section>
@@ -147,7 +176,7 @@
     <section id="download" class="band">
       <div class="wrap">
         <div class="download-head">
-          <h2>Download Libertum <span data-release-version>0.9.0</span></h2>
+          <h2>Download Libertum <span data-release-version>0.9.1</span></h2>
           <p>Click a card or pick a package format below to download directly from GitHub Releases. Checksums are in <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener" class="link-subtle">SHA256SUMS</a>.</p>
         </div>
         <div class="platforms">
@@ -164,8 +193,8 @@
               <p>DMG bundles for Apple Silicon and Intel Macs.</p>
             </div>
             <div class="pkg-links">
-              <a class="pkg-btn primary" data-asset-match="macos-arm64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/Libertum-0.9.0-macos-arm64.dmg">Apple Silicon (.dmg)</a>
-              <a class="pkg-btn" data-asset-match="macos-x64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/Libertum-0.9.0-macos-x64.dmg">Intel (.dmg)</a>
+              <a class="pkg-btn primary" data-asset-match="macos-arm64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.1/Libertum-0.9.1-macos-arm64.dmg">Apple Silicon (.dmg)</a>
+              <a class="pkg-btn" data-asset-match="macos-x64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.1/Libertum-0.9.1-macos-x64.dmg">Intel (.dmg)</a>
             </div>
           </div>
           <div class="platform platform-clickable" data-default-download=".AppImage">
@@ -174,9 +203,9 @@
               <p>Packages in AppImage, deb, and rpm formats for x86_64.</p>
             </div>
             <div class="pkg-links">
-              <a class="pkg-btn primary" data-asset-match=".AppImage" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/Libertum-0.9.0-x86_64.AppImage">.AppImage</a>
-              <a class="pkg-btn" data-asset-match="_amd64.deb" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/libertum_0.9.0_amd64.deb">.deb</a>
-              <a class="pkg-btn" data-asset-match=".x86_64.rpm" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.0/libertum-0.9.0-1.x86_64.rpm">.rpm</a>
+              <a class="pkg-btn primary" data-asset-match=".AppImage" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.1/Libertum-0.9.1-x86_64.AppImage">.AppImage</a>
+              <a class="pkg-btn" data-asset-match="_amd64.deb" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.1/libertum_0.9.1_amd64.deb">.deb</a>
+              <a class="pkg-btn" data-asset-match=".x86_64.rpm" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.1/libertum-0.9.1-1.x86_64.rpm">.rpm</a>
             </div>
           </div>
         </div>
@@ -204,47 +233,57 @@
   </div>
 
   <script>
-    const btnLight = document.getElementById("btn-light");
-    const btnDark = document.getElementById("btn-dark");
     const heroShot = document.getElementById("hero-shot");
+    const MODES = ["light", "dark", "midnight"];
+    const heroButtons = {
+      light: document.getElementById("btn-light"),
+      dark: document.getElementById("btn-dark"),
+      midnight: document.getElementById("btn-midnight"),
+    };
 
-    function setHeroShot(src, activeBtn, inactiveBtn) {
+    // The hero screenshot, with its own Light / Dark / Midnight switch.
+    function setHeroShot(mode) {
+      const src = "assets/main-" + mode + ".png";
+      MODES.forEach((m) => heroButtons[m].classList.toggle("active", m === mode));
       if (heroShot.getAttribute("src") === src) return;
       heroShot.classList.add("fading");
       setTimeout(() => {
         heroShot.src = src;
         heroShot.classList.remove("fading");
       }, 130);
-      activeBtn.classList.add("active");
-      inactiveBtn.classList.remove("active");
     }
 
-    btnLight.addEventListener("click", () => setHeroShot("assets/main-light.png", btnLight, btnDark));
-    btnDark.addEventListener("click", () => setHeroShot("assets/main-dark.png", btnDark, btnLight));
+    // Every other screenshot has a real capture per mode in assets/<name>-light|dark|midnight.png.
+    function setPageShots(mode) {
+      document.querySelectorAll("img[data-shot]").forEach((img) => {
+        img.src = "assets/" + img.dataset.shot + "-" + mode + ".png";
+      });
+    }
 
-    const themeToggle = document.getElementById("site-theme-toggle");
-    function isDarkActive() {
+    function currentMode() {
       const explicit = document.documentElement.dataset.theme;
-      if (explicit === "dark") return true;
-      if (explicit === "light") return false;
-      return window.matchMedia("(prefers-color-scheme: dark)").matches;
+      if (MODES.includes(explicit)) return explicit;
+      return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
     }
 
-    if (isDarkActive()) {
-      heroShot.src = "assets/main-dark.png";
-      btnDark.classList.add("active");
-      btnLight.classList.remove("active");
-    }
+    Object.entries(heroButtons).forEach(([mode, button]) => {
+      button.addEventListener("click", () => setHeroShot(mode));
+    });
 
-    themeToggle.addEventListener("click", () => {
-      const next = isDarkActive() ? "light" : "dark";
+    const initial = currentMode();
+    if (initial !== "light") {
+      heroShot.src = "assets/main-" + initial + ".png";
+      MODES.forEach((m) => heroButtons[m].classList.toggle("active", m === initial));
+    }
+    setPageShots(initial);
+
+    // One click moves light -> dark -> midnight -> light.
+    document.getElementById("site-theme-toggle").addEventListener("click", () => {
+      const next = MODES[(MODES.indexOf(currentMode()) + 1) % MODES.length];
       document.documentElement.dataset.theme = next;
       localStorage.setItem("libertum-theme", next);
-      if (next === "dark") {
-        setHeroShot("assets/main-dark.png", btnDark, btnLight);
-      } else {
-        setHeroShot("assets/main-light.png", btnLight, btnDark);
-      }
+      setPageShots(next);
+      setHeroShot(next);
     });
 
     const lightbox = document.getElementById("lightbox");

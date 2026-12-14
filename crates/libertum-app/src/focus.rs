@@ -1,15 +1,17 @@
-//! Focus mode's top bar: bold, italic, underline, three heading levels, bullets, and the way
-//! out. Everything else (the toolbar, the sidebar, thumbnails) is hidden while it is on.
+//! Focus mode top bar with bold, italic, underline, heading levels, body style, bullets, and exit.
+//! Everything else (the toolbar, sidebar, and thumbnails) is hidden while it is on.
 
+use iced::font::{Style as FontStyle, Weight};
 use iced::widget::{button, container, row, space, text};
 use iced::{Border, Center, Element, Length, Padding};
 
 use crate::app::{FormatMsg, Message};
 use crate::icons::{Icon, icon};
-use crate::state::{AppState, ListKind, ParagraphStyle, ViewAction};
+use crate::state::{AppState, ListKind, Mixed, ParagraphStyle, ViewAction};
 use crate::strings as s;
 use crate::theme::Tokens;
 use crate::toolbar::{LEFT_INSET, tool_style};
+use crate::widgets::segmented::{self, Content, Look, Segment};
 
 pub const HEIGHT: f32 = 40.0;
 const BUTTON_W: f32 = 34.0;
@@ -53,24 +55,45 @@ fn glyph_button<'a>(
     )
 }
 
-fn heading_button<'a>(
+/// One mark of the B / I / U selector, filled when on and outlined when mixed like the sidebar.
+fn mark<'a>(
+    label: &'static str,
+    value: Mixed<bool>,
+    msg: FormatMsg,
+    weight: Weight,
+    style: FontStyle,
+) -> Segment<'a, Message> {
+    Segment::new(
+        Content::Styled(label, weight, style),
+        value == Mixed::Value(true),
+        Message::Format(msg),
+    )
+    .mixed(value.is_mixed())
+}
+
+/// One heading level (or Body) of the paragraph-style selector. Pressing the active heading
+/// again goes back to body text.
+fn level<'a>(
     label: &'static str,
     style: ParagraphStyle,
     current: Option<ParagraphStyle>,
-    t: Tokens,
-) -> Element<'a, Message> {
+) -> Segment<'a, Message> {
     let active = current == Some(style);
-    let colour = if active { t.accent } else { t.text };
-    // Pressing the active level again goes back to body text.
-    let target = if active { ParagraphStyle::Body } else { style };
-    tool(
-        text(label).size(13).color(colour).into(),
-        BUTTON_W,
+    let target = if active && style != ParagraphStyle::Body {
+        ParagraphStyle::Body
+    } else {
+        style
+    };
+    Segment::new(
+        Content::Label(label),
         active,
         Message::Format(FormatMsg::Style(target)),
-        t,
     )
 }
+
+/// Outer width of each segmented selector, fixed here because segmented::view fills its container.
+const MARKS_W: f32 = 94.0;
+const LEVELS_W: f32 = 152.0;
 
 fn divider<'a>(t: Tokens) -> Element<'a, Message> {
     container(space())
@@ -85,33 +108,46 @@ pub fn bar<'a>(state: &AppState, t: Tokens) -> Element<'a, Message> {
     let f = &state.format;
     let bulleted = f.list_kind.value() == Some(ListKind::Bulleted);
     let style = f.paragraph_style.value();
-    let group = |items: Vec<Element<'a, Message>>| row(items).spacing(2).align_y(Center);
 
-    let marks = group(vec![
-        glyph_button(
-            Icon::Bold,
-            f.bold.value() == Some(true),
-            Message::Format(FormatMsg::ToggleBold),
-            t,
-        ),
-        glyph_button(
-            Icon::Italic,
-            f.italic.value() == Some(true),
-            Message::Format(FormatMsg::ToggleItalic),
-            t,
-        ),
-        glyph_button(
-            Icon::Underline,
-            f.underline.value() == Some(true),
-            Message::Format(FormatMsg::ToggleUnderline),
-            t,
-        ),
-    ]);
-    let headings = group(vec![
-        heading_button("H1", ParagraphStyle::Heading1, style, t),
-        heading_button("H2", ParagraphStyle::Heading2, style, t),
-        heading_button("H3", ParagraphStyle::Heading3, style, t),
-    ]);
+    let marks = container(segmented::view(
+        t,
+        Look::Accent,
+        vec![
+            mark(
+                "B",
+                f.bold,
+                FormatMsg::ToggleBold,
+                Weight::Bold,
+                FontStyle::Normal,
+            ),
+            mark(
+                "I",
+                f.italic,
+                FormatMsg::ToggleItalic,
+                Weight::Normal,
+                FontStyle::Italic,
+            ),
+            mark(
+                "U",
+                f.underline,
+                FormatMsg::ToggleUnderline,
+                Weight::Normal,
+                FontStyle::Normal,
+            ),
+        ],
+    ))
+    .width(Length::Fixed(MARKS_W));
+    let headings = container(segmented::view(
+        t,
+        Look::Accent,
+        vec![
+            level("H1", ParagraphStyle::Heading1, style),
+            level("H2", ParagraphStyle::Heading2, style),
+            level("H3", ParagraphStyle::Heading3, style),
+            level(s::STYLE_BODY, ParagraphStyle::Body, style),
+        ],
+    ))
+    .width(Length::Fixed(LEVELS_W));
     // Pressing the active list again takes the paragraph out of it.
     let list = glyph_button(
         Icon::List,

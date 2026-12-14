@@ -8,6 +8,7 @@ pub const UNTITLED: &str = "Untitled";
 pub const HOME_TITLE: &str = "Choose a Template";
 pub const HOME_SUBTITLE: &str = "Start a new document or story.";
 pub const HOME_CREATE: &str = "Create";
+pub const HOME_BUILTIN_TEMPLATES: &str = "Templates";
 pub const HOME_YOUR_TEMPLATES: &str = "Your templates";
 pub const HOME_ADD_TEMPLATE: &str = "Add template…";
 pub const HOME_ADD_TEMPLATE_HINT: &str = "Start from an ODT, DOCX or Libertum document.";
