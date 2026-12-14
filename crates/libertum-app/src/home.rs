@@ -123,12 +123,19 @@ fn builtin_cards<'a>(
     selected_user: Option<usize>,
     t: Tokens,
 ) -> Element<'a, Message> {
-    TemplateId::ALL
-        .iter()
-        .fold(row![].spacing(32), |r, &id| {
-            r.push(card(id, selected_user.is_none() && id == selected, t))
-        })
-        .into()
+    // The heading mirrors "Your templates" so both groups' cards start on the same line.
+    let cards = TemplateId::ALL.iter().fold(row![].spacing(32), |r, &id| {
+        r.push(card(id, selected_user.is_none() && id == selected, t))
+    });
+    column![
+        text(s::HOME_BUILTIN_TEMPLATES)
+            .size(13)
+            .font(bold())
+            .color(t.text),
+        cards,
+    ]
+    .spacing(8)
+    .into()
 }
 
 /// The writer's own templates, in rows of three, with an Add card at the end.
@@ -203,7 +210,7 @@ fn user_card<'a>(
 
 /// The "Add template" card at the end of the writer's templates.
 fn add_card<'a>(t: Tokens) -> Element<'a, Message> {
-    let card = container(
+    let plus = container(
         column![text("+").size(38).color(t.text_secondary)]
             .align_x(Center)
             .width(Length::Fill),
@@ -221,6 +228,17 @@ fn add_card<'a>(t: Tokens) -> Element<'a, Message> {
         },
         ..container::Style::default()
     });
+    // The same invisible ring the other cards have, so the "+" page lines up with their pages.
+    let card = container(plus)
+        .padding(RING + 2.0)
+        .style(move |_| container::Style {
+            border: Border {
+                color: t.canvas,
+                width: RING,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        });
     let name = text(s::HOME_ADD_TEMPLATE)
         .size(13)
         .font(bold())
