@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use parley::editing::Cursor;
 use parley::layout::Affinity;
@@ -167,6 +168,9 @@ pub struct LayoutOptions {
     /// Run first on every thread the engine starts for shaping ahead of pagination, so the host
     /// can lower their priority. `None` leaves them as they are.
     pub worker_init: Option<fn()>,
+    /// Keep background shaping worker threads and their shaping contexts alive while a
+    /// document is paginating, instead of spawning fresh threads per batch.
+    pub reuse_workers: bool,
 }
 
 /// Most threads the engine uses to lay out paragraphs ahead of pagination, however many are asked
@@ -200,6 +204,7 @@ impl Default for LayoutOptions {
             max_image_height_pt: 600.0,
             threads: 0,
             worker_init: None,
+            reuse_workers: false,
         }
     }
 }
@@ -444,6 +449,8 @@ pub struct ParagraphLayout {
     pub ruby: Vec<PlacedRuby>,
     /// One entry per line; never empty (an empty paragraph has one synthetic line).
     pub lines: Vec<LineBox>,
+    /// Per-line visual content hashes (matching `lines`), for O(lines changed) strip keys.
+    pub(crate) line_hashes: Vec<u64>,
     pub height: f32,
     pub width: f32,
     pub version: u64,
@@ -489,6 +496,155 @@ pub(crate) struct Engine {
     markers: HashMap<String, Arc<ParagraphLayout>>,
     tick: u64,
     layouts_built: u64,
+    pool: Option<PrewarmPool>,
+}
+
+struct PrewarmBatch {
+    paras: Vec<SpikeParagraph>,
+    width: f32,
+    next: AtomicUsize,
+}
+
+struct PrewarmShared {
+    epoch: u64,
+    batch: Option<Arc<PrewarmBatch>>,
+    pending_workers: usize,
+    results: Vec<(Vec<(Key, Arc<ParagraphLayout>)>, u64)>,
+    shutdown: bool,
+}
+
+struct PrewarmPool {
+    threads: usize,
+    shared: Arc<(Mutex<PrewarmShared>, Condvar, Condvar)>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl PrewarmPool {
+    fn new(owner: &mut Engine, threads: usize) -> Self {
+        let shared = Arc::new((
+            Mutex::new(PrewarmShared {
+                epoch: 0,
+                batch: None,
+                pending_workers: 0,
+                results: Vec::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let mut handles = Vec::with_capacity(threads);
+        let init = owner.opts.worker_init;
+        for idx in 0..threads {
+            let mut fork = owner.fork();
+            let shared_ref = Arc::clone(&shared);
+            let spawned = std::thread::Builder::new()
+                .name(format!("libertum-layout-{idx}"))
+                .spawn(move || {
+                    if let Some(init) = init {
+                        init();
+                    }
+                    const CLAIM: usize = 8;
+                    let mut seen_epoch = 0u64;
+                    let (mu, wake_workers, wake_caller) = &*shared_ref;
+                    loop {
+                        let batch = {
+                            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                            while !st.shutdown && st.epoch == seen_epoch {
+                                st = wake_workers.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            seen_epoch = st.epoch;
+                            let Some(batch) = st.batch.clone() else {
+                                st.pending_workers = st.pending_workers.saturating_sub(1);
+                                if st.pending_workers == 0 {
+                                    wake_caller.notify_one();
+                                }
+                                continue;
+                            };
+                            batch
+                        };
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut out = Vec::new();
+                            loop {
+                                let from = batch.next.fetch_add(CLAIM, Ordering::Relaxed);
+                                if from >= batch.paras.len() {
+                                    break;
+                                }
+                                for para in
+                                    &batch.paras[from..(from + CLAIM).min(batch.paras.len())]
+                                {
+                                    let layout = fork.full(para, batch.width);
+                                    out.push(((para.id, batch.width.to_bits()), layout));
+                                }
+                            }
+                            let built = std::mem::take(&mut fork.layouts_built);
+                            // Keep `lcx` and shared `fcx` warm across batches; drop per-batch maps.
+                            fork.full.clear();
+                            fork.metrics.clear();
+                            (out, built)
+                        }))
+                        .unwrap_or_default();
+                        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        st.results.push(res);
+                        st.pending_workers = st.pending_workers.saturating_sub(1);
+                        if st.pending_workers == 0 {
+                            wake_caller.notify_one();
+                        }
+                    }
+                });
+            if let Ok(handle) = spawned {
+                handles.push(handle);
+            }
+        }
+        Self {
+            threads: handles.len(),
+            shared,
+            handles,
+        }
+    }
+
+    fn run(
+        &mut self,
+        paras: &[&SpikeParagraph],
+        width: f32,
+    ) -> Vec<(Vec<(Key, Arc<ParagraphLayout>)>, u64)> {
+        if self.handles.is_empty() {
+            return Vec::new();
+        }
+        let batch = Arc::new(PrewarmBatch {
+            paras: paras.iter().map(|p| (*p).clone()).collect(),
+            width,
+            next: AtomicUsize::new(0),
+        });
+        let (mu, wake_workers, wake_caller) = &*self.shared;
+        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.epoch = st.epoch.wrapping_add(1);
+        st.batch = Some(batch);
+        st.pending_workers = self.handles.len();
+        st.results.clear();
+        wake_workers.notify_all();
+        while st.pending_workers > 0 {
+            st = wake_caller.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.batch = None;
+        std::mem::take(&mut st.results)
+    }
+}
+
+impl Drop for PrewarmPool {
+    fn drop(&mut self) {
+        let (mu, wake_workers, _) = &*self.shared;
+        {
+            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            wake_workers.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Room kept free at the right of a table-of-contents entry for its page number and leader.
@@ -530,7 +686,16 @@ impl Engine {
             markers: HashMap::new(),
             tick: 0,
             layouts_built: 0,
+            pool: None,
         }
+    }
+
+    pub(crate) fn set_threads(&mut self, threads: usize) {
+        self.opts.threads = threads;
+    }
+
+    pub(crate) fn retire_workers(&mut self) {
+        self.pool = None;
     }
 
     /// Sets the tallest an inline image may be drawn (see [`LayoutOptions`]).
@@ -1096,17 +1261,17 @@ impl Engine {
             }
         }
         let placed_ruby = self.place_ruby(para, &layout, &ruby_specs);
-        let mut lines: Vec<LineBox> = layout
-            .lines()
-            .map(|l| {
-                let m = l.metrics();
-                LineBox {
-                    top: m.block_min_coord,
-                    height: m.block_max_coord - m.block_min_coord,
-                    baseline: m.baseline,
-                }
-            })
-            .collect();
+        let mut lines: Vec<LineBox> = Vec::with_capacity(layout.len().max(1));
+        let mut line_hashes: Vec<u64> = Vec::with_capacity(layout.len().max(1));
+        for l in layout.lines() {
+            let m = l.metrics();
+            lines.push(LineBox {
+                top: m.block_min_coord,
+                height: m.block_max_coord - m.block_min_coord,
+                baseline: m.baseline,
+            });
+            line_hashes.push(line_render_hash(&l, text, para.upright));
+        }
         if lines.is_empty() {
             // Empty paragraph: one blank line at the base size.
             let h = empty_line_h(base);
@@ -1115,6 +1280,7 @@ impl Engine {
                 height: h,
                 baseline: h * 0.8,
             });
+            line_hashes.push(0);
         }
         let height = lines.last().map_or(0.0, |l| l.top + l.height);
         // Lines that end inside a word, at a hyphenation point, get a hyphen drawn after them.
@@ -1170,6 +1336,7 @@ impl Engine {
             ruby: placed_ruby,
             x_offset: left,
             lines,
+            line_hashes,
             height,
             width,
             version: para.version,
@@ -1226,6 +1393,7 @@ impl Engine {
             markers: HashMap::new(),
             tick: 0,
             layouts_built: 0,
+            pool: None,
         }
     }
 
@@ -1257,10 +1425,25 @@ impl Engine {
         if threads < 2 {
             return 0;
         }
+        if self.opts.reuse_workers {
+            let need_pool = self.pool.as_ref().is_none_or(|p| p.threads != threads);
+            if need_pool {
+                self.pool = None;
+                let pool = PrewarmPool::new(self, threads);
+                if pool.handles.len() >= 2 {
+                    self.pool = Some(pool);
+                }
+            }
+            if let Some(mut pool) = self.pool.take() {
+                let results = pool.run(paras, width);
+                self.pool = Some(pool);
+                return self.ingest_prewarm(results);
+            }
+        }
         const CLAIM: usize = 8;
         let next = AtomicUsize::new(0);
         let mut forks: Vec<Engine> = (0..threads).map(|_| self.fork()).collect();
-        let built: Vec<Vec<(Key, Arc<ParagraphLayout>)>> = std::thread::scope(|scope| {
+        let built: Vec<(Vec<(Key, Arc<ParagraphLayout>)>, u64)> = std::thread::scope(|scope| {
             let handles: Vec<_> = forks
                 .iter_mut()
                 .map(|fork| {
@@ -1281,7 +1464,7 @@ impl Engine {
                                 out.push(((para.id, width.to_bits()), layout));
                             }
                         }
-                        out
+                        (out, fork.layouts_built)
                     })
                 })
                 .collect();
@@ -1292,27 +1475,33 @@ impl Engine {
                 .map(|h| h.join().unwrap_or_default())
                 .collect()
         });
+        self.ingest_prewarm(built)
+    }
+
+    fn ingest_prewarm(&mut self, built: Vec<(Vec<(Key, Arc<ParagraphLayout>)>, u64)>) -> usize {
         let mut count = 0;
-        for (key, layout) in built.into_iter().flatten() {
-            self.tick += 1;
-            self.metrics.insert(
-                key,
-                Arc::new(ParaMetrics {
-                    heights: layout.lines.iter().map(|l| l.height).collect(),
-                    version: layout.version,
-                    width_bits: key.1,
-                }),
-            );
-            self.full.insert(
-                key,
-                FullEntry {
-                    layout,
-                    tick: self.tick,
-                },
-            );
-            count += 1;
+        for (items, worker_built) in built {
+            self.layouts_built += worker_built;
+            for (key, layout) in items {
+                self.tick += 1;
+                self.metrics.insert(
+                    key,
+                    Arc::new(ParaMetrics {
+                        heights: layout.lines.iter().map(|l| l.height).collect(),
+                        version: layout.version,
+                        width_bits: key.1,
+                    }),
+                );
+                self.full.insert(
+                    key,
+                    FullEntry {
+                        layout,
+                        tick: self.tick,
+                    },
+                );
+                count += 1;
+            }
         }
-        self.layouts_built += forks.iter().map(|f| f.layouts_built).sum::<u64>();
         self.evict();
         count
     }
@@ -1385,6 +1574,63 @@ impl Engine {
         let cutoff = *nth;
         self.full.retain(|_, e| e.tick > cutoff);
     }
+}
+
+/// Hash of everything drawn for one shaped line: glyphs, runs, styles and its slice of
+/// source text (for vertical upright placement). Unchanged lines keep their hash across edits.
+fn line_render_hash(line: &parley::layout::Line<'_, Brush>, text: &str, upright: bool) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let range = line.text_range();
+    text.get(range).unwrap_or("").hash(&mut h);
+    upright.hash(&mut h);
+    let m = line.metrics();
+    m.block_min_coord.to_bits().hash(&mut h);
+    m.block_max_coord.to_bits().hash(&mut h);
+    m.baseline.to_bits().hash(&mut h);
+    for item in line.items() {
+        let PositionedLayoutItem::GlyphRun(run) = item else {
+            continue;
+        };
+        run.offset().to_bits().hash(&mut h);
+        run.baseline().to_bits().hash(&mut h);
+        run.advance().to_bits().hash(&mut h);
+        let r = run.run();
+        r.font().data.id().hash(&mut h);
+        r.font().index.hash(&mut h);
+        r.font_size().to_bits().hash(&mut h);
+        let synth = r.synthesis();
+        synth.embolden().hash(&mut h);
+        synth.skew().map(f32::to_bits).hash(&mut h);
+        for c in r.normalized_coords() {
+            c.to_bits().hash(&mut h);
+        }
+        let style = run.style();
+        (style.brush.color, style.brush.highlight, style.brush.rise_64).hash(&mut h);
+        if let Some(d) = &style.underline {
+            (
+                d.offset.map(f32::to_bits),
+                d.size.map(f32::to_bits),
+                d.brush.color,
+            )
+                .hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        if let Some(d) = &style.strikethrough {
+            (
+                d.offset.map(f32::to_bits),
+                d.size.map(f32::to_bits),
+                d.brush.color,
+            )
+                .hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        for g in run.positioned_glyphs() {
+            (g.id, g.x.to_bits(), g.y.to_bits()).hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 #[cfg(test)]

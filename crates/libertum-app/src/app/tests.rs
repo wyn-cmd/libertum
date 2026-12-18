@@ -1417,7 +1417,7 @@ fn inserting_a_footnote_shows_its_number_in_the_document_pane() {
 #[test]
 fn title_shows_the_file_and_edit_state() {
     let mut app = app();
-    assert_eq!(app.title(), "Untitled.odt — Saved");
+    assert_eq!(app.title(), "Untitled.odt - Saved");
     app.canvas_focused = true;
     app.doc
         .as_mut()
@@ -1428,12 +1428,12 @@ fn title_shows_the_file_and_edit_state() {
         Some("x"),
         keyboard::Modifiers::NONE,
     ));
-    assert_eq!(app.title(), "Untitled.odt — Edited");
+    assert_eq!(app.title(), "Untitled.odt - Edited");
     let _ = app.update(Message::Saved {
         path: PathBuf::from("Book.docx"),
         result: Ok(()),
     });
-    assert_eq!(app.title(), "Book.docx — Saved");
+    assert_eq!(app.title(), "Book.docx - Saved");
 }
 
 #[test]
@@ -1459,7 +1459,7 @@ fn opening_a_docx_replaces_the_open_document() {
     );
     assert_eq!(app.file.as_deref(), Some(path.as_path()));
     assert!(!app.dirty);
-    assert!(app.title().ends_with("— Saved"), "{}", app.title());
+    assert!(app.title().ends_with("- Saved"), "{}", app.title());
     assert!(app.file_context.is_some(), "the package is kept for saving");
     let _ = std::fs::remove_file(&path);
 }
@@ -1487,7 +1487,7 @@ fn opening_an_odt_replaces_the_open_document() {
     );
     assert_eq!(app.file.as_deref(), Some(path.as_path()));
     assert!(!app.dirty);
-    assert!(app.title().ends_with("— Saved"), "{}", app.title());
+    assert!(app.title().ends_with("- Saved"), "{}", app.title());
     assert!(
         matches!(app.file_context, Some(FileContext::Odt(_))),
         "the ODT package is kept for saving"
@@ -3479,21 +3479,31 @@ fn an_unfocused_window_stops_the_blink_and_idle_autosave_timers() {
     app.canvas_focused = true;
     app.caret_activity = Instant::now();
     assert!(app.blinking(Instant::now()));
+    assert!(
+        app.autosave_interval().is_none(),
+        "no autosave tick while the document is clean"
+    );
+    app.dirty = true;
     assert!(app.autosave_interval().is_some());
     let _ = app.update(Message::WindowFocus(false));
     assert!(!app.blinking(Instant::now()), "no blink while unfocused");
+    // Unsaved work keeps its autosave timer even when unfocused, until snapshotted.
+    app.dirty = true;
+    app.autosave_pending = None;
+    app.autosave_done = None;
+    assert!(app.autosave_interval().is_some());
+    app.dirty = false;
     assert!(
         app.autosave_interval().is_none(),
         "no autosave tick while unfocused and clean"
     );
-    // Unsaved work keeps its autosave timer even when unfocused.
-    app.dirty = true;
-    assert!(app.autosave_interval().is_some());
-    app.dirty = false;
     let _ = app.update(Message::WindowFocus(true));
     assert!(app.blinking(Instant::now()), "blinks again on return");
     assert!(app.caret_on);
-    assert!(app.autosave_interval().is_some());
+    assert!(
+        app.autosave_interval().is_none(),
+        "still no autosave tick after returning to a clean document"
+    );
 }
 
 #[test]
@@ -5008,7 +5018,17 @@ fn autosave_follows_the_setting_and_the_open_document() {
     let mut app = home();
     assert_eq!(app.autosave_interval(), None, "no document, no timer");
     let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    assert_eq!(app.autosave_interval(), None, "clean document, no timer");
+    app.dirty = true;
     assert_eq!(app.autosave_interval(), Some(60), "the default period");
+    let rev = app.doc.as_ref().unwrap().document().revision();
+    app.autosave_done = Some(rev);
+    assert_eq!(
+        app.autosave_interval(),
+        None,
+        "already-snapshotted revision needs no timer"
+    );
+    app.autosave_done = None;
     app.settings.autosave_secs = 0;
     assert_eq!(app.autosave_interval(), None, "zero switches autosave off");
 }
@@ -7364,6 +7384,9 @@ fn page_thumbnails_render_the_pages_in_view_and_jump_to_a_page() {
     app.doc_mut().move_caret(|ed| ed.move_doc_start(false));
     app.canvas_focused = true;
     let _ = app.update(Message::PasteText(Some("New words ".into())));
+    // Cached thumbnails defer during active typing and catch up once typing pauses.
+    app.caret_activity = Instant::now() - Duration::from_secs(1);
+    let _ = app.update(Message::SpellTick);
     let after = app.thumb_cache.get(&0).map(|(hash, _)| *hash);
     assert!(before.is_some() && after.is_some());
     assert_ne!(before, after, "the first page thumbnail was redrawn");

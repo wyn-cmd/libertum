@@ -32,6 +32,23 @@ pub fn background() {
     lower_current_thread(Level::Background);
 }
 
+/// Whether the machine is currently running on battery power.
+///
+/// Cached for a few seconds so callers on hot paths (keystrokes, opening documents) pay no
+/// repeated OS queries. Returns `false` on desktops, when plugged in, or when unknown.
+pub fn on_battery() -> bool {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(10);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, bool)>> =
+        std::sync::OnceLock::new();
+    let now = std::time::Instant::now();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((now, imp::on_battery())));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if now.saturating_duration_since(guard.0) >= TTL {
+        *guard = (now, imp::on_battery());
+    }
+    guard.1
+}
+
 /// The nice value for a level (Linux).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn nice_for(level: Level) -> i32 {
@@ -57,6 +74,37 @@ mod imp {
             }
         }
     }
+
+    pub fn on_battery() -> bool {
+        let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+            return false;
+        };
+        let mut discharging = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+                continue;
+            };
+            match kind.trim() {
+                "Mains" => {
+                    if let Ok(online) = std::fs::read_to_string(path.join("online"))
+                        && online.trim() == "1"
+                    {
+                        return false;
+                    }
+                }
+                "Battery" => {
+                    if let Ok(status) = std::fs::read_to_string(path.join("status"))
+                        && status.trim() == "Discharging"
+                    {
+                        discharging = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        discharging
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -70,6 +118,10 @@ mod imp {
         };
         // SAFETY: sets the QoS class of the calling thread; no pointers are involved.
         let _ = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+    }
+
+    pub fn on_battery() -> bool {
+        false
     }
 }
 
@@ -91,6 +143,16 @@ mod imp {
         state_mask: u32,
     }
 
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
     unsafe extern "system" {
         fn GetCurrentThread() -> *mut c_void;
         fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
@@ -100,6 +162,20 @@ mod imp {
             information: *const c_void,
             size: u32,
         ) -> i32;
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+
+    pub fn on_battery() -> bool {
+        let mut status = SystemPowerStatus {
+            ac_line_status: 255,
+            battery_flag: 0,
+            battery_life_percent: 255,
+            system_status_flag: 0,
+            battery_life_time: u32::MAX,
+            battery_full_life_time: u32::MAX,
+        };
+        // SAFETY: `status` is a valid `SYSTEM_POWER_STATUS` out-pointer.
+        unsafe { GetSystemPowerStatus(&mut status) != 0 && status.ac_line_status == 0 }
     }
 
     pub fn lower(level: Level) {
@@ -130,6 +206,10 @@ mod imp {
     use super::Level;
 
     pub fn lower(_level: Level) {}
+
+    pub fn on_battery() -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

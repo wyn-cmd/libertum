@@ -81,9 +81,24 @@ fn select_renderer(_settings: &Settings) {
     // SAFETY: called at the start of `main`, before any other thread has been spawned.
     unsafe { std::env::set_var("ICED_BACKEND", backend) };
     tracing::info!(backend, "compositor selected");
+    prefer_low_power_gpu();
     limit_wgpu_backends();
     #[cfg(all(unix, not(target_os = "macos")))]
     prefer_vulkan_else_opengl();
+}
+
+/// Asks wgpu for the low-power (integrated) GPU when the user has not set `WGPU_POWER_PREF`.
+///
+/// Iced 0.14 defaults to `PowerPreference::HighPerformance`, which wakes and holds a discrete GPU
+/// on hybrid laptops just to composite 2D quads and CPU-rasterised strips. An integrated GPU
+/// composites them at full refresh rate for a fraction of the power.
+fn prefer_low_power_gpu() {
+    if std::env::var_os("WGPU_POWER_PREF").is_some() {
+        return;
+    }
+    // SAFETY: called at the start of `main`, before any other thread has been spawned.
+    unsafe { std::env::set_var("WGPU_POWER_PREF", "low") };
+    tracing::info!("graphics power preference set to low");
 }
 
 /// Picks Vulkan when the machine has a Vulkan GPU, otherwise OpenGL (Linux and other Unix; macOS

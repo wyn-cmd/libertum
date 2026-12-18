@@ -2196,6 +2196,9 @@ impl Editor {
     /// them like a page-number field. Runs only when the edit was structural or touched a
     /// heading, so ordinary typing stays O(1).
     fn sync_toc(&mut self, b: &mut EditBuilder) -> Result<(), EditorError> {
+        if !self.doc.has_toc() {
+            return Ok(());
+        }
         let relevant = b.dirty.structural
             || b.toc
             || b.dirty

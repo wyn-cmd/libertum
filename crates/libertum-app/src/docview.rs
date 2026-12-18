@@ -41,6 +41,8 @@ use crate::power;
 /// Pages the paginator thread adds per write-lock hold (about 12 ms of work on the dev box):
 /// the longest another thread waits for the layout, under one frame.
 const PAGINATE_CHUNK: usize = 4;
+/// Larger chunk once a large document's opening pages are ready and scrolling is quiet.
+const LARGE_DOC_PAGINATE_CHUNK: usize = 8;
 /// How often the paginator tells the UI that more pages exist. A message per 4-page chunk
 /// made the UI rebuild its page geometry thousands of times while a very long document
 /// paginated; 10 updates a second keep the scroll extent current without the quadratic work.
@@ -82,6 +84,9 @@ const PIN_ENDS: usize = 2;
 /// a 1,115 px wide page (6.7 MB sharp), so 30 and the sharp ends come to about 117 MB, inside
 /// [`PIN_BUDGET_BYTES`] with room to spare. Raise the count only with that budget.
 pub const PIN_CHAPTERS: usize = 30;
+/// Smaller background pin budget for large documents (>= 100 pages) on battery so distant
+/// chapters are not pre-rasterised while writing.
+pub const LARGE_DOC_PIN_CHAPTERS: usize = 8;
 /// The scale of a pinned chapter page against the sharp one (four ninths of the pixels).
 const PIN_FACTOR: f32 = 2.0 / 3.0;
 /// Pinned strips are only exempt from eviction while they total no more than this, so a very
@@ -97,8 +102,9 @@ const LITE_HANDLE_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// iced_wgpu uploads an image synchronously (in the frame that draws it) only when it is
 /// smaller than this (`MAX_SYNC_SIZE` in `iced_wgpu::image::cache`, 0.14).
 const SYNC_UPLOAD_BYTES: u32 = 2 * 1024 * 1024;
-/// Upper bound on strip height, device pixels (keeps re-rendering after an edit small).
-const MAX_BAND_ROWS: u32 = 256;
+/// Upper bound on strip height, device pixels (keeps re-rendering and GPU upload after a
+/// keystroke small: ~2 to 4 lines per strip instead of ~10 to 15).
+const MAX_BAND_ROWS: u32 = 64;
 /// `BandKey::page` of strips with nothing on them: identical on every page, so shared.
 const BLANK_BAND_PAGE: usize = usize::MAX;
 
@@ -325,21 +331,57 @@ impl Pace {
                     .load(Ordering::Relaxed)
                     .saturating_add(PACE_LOOKAHEAD)
     }
+
+    fn recent(&self, ms: u64) -> bool {
+        let moved = self.moved.load(Ordering::Relaxed);
+        moved != 0 && pace_clock().saturating_sub(moved) < ms
+    }
+}
+
+/// Pages at or above which large-document power and worker scaling activates.
+pub const LARGE_DOC_PAGES: usize = 100;
+
+fn env_layout_threads() -> Option<usize> {
+    std::env::var("LIBERTUM_LAYOUT_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
+fn layout_threads_for_power(pages: usize, on_battery: bool) -> usize {
+    if on_battery {
+        if pages >= LARGE_DOC_PAGES { 3 } else { 2 }
+    } else {
+        0
+    }
+}
+
+fn layout_threads_for(pages: usize) -> usize {
+    env_layout_threads().unwrap_or_else(|| layout_threads_for_power(pages, power::on_battery()))
 }
 
 /// Layout options for a document opened in the app. `LIBERTUM_LAYOUT_THREADS=<n>` sets how
-/// many threads shape paragraphs ahead of pagination (0 or unset: one per core, up to 4; 1:
-/// none), for measuring.
+/// many threads shape paragraphs ahead of pagination (0 or unset: up to 4 on AC, 2 on
+/// battery below 100 pages or 3 from 100 pages upward; 1: none), for measuring.
 fn layout_options() -> LayoutOptions {
-    let threads = std::env::var("LIBERTUM_LAYOUT_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
     LayoutOptions {
-        threads,
+        threads: layout_threads_for(0),
         worker_init: Some(power::background),
+        reuse_workers: true,
         ..LayoutOptions::default()
     }
+}
+
+fn resolve_layout_options(mut options: LayoutOptions, estimated_pages: usize) -> LayoutOptions {
+    if options.worker_init.is_none() {
+        options.worker_init = Some(power::background);
+    }
+    if options.threads == 0 {
+        options.threads = layout_threads_for(estimated_pages);
+    } else if let Some(forced) = env_layout_threads() {
+        options.threads = forced;
+    }
+    options.reuse_workers = true;
+    options
 }
 
 /// Events from the worker threads to the UI.
@@ -800,13 +842,14 @@ impl Plans {
             .filter(|p| p.page_hash == page_hash)
     }
 
-    fn set(&mut self, page: usize, scale: f32, plan: BandPlan) {
+    fn set(&mut self, page: usize, scale: f32, plan: BandPlan) -> bool {
         let slot = self.0.entry((page, scale.to_bits())).or_default();
         if slot.first() == Some(&plan) {
-            return;
+            return false;
         }
         slot.insert(0, plan);
         slot.truncate(2);
+        true
     }
 
     /// Forgets the plans of pages outside `lo..=hi`, at every scale. Their strips stay in
@@ -1456,6 +1499,7 @@ impl DocView {
             .sum();
         let word_count = document.word_count();
         let estimated_pages = estimated_pages_for(chars, &geometry);
+        let options = resolve_layout_options(options, estimated_pages);
 
         let mut state = LayoutState::from_document(&document, geometry, options);
         if fixed_geometry.is_some() {
@@ -1497,6 +1541,7 @@ impl DocView {
             tx.clone(),
             paginate_epoch.clone(),
             pace.clone(),
+            estimated_pages,
         );
         spawn_render_worker(
             layout.clone(),
@@ -1565,12 +1610,14 @@ impl DocView {
     /// One geometry per laid-out page for the canvas. Pages not laid out yet use section 0's
     /// setup and the canvas falls back to it, so the vector can be shorter than the page
     /// count while the background pass runs.
+    #[cfg(test)]
     pub fn page_geometries(&self) -> Arc<[PageGeometry]> {
         self.page_views().0
     }
 
     /// How much of each laid-out page is used, in points (the canvas stacks pageless pages
     /// by this so no blank page tail opens between the lines of a split paragraph or table).
+    #[cfg(test)]
     pub fn page_used_heights(&self) -> Arc<[f32]> {
         self.page_views().1
     }
@@ -1589,6 +1636,36 @@ impl DocView {
             .page_views
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if let Some(views) = slot.as_mut() {
+            if views.generation == generation && known == views.known {
+                return (views.geometries.clone(), views.used.clone());
+            }
+            // Stationary typing bumps `generation` without changing page count, page geometry
+            // or used heights. Reuse the exact same `Arc`s so `MetricsCache`'s `Arc::ptr_eq`
+            // stays hot and skips rebuilding `Metrics` in O(pages) on every keystroke.
+            if known == views.known {
+                let start = if views.generation.wrapping_add(1) == generation
+                    && changed_from <= known
+                {
+                    changed_from
+                } else {
+                    0
+                };
+                let layout = self
+                    .layout
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
+                let unchanged = (start..known).all(|page| {
+                    layout.physical_page_geometry(page) == views.geometries[page]
+                        && layout.page_used_height(page).to_bits() == views.used[page].to_bits()
+                });
+                drop(layout);
+                if unchanged {
+                    views.generation = generation;
+                    return (views.geometries.clone(), views.used.clone());
+                }
+            }
+        }
         // A prefix that the latest generation did not touch can be copied. The first case is
         // pagination appending pages; the second is an edit deep in the document.
         let reuse_from = slot.as_ref().and_then(|views| {
@@ -1609,9 +1686,6 @@ impl DocView {
             && let Some(views) = slot.as_ref()
             && reuse_from > 0
         {
-            if views.generation == generation && known == views.known {
-                return (views.geometries.clone(), views.used.clone());
-            }
             let layout = self
                 .layout
                 .read()
@@ -1674,9 +1748,10 @@ impl DocView {
         let scale = width_px.max(8) as f32 / geometry.width_pt.max(1.0);
         self.thumbs.set_antialias(antialias());
         let pixmap = self.thumbs.render_page(&layout, page, scale)?;
-        let mut pixels = pixmap.data().to_vec();
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut pixels = pixmap.take();
         crate::pagetheme::apply(page_theme(), &mut pixels);
-        Some((pixmap.width(), pixmap.height(), pixels))
+        Some((width, height, pixels))
     }
 
     /// The displayed page number of a block, once pagination has reached it.
@@ -1714,6 +1789,10 @@ impl DocView {
     /// This open document's id for MCP clients.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn style_epoch(&self) -> u64 {
+        self.style_epoch
     }
 
     pub fn editor(&self) -> &Editor {
@@ -1796,6 +1875,24 @@ impl DocView {
         self.word_count
     }
 
+    /// The 1-based footnote number of paragraph `block`'s first footnote, using the
+    /// layout state's O(1) index cache when available.
+    pub fn footnote_number(&self, block: BlockId) -> Option<u32> {
+        let p = self.editor.document().paragraph(block)?;
+        if !p
+            .notes()
+            .iter()
+            .any(|n| n.kind == libertum_model::NoteKind::Footnote)
+        {
+            return None;
+        }
+        self.layout
+            .read()
+            .ok()
+            .and_then(|st| st.footnote_number_of_block(block.0))
+            .or_else(|| self.editor.footnote_number(block))
+    }
+
     /// Runs an editor command and synchronises layout, page hashes and word count.
     pub fn edit(
         &mut self,
@@ -1846,6 +1943,7 @@ impl DocView {
             let mut layout = perf::timed("sync.lock", || {
                 self.layout.write().unwrap_or_else(|e| e.into_inner())
             });
+            let pages_before = layout.page_count();
             // Where the first edited paragraph is before the edit lands: a paragraph that grows
             // can be pushed to the next page (widow/orphan or keep-together rules), and the page
             // it leaves has changed even though the paragraph is no longer on it.
@@ -1857,26 +1955,42 @@ impl DocView {
                 .map(|index| layout.page_of_para(index));
             // Structural edits can renumber lists after them.
             let mut relabel = change.structural;
-            // Set by a plain text edit that re-paginated only up to a page it already had.
+            let mut lists_changed = false;
+            let mut tables_changed = false;
+            // Set by an edit that re-paginated only up to a page it already had.
             let mut converged_to: Option<usize> = None;
+            let mut min_stats_first: Option<usize> = None;
             if change.structural {
                 // Drop blocks the document no longer has, from the back.
                 // When the tables change `set_tables` below drops every page, so re-paginating
                 // after each paragraph that comes or goes (four for a new row, each from its
                 // page to the end of the document) is work thrown away.
-                let tables = table_snapshots(doc);
-                let tables_changed = tables != layout.tables();
-                let live: std::collections::HashSet<u64> =
-                    doc.paragraph_ids().map(|id| id.0).collect();
+                let tables = if doc.has_tables() || !layout.tables().is_empty() {
+                    table_snapshots(doc)
+                } else {
+                    Vec::new()
+                };
+                tables_changed = tables != layout.tables();
+                let mut rebuilt_to = (!tables_changed).then_some(0usize);
                 let mut i = layout.paragraph_count();
                 while i > 0 {
                     i -= 1;
                     let id = layout.paragraphs()[i].id;
-                    if !live.contains(&id) {
+                    if doc.paragraph(libertum_model::BlockId(id)).is_none() {
                         if tables_changed {
                             layout.remove_paragraph_unpaginated(i);
                         } else {
-                            layout.remove_paragraph(i);
+                            let had_notes = !layout.paragraphs()[i].notes.is_empty();
+                            let stats = layout.remove_paragraph(i);
+                            rebuilt_to = match (rebuilt_to, stats) {
+                                (Some(to), Some(s)) if s.converged && !had_notes => {
+                                    min_stats_first = Some(
+                                        min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)),
+                                    );
+                                    Some(to.max(s.first_page + s.pages_rebuilt))
+                                }
+                                _ => None,
+                            };
                         }
                     }
                 }
@@ -1894,18 +2008,38 @@ impl DocView {
                         continue;
                     };
                     let mut snapshot = snap(p);
+                    let mut notes = !snapshot.notes.is_empty();
                     if let Some(old) = layout.paragraphs().get(index)
                         && old.id == snapshot.id
                     {
                         relabel |= old.list != snapshot.list;
                         snapshot.list_label = old.list_label.clone();
+                        notes |= !old.notes.is_empty();
                     }
                     if same {
-                        layout.replace_paragraph(index, snapshot);
+                        let stats = layout.replace_paragraph(index, snapshot);
+                        rebuilt_to = match (rebuilt_to, stats) {
+                            (Some(to), Some(s)) if s.converged && !notes => {
+                                min_stats_first = Some(
+                                    min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)),
+                                );
+                                Some(to.max(s.first_page + s.pages_rebuilt))
+                            }
+                            _ => None,
+                        };
                     } else if tables_changed {
                         layout.insert_paragraph_unpaginated(index, snapshot);
                     } else {
-                        layout.insert_paragraph(index, snapshot);
+                        let s = layout.insert_paragraph(index, snapshot);
+                        rebuilt_to = match rebuilt_to {
+                            Some(to) if s.converged && !notes => {
+                                min_stats_first = Some(
+                                    min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)),
+                                );
+                                Some(to.max(s.first_page + s.pages_rebuilt))
+                            }
+                            _ => None,
+                        };
                     }
                 }
                 // A table's structure may have changed (insert, delete, replace). Rebuilding
@@ -1914,6 +2048,7 @@ impl DocView {
                     layout.set_tables(tables);
                     relayout = true;
                 }
+                converged_to = rebuilt_to;
             } else if change.dirty.len() > BULK_PARAGRAPHS {
                 // Select All then Bold, and the like: swap every snapshot in and leave the
                 // pagination to the background pass instead of repaginating once per paragraph
@@ -1950,6 +2085,9 @@ impl DocView {
                         });
                         rebuilt_to = match (rebuilt_to, stats) {
                             (Some(to), Some(s)) if s.converged && !notes => {
+                                min_stats_first = Some(
+                                    min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)),
+                                );
                                 Some(to.max(s.first_page + s.pages_rebuilt))
                             }
                             _ => None,
@@ -1992,6 +2130,7 @@ impl DocView {
                     relayout |= layout.replace_paragraphs_deferred(restyled);
                 } else {
                     layout.replace_paragraphs(restyled);
+                    converged_to = None;
                 }
             }
             if relabel {
@@ -2010,6 +2149,7 @@ impl DocView {
                     })
                     .collect();
                 if !changed.is_empty() {
+                    lists_changed = true;
                     layout.replace_paragraphs(changed);
                 }
             }
@@ -2052,36 +2192,41 @@ impl DocView {
                 // straight away; the background pass catches up.
                 layout.paginate_until(FIRST_SCREEN_PAGES);
             }
-            // Pages before the edit cannot change unless a `{pages}` field or TOC entry can
-            // see it. Structural and style changes conservatively start from page 0.
-            let whole_document = self.final_page_fields
-                || change.structural
-                || change.sections
+            let pages_after = layout.page_count();
+            let page_after = change
+                .dirty
+                .iter()
+                .filter_map(|id| doc.index_of(*id))
+                .min()
+                .map_or(0, |index| layout.page_of_para(index));
+            // The earlier of where the paragraph was and where it is, less one page for a
+            // paragraph kept with the one before it.
+            let mut first_page = page_before
+                .map_or(page_after, |before| before.min(page_after))
+                .saturating_sub(1);
+            if let Some(stats_first) = min_stats_first {
+                first_page = first_page.min(stats_first);
+            }
+            let to = converged_to.filter(|_| !relayout).map(|t| t + 1);
+            let toc_stale = self.final_page_fields
+                && doc.has_toc()
+                && range_has_heading(&layout, doc, first_page..to.unwrap_or(pages_after));
+            // Pages before the edit cannot change unless `{pages}` count changed, a TOC target
+            // could have moved, or layout-wide structure/styles changed. When `to` is `None`
+            // (for example, typing on the document's last page), `refresh_range` still starts
+            // at `first_page` and only hashes through the end.
+            let whole_document = change.sections
                 || change.all_styles
                 || !change.styles.is_empty()
-                || relabel;
-            let first_page = if whole_document {
-                0
-            } else {
-                let page_after = change
-                    .dirty
-                    .iter()
-                    .filter_map(|id| doc.index_of(*id))
-                    .min()
-                    .map_or(0, |index| layout.page_of_para(index));
-                // The earlier of where the paragraph was and where it is, less one page for a
-                // paragraph kept with the one before it.
-                page_before
-                    .map_or(page_after, |before| before.min(page_after))
-                    .saturating_sub(1)
-            };
+                || tables_changed
+                || lists_changed
+                || (self.final_page_fields && (pages_after != pages_before || toc_stale));
             perf::timed("sync.hashes", || {
                 if whole_document {
                     self.source.pages.refresh(&layout);
                 } else {
                     // One page of slack past where re-pagination stopped. An edit on the first
                     // page starts at page 0 too, and still stops where re-pagination did.
-                    let to = converged_to.filter(|_| !relayout).map(|t| t + 1);
                     self.source.pages.refresh_range(&layout, first_page, to);
                 }
             });
@@ -2102,6 +2247,7 @@ impl DocView {
             self.events.clone(),
             self.paginate_epoch.clone(),
             self.source.pace.clone(),
+            self.estimated_pages,
         );
     }
 
@@ -2669,6 +2815,8 @@ impl DocView {
 pub(crate) struct SharedLayout {
     lock: RwLock<LayoutState>,
     waiting: std::sync::atomic::AtomicUsize,
+    wait_mu: Mutex<()>,
+    wait_cv: Condvar,
 }
 
 impl SharedLayout {
@@ -2676,20 +2824,29 @@ impl SharedLayout {
         Self {
             lock: RwLock::new(state),
             waiting: std::sync::atomic::AtomicUsize::new(0),
+            wait_mu: Mutex::new(()),
+            wait_cv: Condvar::new(),
+        }
+    }
+
+    fn release_waiter(&self) {
+        if self.waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.wait_cv.notify_all();
         }
     }
 
     fn read(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, LayoutState>> {
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let guard = self.lock.read();
-        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        self.release_waiter();
         guard
     }
 
     fn write(&self) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, LayoutState>> {
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let guard = self.lock.write();
-        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        self.release_waiter();
         guard
     }
 
@@ -2698,11 +2855,31 @@ impl SharedLayout {
     fn write_in_background(
         &self,
     ) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, LayoutState>> {
-        while self.waiting.load(Ordering::Acquire) > 0 {
-            std::thread::yield_now();
+        if self.waiting.load(Ordering::Acquire) > 0 {
+            let mut g = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            while self.waiting.load(Ordering::Acquire) > 0 {
+                g = self.wait_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
         }
         self.lock.write()
     }
+}
+
+fn range_has_heading(
+    layout: &LayoutState,
+    doc: &Document,
+    pages: std::ops::Range<usize>,
+) -> bool {
+    pages.into_iter().any(|page| {
+        layout.pages().get(page).is_some_and(|pg| {
+            pg.slices.iter().any(|s| {
+                layout.paragraphs().get(s.para).is_some_and(|snap| {
+                    doc.paragraph(BlockId(snap.id))
+                        .is_some_and(|p| p.props.outline_level.is_some())
+                })
+            })
+        })
+    })
 }
 
 fn spawn_paginator(
@@ -2711,6 +2888,7 @@ fn spawn_paginator(
     tx: UnboundedSender<DocEvent>,
     epoch: Arc<AtomicU64>,
     pace: Arc<Pace>,
+    estimated_pages: usize,
 ) {
     let mine = epoch.load(Ordering::Acquire);
     let spawned = std::thread::Builder::new()
@@ -2745,7 +2923,16 @@ fn spawn_paginator(
                     let begun = Instant::now();
                     let have = st.page_count();
                     if !st.is_complete() {
-                        st.paginate_until(have + PAGINATE_CHUNK);
+                        st.set_threads(layout_threads_for(have.max(estimated_pages)));
+                        let chunk = if have >= 20
+                            && have.max(estimated_pages) >= LARGE_DOC_PAGES
+                            && !pace.recent(2_000)
+                        {
+                            LARGE_DOC_PAGINATE_CHUNK
+                        } else {
+                            PAGINATE_CHUNK
+                        };
+                        st.paginate_until(have + chunk);
                     }
                     worked += begun.elapsed();
                     let mut m = lock(&map.0);
@@ -2848,12 +3035,13 @@ fn spawn_render_worker(
                 let theme = page_theme();
                 let lite = lite();
                 renderer.set_lite(lite);
+                let plan_changed;
                 {
                     let st = layout.read().unwrap_or_else(|e| e.into_inner());
                     let Some(plan) = plan_bands_for(&st, page, scale, theme, lite) else {
                         continue;
                     };
-                    lock(&plans).set(page, scale, plan.clone());
+                    plan_changed = lock(&plans).set(page, scale, plan.clone());
                     for (i, key) in plan.keys.iter().enumerate() {
                         if lock(&cache).contains(key) {
                             continue;
@@ -2886,8 +3074,10 @@ fn spawn_render_worker(
                         format!("{rendered} page(s)")
                     });
                 }
-                if tx.unbounded_send(DocEvent::PageReady).is_err() {
-                    return;
+                if rendered > 0 || plan_changed {
+                    if tx.unbounded_send(DocEvent::PageReady).is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -4317,10 +4507,16 @@ mod tests {
             ed.insert_text("more ")
         })
         .expect("edit");
+        let after_same_height = view.page_geometries();
+        assert!(
+            Arc::ptr_eq(&geometries, &after_same_height),
+            "a stationary edit that keeps geometries and used heights unchanged reuses the Arcs"
+        );
+        view.edit(|ed| ed.insert_page_break()).expect("page break");
         let after = view.page_geometries();
         assert!(
             !Arc::ptr_eq(&geometries, &after),
-            "the layout changed, so the next call rebuilds"
+            "page count changed, so the next call rebuilds"
         );
         assert_eq!(after.len(), view.page_total());
     }
@@ -4457,5 +4653,47 @@ mod typing_probe {
         view.edit(|ed| ed.toggle_bold()).expect("bold on");
         let both = view.caret_style();
         assert!(both.bold && both.slant_deg > 0.0, "both: {both:?}");
+    }
+
+    #[test]
+    fn battery_worker_count_scales_from_two_to_three_at_large_doc_threshold() {
+        assert_eq!(layout_threads_for_power(0, true), 2);
+        assert_eq!(layout_threads_for_power(99, true), 2);
+        assert_eq!(layout_threads_for_power(100, true), 3);
+        assert_eq!(layout_threads_for_power(770, true), 3);
+        assert_eq!(layout_threads_for_power(770, false), 0);
+    }
+
+    #[test]
+    fn sync_keeps_earlier_pages_when_final_page_fields_total_is_unchanged() {
+        let mut paras: Vec<libertum_model::Paragraph> = (1..=80)
+            .map(|i| {
+                libertum_model::Paragraph::new(
+                    libertum_model::BlockId(i),
+                    format!("Paragraph {i}: {}", "word ".repeat(30)),
+                )
+            })
+            .collect();
+        let mut document = Document::from_paragraphs(std::mem::take(&mut paras));
+        document.sections[0].footers = libertum_model::HeadersFooters::with_default("{page} of {pages}");
+        let (mut view, _rx) = DocView::open(document);
+        view.paginate_everything();
+        let pages_before = view.page_total();
+        assert!(pages_before >= 3, "expected multi-page doc, got {pages_before}");
+        let gen_before = view.source.pages.generation();
+        let views_before = view.page_views();
+        view.move_caret(|ed| ed.move_doc_end(false));
+        view.edit(|ed| ed.insert_text(" a")).expect("edit on last page");
+        assert_eq!(view.page_total(), pages_before);
+        assert!(view.source.pages.generation() > gen_before);
+        assert!(
+            view.source.pages.changed_from() > 0,
+            "expected changed_from > 0 when {{pages}} total is unchanged"
+        );
+        let views_after = view.page_views();
+        assert!(
+            Arc::ptr_eq(&views_before.0, &views_after.0),
+            "page views should remain shared when total pages and heights match"
+        );
     }
 }

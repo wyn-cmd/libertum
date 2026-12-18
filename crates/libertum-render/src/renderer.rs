@@ -199,10 +199,20 @@ impl PageRenderer {
         for decoration in state.page_decorations(page_index) {
             match decoration {
                 Decoration::Text { layout, x, y, .. } => {
+                    let inside = layout.lines.iter().any(|l| {
+                        let pad = l.height * INK_OVERHANG;
+                        y + l.top + l.height + pad >= shift && y + l.top - pad <= band_end
+                    });
+                    if !inside {
+                        continue;
+                    }
                     let lines = 0..layout.lines.len();
                     self.draw_lines(&mut pm, &layout, lines, x, y - shift, scale);
                 }
                 Decoration::Leader { x0, x1, baseline } => {
+                    if baseline + 4.0 < shift || baseline - 4.0 > band_end {
+                        continue;
+                    }
                     draw_leader(&mut pm, x0, x1, baseline - shift, scale, self.antialias);
                 }
                 Decoration::Rect {
@@ -212,6 +222,9 @@ impl PageRenderer {
                     height,
                     colour,
                 } => {
+                    if y + height < shift || y > band_end {
+                        continue;
+                    }
                     fill_rect(&mut pm, x, y - shift, width, height, colour, scale);
                 }
                 Decoration::Image {
@@ -709,6 +722,7 @@ impl PageRenderer {
                     }
                 }
             }
+            let mut coords: Vec<i16> = Vec::new();
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(run) = item else {
                     continue; // inline boxes (tabs, images): images are page decorations
@@ -722,7 +736,11 @@ impl PageRenderer {
                 let size_px = r.font_size() * scale;
                 let synth = r.synthesis();
                 // parley 0.12 wraps coordinates in `NormalizedCoord(i16)`; swash wants i16.
-                let coords: Vec<i16> = r.normalized_coords().iter().map(|c| c.to_bits()).collect();
+                coords.clear();
+                let raw_coords = r.normalized_coords();
+                if !raw_coords.is_empty() {
+                    coords.extend(raw_coords.iter().map(|c| c.to_bits()));
+                }
                 for g in run.positioned_glyphs() {
                     let x = (dx + g.x) * scale;
                     // Hard edges also snap each glyph to a whole pixel.
@@ -1033,21 +1051,60 @@ fn blit_alpha(
     }
     let data = pm.data_mut();
     let ca = u32::from(color[3]);
-    for y in y0..y1 {
-        let src_row = ((y - top) as usize) * width as usize;
-        let dst_row = (y as usize) * pw as usize;
-        for x in x0..x1 {
-            let a = u32::from(alpha[src_row + (x - left) as usize]);
-            if a == 0 {
-                continue;
+    if ca == 0 {
+        return;
+    }
+    let [sr, sg, sb] = [color[0], color[1], color[2]];
+    let [sr_u, sg_u, sb_u] = [u32::from(sr), u32::from(sg), u32::from(sb)];
+    let row_len = (x1 - x0) as usize;
+    let src_x0 = (x0 - left) as usize;
+    if ca == 255 {
+        for y in y0..y1 {
+            let src_start = ((y - top) as usize) * width as usize + src_x0;
+            let dst_start = ((y as usize) * pw as usize + x0 as usize) * 4;
+            let src_row = &alpha[src_start..src_start + row_len];
+            let dst_row = &mut data[dst_start..dst_start + row_len * 4];
+            for (cov, px) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                let a = *cov;
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    px[0] = sr;
+                    px[1] = sg;
+                    px[2] = sb;
+                } else {
+                    let a = u32::from(a);
+                    let inv = 255 - a;
+                    let r = u32::from(px[0]) * inv + sr_u * a + 128;
+                    let g = u32::from(px[1]) * inv + sg_u * a + 128;
+                    let b = u32::from(px[2]) * inv + sb_u * a + 128;
+                    px[0] = ((r + (r >> 8)) >> 8) as u8;
+                    px[1] = ((g + (g >> 8)) >> 8) as u8;
+                    px[2] = ((b + (b >> 8)) >> 8) as u8;
+                }
             }
-            let a = (a * ca + 127) / 255;
-            let i = (dst_row + x as usize) * 4;
-            for c in 0..3 {
-                let d = u32::from(data[i + c]);
-                let s = u32::from(color[c]);
-                // The page is opaque, so premultiplied == straight for the destination.
-                data[i + c] = ((d * (255 - a) + s * a + 127) / 255) as u8;
+        }
+    } else {
+        for y in y0..y1 {
+            let src_start = ((y - top) as usize) * width as usize + src_x0;
+            let dst_start = ((y as usize) * pw as usize + x0 as usize) * 4;
+            let src_row = &alpha[src_start..src_start + row_len];
+            let dst_row = &mut data[dst_start..dst_start + row_len * 4];
+            for (cov, px) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                let raw = u32::from(*cov);
+                if raw == 0 {
+                    continue;
+                }
+                let t = raw * ca + 128;
+                let a = (t + (t >> 8)) >> 8;
+                let inv = 255 - a;
+                let r = u32::from(px[0]) * inv + sr_u * a + 128;
+                let g = u32::from(px[1]) * inv + sg_u * a + 128;
+                let b = u32::from(px[2]) * inv + sb_u * a + 128;
+                px[0] = ((r + (r >> 8)) >> 8) as u8;
+                px[1] = ((g + (g >> 8)) >> 8) as u8;
+                px[2] = ((b + (b >> 8)) >> 8) as u8;
             }
         }
     }

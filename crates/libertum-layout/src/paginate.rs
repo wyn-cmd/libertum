@@ -371,6 +371,8 @@ pub struct LayoutState {
     numbering: PageNumbering,
     /// Whether the document-end endnote page has been appended.
     endnotes_emitted: bool,
+    /// Lazy paragraph id -> flat index map, cleared when paragraphs are added or removed.
+    para_index_cache: Mutex<Option<HashMap<u64, usize>>>,
     engine: Mutex<Engine>,
 }
 
@@ -381,7 +383,9 @@ fn lock(m: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 /// How far ahead of pagination paragraphs are shaped in parallel: a window of this many
 /// paragraphs per batch when paginating a few pages, and when paginating everything.
 const PREWARM_WINDOW_CHUNK: usize = 128;
+const PREWARM_WINDOW_LARGE: usize = 256;
 const PREWARM_WINDOW_ALL: usize = 512;
+const LARGE_DOC_PREWARM_PARAGRAPHS: usize = 2_000;
 /// A batch is only worth the threads when at least this many paragraphs are missing.
 const PREWARM_MIN_MISSES: usize = 48;
 /// The next window is prepared when pagination is this close to the end of the last one.
@@ -418,6 +422,7 @@ impl LayoutState {
             pageless: false,
             numbering: PageNumbering::default(),
             endnotes_emitted: false,
+            para_index_cache: Mutex::new(None),
             engine: Mutex::new(Engine::new(options)),
         };
         lock(&state.engine).set_max_image_height((geometry.content_height() - 36.0).max(36.0));
@@ -579,6 +584,44 @@ impl LayoutState {
         lock(&self.engine).stats()
     }
 
+    pub fn set_threads(&mut self, threads: usize) {
+        lock(&self.engine).set_threads(threads);
+    }
+
+    /// Looks up a paragraph's flat index by model id using the lazy cache.
+    fn index_of_block_id(&self, id: u64) -> Option<usize> {
+        let mut cache = self
+            .para_index_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(|| {
+            let mut m = HashMap::with_capacity(self.paragraphs.len());
+            for (idx, p) in self.paragraphs.iter().enumerate() {
+                m.insert(p.id, idx);
+            }
+            m
+        });
+        map.get(&id).copied()
+    }
+
+    fn invalidate_para_index(&self) {
+        *self
+            .para_index_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Cached footnote number for `block`, if it carries a footnote and is known.
+    pub fn footnote_number_of_block(&self, id: u64) -> Option<u32> {
+        let para = self.index_of_block_id(id)?;
+        self.paragraphs
+            .get(para)?
+            .notes
+            .iter()
+            .find(|n| n.kind == libertum_model::NoteKind::Footnote)
+            .map(|n| n.number)
+    }
+
     /// Cached (or freshly built) layout of paragraph `index` at the width of its section's
     /// columns. Paragraphs beyond pagination use section 0's width.
     pub fn paragraph_layout(&self, index: usize) -> Option<Arc<ParagraphLayout>> {
@@ -669,7 +712,7 @@ impl LayoutState {
             };
         };
         let first = self.pages.len();
-        self.run(first, start, Some(min_pages), Vec::new(), None, None)
+        self.run(first, start, Some(min_pages), Vec::new(), None, None, None)
     }
 
     /// Paginates everything not yet paginated.
@@ -681,7 +724,7 @@ impl LayoutState {
             };
         };
         let first = self.pages.len();
-        self.run(first, start, None, Vec::new(), None, None)
+        self.run(first, start, None, Vec::new(), None, None, None)
     }
 
     /// Builds a layout state from a model document (PLAN §4.1 → §4.2).
@@ -1096,17 +1139,20 @@ impl LayoutState {
         for i in from..self.pages.len() {
             let prev = i.checked_sub(1).map(|j| &self.pages[j]);
             let (section, number, number_shown) = self.number_for(i, self.pages[i].start, prev);
+            let first_in_section = prev.is_none_or(|p| p.section != section);
             let page = &mut self.pages[i];
             if i > from
                 && page.section == section
                 && page.number == number
                 && page.number_shown == number_shown
+                && page.first_in_section == first_in_section
             {
                 break;
             }
             page.section = section;
             page.number = number;
             page.number_shown = number_shown;
+            page.first_in_section = first_in_section;
         }
     }
 
@@ -1121,6 +1167,7 @@ impl LayoutState {
         snapshot: ParagraphSnapshot,
     ) -> Option<PaginationStats> {
         let p = self.paragraphs.get_mut(index)?;
+        let id_changed = p.id != snapshot.id;
         let mut snapshot = snapshot;
         snapshot.upright = p.upright;
         let old_notes = p.notes.clone();
@@ -1142,6 +1189,9 @@ impl LayoutState {
         } else {
             self.renumber_notes();
         }
+        if id_changed {
+            self.invalidate_para_index();
+        }
         // A paragraph kept with this one may move back or forward with it.
         let kept = index > 0 && self.paragraphs[index - 1].keep_with_next;
         Some(self.repaginate_from(index, index, flow_changed || kept))
@@ -1154,11 +1204,16 @@ impl LayoutState {
         items: Vec<(usize, ParagraphSnapshot)>,
     ) -> Option<PaginationStats> {
         let mut range: Option<(usize, usize)> = None;
+        let mut id_changed = false;
         for (index, snapshot) in items {
             if let Some(p) = self.paragraphs.get_mut(index) {
+                id_changed |= p.id != snapshot.id;
                 *p = snapshot;
                 range = Some(range.map_or((index, index), |(a, b)| (a.min(index), b.max(index))));
             }
+        }
+        if id_changed {
+            self.invalidate_para_index();
         }
         let (first, last) = range?;
         self.renumber_notes();
@@ -1173,13 +1228,18 @@ impl LayoutState {
     /// at 500 pages. Returns true when pages were dropped and a pagination pass is needed.
     pub fn replace_paragraphs_deferred(&mut self, items: Vec<(usize, ParagraphSnapshot)>) -> bool {
         let mut first: Option<usize> = None;
+        let mut id_changed = false;
         for (index, snapshot) in items {
             if let Some(p) = self.paragraphs.get_mut(index) {
+                id_changed |= p.id != snapshot.id;
                 let upright = p.upright;
                 *p = snapshot;
                 p.upright = upright;
                 first = Some(first.map_or(index, |f| f.min(index)));
             }
+        }
+        if id_changed {
+            self.invalidate_para_index();
         }
         let Some(first) = first else {
             return false;
@@ -1254,13 +1314,14 @@ impl LayoutState {
         }
         let old_tail = self.pages.split_off(first);
         let start = old_tail.first().map_or(FlowPos::default(), |p| p.start);
-        self.run(first, start, None, old_tail, Some(last), None)
+        self.run(first, start, None, old_tail, Some(last + 1), None, self.resume)
     }
 
     /// Inserts a paragraph (a split, or a new block) and re-paginates from its page.
     ///
-    /// Structural edits rebuild from the affected page to the end of the already-paginated
-    /// prefix. They do not converge early, because paragraph indices after the edit move.
+    /// When no table follows `index` and the inserted paragraph adds no notes, old page
+    /// breaks from `index + 1` onward are shifted by `+1` so re-pagination converges early
+    /// instead of re-laying out the rest of the document.
     pub fn insert_paragraph(
         &mut self,
         index: usize,
@@ -1274,8 +1335,12 @@ impl LayoutState {
         {
             r.para += 1;
         }
+        let has_notes = !snapshot.notes.is_empty();
         self.paragraphs.insert(index, snapshot);
-        self.renumber_notes();
+        self.invalidate_para_index();
+        if has_notes {
+            self.renumber_notes();
+        }
         self.resume = new_resume;
         if self.pages.is_empty() {
             return PaginationStats::default();
@@ -1289,10 +1354,36 @@ impl LayoutState {
                 ..Default::default()
             };
         }
-        let first = self.page_of_para(index);
-        let old_tail = self.pages.split_off(first);
+        let mut first = self.page_of_para(index);
+        if index > 0 && self.paragraphs[index - 1].keep_with_next {
+            first = first.min(self.page_of_para(index - 1));
+        }
+        let mut old_tail = self.pages.split_off(first);
         let start = old_tail.first().map_or(FlowPos::default(), |p| p.start);
-        self.run(first, start, None, Vec::new(), None, new_resume)
+        let no_trailing_tables = self.cell_at.keys().all(|&p| p < index);
+        if !has_notes && no_trailing_tables {
+            for p in &mut old_tail {
+                if p.start.para >= index {
+                    p.start.para += 1;
+                }
+                for s in &mut p.slices {
+                    if s.para >= index {
+                        s.para += 1;
+                    }
+                }
+            }
+            self.run(
+                first,
+                start,
+                None,
+                old_tail,
+                Some(index + 1),
+                new_resume,
+                new_resume,
+            )
+        } else {
+            self.run(first, start, None, Vec::new(), None, new_resume, None)
+        }
     }
 
     /// Inserts a paragraph without re-paginating: every page is dropped, to be laid out again by
@@ -1301,8 +1392,12 @@ impl LayoutState {
     /// new row, each one from its page to the end of the document) is work thrown away.
     pub fn insert_paragraph_unpaginated(&mut self, index: usize, snapshot: ParagraphSnapshot) {
         let index = index.min(self.paragraphs.len());
+        let has_notes = !snapshot.notes.is_empty();
         self.paragraphs.insert(index, snapshot);
-        self.renumber_notes();
+        self.invalidate_para_index();
+        if has_notes {
+            self.renumber_notes();
+        }
         self.invalidate_pages();
     }
 
@@ -1310,8 +1405,11 @@ impl LayoutState {
     /// [`insert_paragraph_unpaginated`](Self::insert_paragraph_unpaginated).
     pub fn remove_paragraph_unpaginated(&mut self, index: usize) {
         if index < self.paragraphs.len() {
-            self.paragraphs.remove(index);
-            self.renumber_notes();
+            let removed = self.paragraphs.remove(index);
+            self.invalidate_para_index();
+            if !removed.notes.is_empty() {
+                self.renumber_notes();
+            }
             self.invalidate_pages();
         }
     }
@@ -1321,8 +1419,12 @@ impl LayoutState {
         if index >= self.paragraphs.len() {
             return None;
         }
-        self.paragraphs.remove(index);
-        self.renumber_notes();
+        let removed = self.paragraphs.remove(index);
+        self.invalidate_para_index();
+        let note_removed = !removed.notes.is_empty();
+        if note_removed {
+            self.renumber_notes();
+        }
         let old_resume = self.resume;
         let mut new_resume = old_resume;
         if let Some(r) = &mut new_resume {
@@ -1354,10 +1456,37 @@ impl LayoutState {
                 ..Default::default()
             });
         }
-        let first = self.page_of_para(index);
+        let mut first = self.page_of_para(index);
+        if index > 0 && self.paragraphs[index - 1].keep_with_next {
+            first = first.min(self.page_of_para(index - 1));
+        }
         let old_tail = self.pages.split_off(first);
         let start = old_tail.first().map_or(FlowPos::default(), |p| p.start);
-        Some(self.run(first, start, None, Vec::new(), None, new_resume))
+        let no_trailing_tables = self.cell_at.keys().all(|&p| p < index);
+        if !note_removed && no_trailing_tables {
+            let mut converge_tail = Vec::new();
+            for mut p in old_tail {
+                if p.start.para > index {
+                    p.start.para -= 1;
+                    for s in &mut p.slices {
+                        s.para -= 1;
+                    }
+                    converge_tail.push(p);
+                }
+            }
+            if !converge_tail.is_empty() {
+                return Some(self.run(
+                    first,
+                    start,
+                    None,
+                    converge_tail,
+                    Some(index),
+                    new_resume,
+                    new_resume,
+                ));
+            }
+        }
+        Some(self.run(first, start, None, Vec::new(), None, new_resume, None))
     }
 
     /// Index of the page on which paragraph `para` begins (its first line).
@@ -1378,8 +1507,9 @@ impl LayoutState {
         start: FlowPos,
         limit_pages: Option<usize>,
         old_tail: Vec<PageLayout>,
-        edited: Option<usize>,
+        converge_from: Option<usize>,
         stop_at: Option<FlowPos>,
+        resume_after: Option<FlowPos>,
     ) -> PaginationStats {
         let was_complete = self.complete;
         let old_resume = self.resume;
@@ -1413,7 +1543,7 @@ impl LayoutState {
                 self.complete = false;
                 break;
             }
-            if !was_complete && edited.is_some() {
+            if !was_complete && converge_from.is_some() {
                 // Incremental edit on a partially paginated document: do not run past the
                 // previously paginated prefix.
                 if let Some(r) = old_resume
@@ -1426,11 +1556,15 @@ impl LayoutState {
             }
             let (section, number, number_shown) =
                 self.number_for(self.pages.len(), pos, self.pages.last());
-            if edited.is_none() && pos.para + PREWARM_REFILL >= warmed_to && warmed_to < n {
+            if converge_from.is_none() && pos.para + PREWARM_REFILL >= warmed_to && warmed_to < n {
                 // Several paragraphs ahead are not laid out yet: shape them on all cores now
                 // instead of one at a time below. An incremental edit never needs this.
                 let window = if limit_pages.is_some() {
-                    PREWARM_WINDOW_CHUNK
+                    if n >= LARGE_DOC_PREWARM_PARAGRAPHS {
+                        PREWARM_WINDOW_LARGE
+                    } else {
+                        PREWARM_WINDOW_CHUNK
+                    }
                 } else {
                     PREWARM_WINDOW_ALL
                 };
@@ -1439,7 +1573,11 @@ impl LayoutState {
                 let width = self.column_width(section);
                 let ahead: Vec<&ParagraphSnapshot> = self.paragraphs[from..to]
                     .iter()
-                    .filter(|p| !eng.has_metrics(p, width))
+                    .enumerate()
+                    .filter(|&(offset, p)| {
+                        !self.cell_at.contains_key(&(from + offset)) && !eng.has_metrics(p, width)
+                    })
+                    .map(|(_, p)| p)
                     .collect();
                 if ahead.len() >= PREWARM_MIN_MISSES {
                     eng.prewarm(&ahead, width);
@@ -1489,9 +1627,9 @@ impl LayoutState {
                 .is_none_or(|previous| previous.section != page.section);
             self.pages.push(page);
             rebuilt += 1;
-            if let Some(e) = edited {
-                // Safe to converge only on a break inside a later, untouched paragraph.
-                if next.para > e
+            if let Some(untouched) = converge_from {
+                // Safe to converge only on a break inside an untouched later paragraph.
+                if next.para >= untouched
                     && next.para < n
                     && let Ok(j) = old_tail.binary_search_by(|p| p.start.cmp(&next))
                 {
@@ -1500,7 +1638,7 @@ impl LayoutState {
                     self.pages.extend(old_tail.into_iter().skip(j));
                     converged = true;
                     self.complete = was_complete;
-                    self.resume = old_resume;
+                    self.resume = resume_after;
                     drop(eng);
                     // The reused pages keep their numbers unless a page was added or
                     // removed before them; renumbering stops at the first correct one.
@@ -1556,6 +1694,9 @@ impl LayoutState {
                 });
             }
             self.endnotes_emitted = true;
+        }
+        if self.complete {
+            eng.retire_workers();
         }
         PaginationStats {
             first_page,
@@ -1688,9 +1829,9 @@ impl LayoutState {
     }
 
     /// Page number of the page where the paragraph with model id `id` begins, once it is
-    /// paginated. O(paragraphs) scan; only TOC pages ask, a few dozen times per render.
+    /// paginated.
     pub fn page_number_of_block(&self, id: u64) -> Option<u32> {
-        let para = self.paragraphs.iter().position(|p| p.id == id)?;
+        let para = self.index_of_block_id(id)?;
         if self.resume.is_some_and(|r| para >= r.para) {
             return None;
         }
@@ -1698,9 +1839,9 @@ impl LayoutState {
     }
 
     /// Index of the page where the paragraph with model id `id` begins, once it is
-    /// paginated (the page's position, not its printed number). O(paragraphs) scan.
+    /// paginated (the page's position, not its printed number).
     pub fn page_index_of_block(&self, id: u64) -> Option<usize> {
-        let para = self.paragraphs.iter().position(|p| p.id == id)?;
+        let para = self.index_of_block_id(id)?;
         if self.resume.is_some_and(|r| para >= r.para) {
             return None;
         }
@@ -1708,10 +1849,20 @@ impl LayoutState {
     }
 
     /// The page index where each paragraph whose model id is in `ids` begins, in document
-    /// order and in one pass over the paragraphs (`page_index_of_block` scans them for every
-    /// id). Paragraphs not paginated yet are left out.
+    /// order. Paragraphs not paginated yet are left out.
     pub fn page_indices_of_blocks(&self, ids: &std::collections::HashSet<u64>) -> Vec<usize> {
         let paginated = self.resume.map_or(self.paragraphs.len(), |r| r.para);
+        if ids.len() * 8 < paginated {
+            let mut entries: Vec<(usize, usize)> = ids
+                .iter()
+                .filter_map(|id| {
+                    let para = self.index_of_block_id(*id)?;
+                    (para < paginated).then(|| (para, self.page_of_para(para)))
+                })
+                .collect();
+            entries.sort_unstable_by_key(|&(para, _)| para);
+            return entries.into_iter().map(|(_, page)| page).collect();
+        }
         self.paragraphs
             .iter()
             .enumerate()
@@ -2233,13 +2384,21 @@ impl LayoutState {
                 y += height + 2.0;
             }
             // Superscript reference numbers at each note anchor on this page.
-            for (para_index, paragraph) in self.paragraphs.iter().enumerate() {
+            let mut seen_paras: Vec<usize> = Vec::with_capacity(pg.slices.len());
+            for slice in &pg.slices {
+                if seen_paras.contains(&slice.para) {
+                    continue;
+                }
+                seen_paras.push(slice.para);
+                let Some(paragraph) = self.paragraphs.get(slice.para) else {
+                    continue;
+                };
                 for note in paragraph
                     .notes
                     .iter()
                     .filter(|note| note.kind == libertum_model::NoteKind::Footnote)
                 {
-                    let Some(rect) = self.caret_rect(para_index, note.offset, 0.0) else {
+                    let Some(rect) = self.caret_rect(slice.para, note.offset, 0.0) else {
                         continue;
                     };
                     if rect.page != page {
@@ -2338,10 +2497,15 @@ impl LayoutState {
                 };
                 let top = geo.margins.top + s.y + (line.top - first.top);
                 let pad = line.height * INK_OVERHANG;
+                let line_hash = pl
+                    .line_hashes
+                    .get(li)
+                    .copied()
+                    .unwrap_or(p.version);
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 (
                     p.id,
-                    p.version,
+                    line_hash,
                     li,
                     top.to_bits(),
                     (geo.margins.left + s.x + pl.x_offset).to_bits(),

@@ -82,7 +82,7 @@ pub fn write_as(
     // The native format stores the model one-to-one, so a recovered document is exact
     // rather than as close as ODT gets.
     let bytes = Native::new(document)
-        .to_bytes()
+        .to_recovery_bytes()
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let snapshot = snapshot_path(dir, Some(owner));
     // Write beside the real file and rename: a crash mid-write leaves the old snapshot whole.

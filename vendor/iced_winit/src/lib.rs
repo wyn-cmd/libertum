@@ -839,7 +839,9 @@ async fn run_instance<P>(
                         let physical_size = window.state.physical_size();
                         let mut logical_size = window.state.logical_size();
 
-                        if physical_size.width == 0 || physical_size.height == 0
+                        if physical_size.width == 0
+                            || physical_size.height == 0
+                            || window.occluded
                         {
                             continue;
                         }
@@ -1192,6 +1194,16 @@ async fn run_instance<P>(
                                 &mut system_theme,
                             );
                         } else {
+                            if let event::WindowEvent::Occluded(occluded) =
+                                window_event
+                            {
+                                let was_occluded = window.occluded;
+                                window.occluded = occluded;
+                                if was_occluded && !occluded {
+                                    window.raw.request_redraw();
+                                }
+                            }
+
                             window.state.update(
                                 &program,
                                 &window.raw,
