@@ -499,6 +499,9 @@ pub(crate) struct Engine {
     pool: Option<PrewarmPool>,
 }
 
+/// One worker's built layouts and its built count.
+type PrewarmResult = (Vec<(Key, Arc<ParagraphLayout>)>, u64);
+
 struct PrewarmBatch {
     paras: Vec<SpikeParagraph>,
     width: f32,
@@ -509,7 +512,7 @@ struct PrewarmShared {
     epoch: u64,
     batch: Option<Arc<PrewarmBatch>>,
     pending_workers: usize,
-    results: Vec<(Vec<(Key, Arc<ParagraphLayout>)>, u64)>,
+    results: Vec<PrewarmResult>,
     shutdown: bool,
 }
 
@@ -605,11 +608,7 @@ impl PrewarmPool {
         }
     }
 
-    fn run(
-        &mut self,
-        paras: &[&SpikeParagraph],
-        width: f32,
-    ) -> Vec<(Vec<(Key, Arc<ParagraphLayout>)>, u64)> {
+    fn run(&mut self, paras: &[&SpikeParagraph], width: f32) -> Vec<PrewarmResult> {
         if self.handles.is_empty() {
             return Vec::new();
         }
@@ -1443,7 +1442,7 @@ impl Engine {
         const CLAIM: usize = 8;
         let next = AtomicUsize::new(0);
         let mut forks: Vec<Engine> = (0..threads).map(|_| self.fork()).collect();
-        let built: Vec<(Vec<(Key, Arc<ParagraphLayout>)>, u64)> = std::thread::scope(|scope| {
+        let built: Vec<PrewarmResult> = std::thread::scope(|scope| {
             let handles: Vec<_> = forks
                 .iter_mut()
                 .map(|fork| {
@@ -1478,7 +1477,7 @@ impl Engine {
         self.ingest_prewarm(built)
     }
 
-    fn ingest_prewarm(&mut self, built: Vec<(Vec<(Key, Arc<ParagraphLayout>)>, u64)>) -> usize {
+    fn ingest_prewarm(&mut self, built: Vec<PrewarmResult>) -> usize {
         let mut count = 0;
         for (items, worker_built) in built {
             self.layouts_built += worker_built;
@@ -1605,7 +1604,12 @@ fn line_render_hash(line: &parley::layout::Line<'_, Brush>, text: &str, upright:
             c.to_bits().hash(&mut h);
         }
         let style = run.style();
-        (style.brush.color, style.brush.highlight, style.brush.rise_64).hash(&mut h);
+        (
+            style.brush.color,
+            style.brush.highlight,
+            style.brush.rise_64,
+        )
+            .hash(&mut h);
         if let Some(d) = &style.underline {
             (
                 d.offset.map(f32::to_bits),

@@ -2881,10 +2881,10 @@ impl App {
             let Some(hash) = doc.page_content_hash(page) else {
                 continue;
             };
-            if let Some((cached, _)) = self.thumb_cache.get(&page) {
-                if *cached == hash || defer_cached {
-                    continue;
-                }
+            if let Some((cached, _)) = self.thumb_cache.get(&page)
+                && (*cached == hash || defer_cached)
+            {
+                continue;
             }
             if let Some((w, h, pixels)) = doc.render_thumbnail(page, width_px) {
                 let handle = iced::widget::image::Handle::from_rgba(w, h, pixels);
@@ -3259,14 +3259,15 @@ impl App {
         let outline_epoch = doc.document().outline_epoch();
         let style_epoch = doc.style_epoch();
         let levels = self.settings.chapter_headings;
-        let cache_hit = self.chapter_ids_cache.as_ref().is_some_and(
-            |(id, oe, se, cached_levels, _)| {
-                *id == doc_id
-                    && *oe == outline_epoch
-                    && *se == style_epoch
-                    && *cached_levels == levels
-            },
-        );
+        let cache_hit =
+            self.chapter_ids_cache
+                .as_ref()
+                .is_some_and(|(id, oe, se, cached_levels, _)| {
+                    *id == doc_id
+                        && *oe == outline_epoch
+                        && *se == style_epoch
+                        && *cached_levels == levels
+                });
         if !cache_hit {
             let mut ids = HashSet::new();
             for paragraph in doc.document().paragraphs() {
@@ -3280,14 +3281,9 @@ impl App {
                     ids.insert(paragraph.id.0);
                 }
             }
-            self.chapter_ids_cache =
-                Some((doc_id, outline_epoch, style_epoch, levels, ids));
+            self.chapter_ids_cache = Some((doc_id, outline_epoch, style_epoch, levels, ids));
         }
-        let ids = &self
-            .chapter_ids_cache
-            .as_ref()
-            .expect("populated above")
-            .4;
+        let ids = &self.chapter_ids_cache.as_ref().expect("populated above").4;
         let mut pages = doc.page_indices_of_blocks(ids);
         pages.sort_unstable();
         pages.dedup();
