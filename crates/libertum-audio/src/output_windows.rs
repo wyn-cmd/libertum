@@ -14,6 +14,7 @@ type Handle = *mut c_void;
 
 const WAVE_MAPPER: u32 = u32::MAX;
 const CALLBACK_NULL: u32 = 0;
+const CALLBACK_EVENT: u32 = 0x0005_0000;
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WHDR_DONE: u32 = 1;
@@ -74,6 +75,18 @@ unsafe extern "system" {
     fn waveOutGetPosition(wave: Handle, time: *mut MmTime, size: u32) -> u32;
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateEventW(
+        attributes: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> Handle;
+    fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: Handle) -> i32;
+}
+
 /// One buffer of the ring. Boxed so the header's address never changes while the driver holds it.
 struct Slot {
     header: WaveHeader,
@@ -86,6 +99,8 @@ struct Slot {
 
 struct WaveOut {
     wave: Handle,
+    /// Auto-reset event signalled by the driver when a buffer completes (`CALLBACK_EVENT`).
+    event: Handle,
     slots: Vec<Slot>,
     next: usize,
     channels: usize,
@@ -107,10 +122,21 @@ pub fn open(rate: u32, channels: u16) -> Result<Box<dyn Sink>, String> {
                 .to_owned(),
         );
     }
+    // SAFETY: creates an unnamed auto-reset event; null is handled by falling back to polling.
+    let event = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
     // Float first: no loss in the conversion. Some drivers refuse it, so fall back to 16-bit.
-    let (wave, float) = match open_wave(rate, channels, true) {
+    let (wave, float) = match open_wave(rate, channels, true, event) {
         Ok(wave) => (wave, true),
-        Err(_) => (open_wave(rate, channels, false)?, false),
+        Err(_) => match open_wave(rate, channels, false, event) {
+            Ok(wave) => (wave, false),
+            Err(err) => {
+                if !event.is_null() {
+                    // SAFETY: valid event handle we created above.
+                    unsafe { CloseHandle(event) };
+                }
+                return Err(err);
+            }
+        },
     };
     let capacity = (rate / BUFFERS_PER_SECOND).max(1) as usize * usize::from(channels);
     let slots = (0..BUFFERS)
@@ -136,6 +162,7 @@ pub fn open(rate: u32, channels: u16) -> Result<Box<dyn Sink>, String> {
         .collect();
     Ok(Box::new(WaveOut {
         wave,
+        event,
         slots,
         next: 0,
         channels: usize::from(channels),
@@ -146,7 +173,7 @@ pub fn open(rate: u32, channels: u16) -> Result<Box<dyn Sink>, String> {
 }
 
 /// Opens the default output for float or 16-bit samples.
-fn open_wave(rate: u32, channels: u16, float: bool) -> Result<Handle, String> {
+fn open_wave(rate: u32, channels: u16, float: bool, event: Handle) -> Result<Handle, String> {
     let bytes = if float { 4 } else { 2 };
     let block = bytes * u32::from(channels);
     let format = WaveFormat {
@@ -163,8 +190,13 @@ fn open_wave(rate: u32, channels: u16, float: bool) -> Result<Handle, String> {
         extra_size: 0,
     };
     let mut wave: Handle = std::ptr::null_mut();
-    // SAFETY: a valid out-pointer and format; no callback, so the buffers are polled.
-    let status = unsafe { waveOutOpen(&mut wave, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) };
+    let (callback, flags) = if event.is_null() {
+        (0, CALLBACK_NULL)
+    } else {
+        (event as usize, CALLBACK_EVENT)
+    };
+    // SAFETY: a valid out-pointer, format and optional event handle.
+    let status = unsafe { waveOutOpen(&mut wave, WAVE_MAPPER, &format, callback, 0, flags) };
     if status != MMSYSERR_NOERROR || wave.is_null() {
         return Err(format!(
             "could not open the sound device (Windows error {status})"
@@ -206,7 +238,12 @@ impl Sink for WaveOut {
             // Wait for the next slot in turn: the driver plays them in the order they were queued.
             let index = self.next;
             while !self.is_free(index) {
-                std::thread::sleep(Duration::from_millis(2));
+                if !self.event.is_null() {
+                    // SAFETY: valid event handle; 100 ms timeout guards against missed signals.
+                    unsafe { WaitForSingleObject(self.event, 100) };
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
             self.release(index);
             let wave = self.wave;
@@ -298,5 +335,9 @@ impl Drop for WaveOut {
         }
         // SAFETY: as above.
         unsafe { waveOutClose(self.wave) };
+        if !self.event.is_null() {
+            // SAFETY: valid event handle owned by this WaveOut, closed after waveOutClose.
+            unsafe { CloseHandle(self.event) };
+        }
     }
 }

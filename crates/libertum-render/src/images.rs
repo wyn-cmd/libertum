@@ -278,11 +278,12 @@ impl ImageCache {
             );
             return true;
         }
-        // Enlarging: scale the decoded pixels while drawing.
+        // Enlarging: reuse the cached 1:1 premultiplied pixmap and scale while drawing.
         let Some(decoded) = self.decoded(media) else {
             return false;
         };
-        let Some(source) = to_pixmap(decoded.width, decoded.height, decoded.rgba.clone()) else {
+        let (src_w, src_h) = (decoded.width, decoded.height);
+        let Some(source) = self.scaled(media, src_w, src_h) else {
             return false;
         };
         let paint = PixmapPaint {
@@ -290,14 +291,14 @@ impl ImageCache {
             ..PixmapPaint::default()
         };
         let transform = Transform::from_row(
-            width as f32 / decoded.width as f32,
+            width as f32 / src_w as f32,
             0.0,
             0.0,
-            height as f32 / decoded.height as f32,
+            height as f32 / src_h as f32,
             x as f32,
             y as f32,
         );
-        target.draw_pixmap(0, 0, source.as_ref(), &paint, transform, None);
+        target.draw_pixmap(0, 0, source.as_ref().as_ref(), &paint, transform, None);
         true
     }
 }

@@ -588,10 +588,10 @@ pub const HTML_LOSS_TITLE: &str = "Saving as HTML will lose some formatting";
 pub const IMPORTED_TITLE: &str = "Opened as a new document";
 pub const IMPORTED_DETAIL: &str = "This file was imported (an AO3 download, an EPUB or a Word 97-2003 .doc), so the original is left as it was. Use Save to keep the document in a format of your choice.";
 
-/// "Untitled.odt — Edited", as Pages shows the document name and its save state.
+/// "Untitled.odt - Edited", as Pages shows the document name and its save state.
 pub fn window_title(name: &str, extension: &str, edited: bool) -> String {
     let state = if edited { EDITED } else { SAVED };
-    format!("{name}.{extension} — {state}")
+    format!("{name}.{extension} - {state}")
 }
 
 /// "Page 12 of 486 · 104,233 words", or the selected part when there is a selection.
@@ -1285,9 +1285,9 @@ mod tests {
     fn title_shows_extension_and_state() {
         assert_eq!(
             window_title("Untitled", "odt", true),
-            "Untitled.odt — Edited"
+            "Untitled.odt - Edited"
         );
-        assert_eq!(window_title("Report", "docx", false), "Report.docx — Saved");
+        assert_eq!(window_title("Report", "docx", false), "Report.docx - Saved");
     }
 
     #[test]

@@ -81,6 +81,7 @@ where
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
                 last_present: None,
+                occluded: false,
                 preedit: None,
                 ime_state: None,
             },
@@ -174,6 +175,8 @@ where
     pub redraw_at: Option<Instant>,
     /// When the last frame was handed to the display (for [`crate::frame_cap`]).
     pub last_present: Option<Instant>,
+    /// True while the window manager reports this window as completely hidden.
+    pub occluded: bool,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
 }

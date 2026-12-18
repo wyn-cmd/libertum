@@ -215,6 +215,17 @@ impl Native {
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, NativeError> {
+        self.to_bytes_with_level(None)
+    }
+
+    /// Serialises the package for crash recovery: large documents use fast Deflate (level 1)
+    /// to cut background autosave CPU/battery without changing saved `.lbtd` files.
+    pub fn to_recovery_bytes(&self) -> Result<Vec<u8>, NativeError> {
+        let level = (self.document.paragraph_count() >= 2_500).then_some(1);
+        self.to_bytes_with_level(level)
+    }
+
+    fn to_bytes_with_level(&self, deflate_level: Option<i64>) -> Result<Vec<u8>, NativeError> {
         // One entry per distinct image, in hash order.
         let mut media: BTreeMap<u64, Arc<Media>> = BTreeMap::new();
         for image in self
@@ -276,6 +287,7 @@ impl Native {
                 .last_modified_time(DateTime::default());
             let deflated = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
+                .compression_level(deflate_level)
                 .last_modified_time(DateTime::default());
             zip.start_file("mimetype", stored)?;
             zip.write_all(MIMETYPE.as_bytes())?;

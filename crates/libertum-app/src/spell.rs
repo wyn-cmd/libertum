@@ -6,7 +6,7 @@
 //! loaded lazily, so a document only pays for the dictionary it uses. Checks run off the UI
 //! thread and only cover the paragraphs near the viewport.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -113,33 +113,41 @@ pub struct Span {
     pub word: String,
 }
 
-/// The global dictionary, built on first use. Building one takes from 10 ms (English) to about
-/// 110 ms (Ukrainian) and holds from 3 MB to about 40 MB, so the UI never does it on a keystroke, and it is built exactly once: the first
-/// background spell check to ask builds it while the others wait for the lock. (Checking the
-/// cache and building outside the lock let every pool thread that asked while it was empty
-/// build its own copy, up to sixteen at once.) Only the language in use is kept.
+/// Keeps up to this many dictionaries warm at once (enough for dual-language documents
+/// without bouncing between builds on every background pass).
+const DICTIONARY_CACHE_CAP: usize = 2;
+
+/// The global dictionaries, built on first use. Building one takes from 10 ms (English) to
+/// about 110 ms (Ukrainian) and holds from 3 MB to about 40 MB, so the UI never does it on a
+/// keystroke, and each active language is built once.
 fn dictionary(language: Language) -> Result<Arc<Dictionary>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<Language, Arc<Dictionary>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    static CACHE: OnceLock<Mutex<Vec<(Language, Arc<Dictionary>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     dictionary_in(cache, language, build_dictionary)
 }
 
 /// [`dictionary`] over an explicit cache and builder, so a test can count the builds.
 fn dictionary_in(
-    cache: &Mutex<HashMap<Language, Arc<Dictionary>>>,
+    cache: &Mutex<Vec<(Language, Arc<Dictionary>)>>,
     language: Language,
     build: impl FnOnce(Language) -> Result<Dictionary, String>,
 ) -> Result<Arc<Dictionary>, String> {
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(dict) = cache.get(&language) {
-        return Ok(dict.clone());
+    if let Some(pos) = cache.iter().position(|&(lang, _)| lang == language) {
+        let entry = cache.remove(pos);
+        let dict = entry.1.clone();
+        cache.push(entry);
+        return Ok(dict);
     }
     let dict = Arc::new(build(language)?);
-    // A checker already running keeps its own `Arc` to the old language's dictionary.
-    cache.clear();
-    cache.insert(language, dict.clone());
+    // Keep the most recent dictionaries up to DICTIONARY_CACHE_CAP; older ones drop once any
+    // running checker releases its Arc.
+    while cache.len() >= DICTIONARY_CACHE_CAP {
+        cache.remove(0);
+    }
+    cache.push((language, dict.clone()));
     Ok(dict)
 }
 
@@ -165,6 +173,7 @@ pub fn warm(language: Language) {
         });
 }
 
+#[cfg(test)]
 /// Checks `text` and returns the misspelt spans, skipping the personal and per-document
 /// ignore lists (both held lowercased).
 pub fn check(
@@ -220,6 +229,18 @@ fn check_with(
 /// the dictionaries are written with, and a hyphenated word the dictionary does not know as
 /// a whole is accepted when each of its parts is a word.
 fn is_spelt(dict: &Dictionary, word: &str) -> bool {
+    let check_plain = |w: &str| {
+        if dict.check(w) {
+            return true;
+        }
+        w.contains('-')
+            && w.split('-')
+                .filter(|part| !part.is_empty())
+                .all(|part| part.chars().count() < 2 || dict.check(part))
+    };
+    if !word.contains(['\u{2019}', '\u{02BC}']) {
+        return check_plain(word);
+    }
     let plain: String = word
         .chars()
         .map(|c| {
@@ -230,14 +251,7 @@ fn is_spelt(dict: &Dictionary, word: &str) -> bool {
             }
         })
         .collect();
-    if dict.check(&plain) {
-        return true;
-    }
-    plain.contains('-')
-        && plain
-            .split('-')
-            .filter(|part| !part.is_empty())
-            .all(|part| part.chars().count() < 2 || dict.check(part))
+    check_plain(&plain)
 }
 
 /// The words of `text` with their byte offsets. A word is a run of letters, digits and
@@ -306,9 +320,25 @@ pub fn check_any(
     personal: &HashSet<String>,
     ignored: &HashSet<String>,
 ) -> Result<Vec<(usize, usize, String)>, String> {
-    let mut per_language = Vec::with_capacity(languages.len());
-    for language in languages {
-        per_language.push((*language, check(text, *language, personal, ignored)?));
+    let dicts: Vec<(Language, Arc<Dictionary>)> = languages
+        .iter()
+        .map(|&language| Ok((language, dictionary(language)?)))
+        .collect::<Result<_, String>>()?;
+    Ok(check_any_with(&dicts, text, personal, ignored))
+}
+
+fn check_any_with(
+    dicts: &[(Language, Arc<Dictionary>)],
+    text: &str,
+    personal: &HashSet<String>,
+    ignored: &HashSet<String>,
+) -> Vec<(usize, usize, String)> {
+    let mut per_language = Vec::with_capacity(dicts.len());
+    for (language, dict) in dicts {
+        per_language.push((
+            *language,
+            check_with(dict, *language, text, personal, ignored),
+        ));
     }
     let mut out: Vec<(usize, usize, String)> = Vec::new();
     for (language, errors) in &per_language {
@@ -331,7 +361,7 @@ pub fn check_any(
         }
     }
     out.sort_by_key(|(start, _, _)| *start);
-    Ok(out)
+    out
 }
 
 /// [`check_paragraphs`] for several dictionaries (see [`check_any`]).
@@ -344,9 +374,13 @@ pub fn check_paragraphs_any(
     if let [only] = languages {
         return check_paragraphs(paragraphs, *only, personal, ignored);
     }
+    let dicts: Vec<(Language, Arc<Dictionary>)> = languages
+        .iter()
+        .map(|&language| Ok((language, dictionary(language)?)))
+        .collect::<Result<_, String>>()?;
     let mut out = Vec::new();
     for (block, text) in paragraphs {
-        for (start, end, word) in check_any(text, languages, personal, ignored)? {
+        for (start, end, word) in check_any_with(&dicts, text, personal, ignored) {
             out.push(Span {
                 block: *block,
                 start,
@@ -727,7 +761,7 @@ mod tests {
     #[test]
     fn threads_asking_together_build_the_dictionary_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let cache = Mutex::new(HashMap::new());
+        let cache = Mutex::new(Vec::new());
         let builds = AtomicUsize::new(0);
         let dicts: Vec<Arc<Dictionary>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
@@ -751,13 +785,21 @@ mod tests {
     }
 
     #[test]
-    fn only_the_language_in_use_is_kept() {
-        let cache = Mutex::new(HashMap::new());
+    fn two_active_languages_stay_cached() {
+        let cache = Mutex::new(Vec::new());
         dictionary_in(&cache, Language::British, build_dictionary).expect("builds");
         dictionary_in(&cache, Language::American, build_dictionary).expect("builds");
-        let cache = cache.lock().expect("not poisoned");
-        assert_eq!(cache.len(), 1);
-        assert!(cache.contains_key(&Language::American));
+        {
+            let guard = cache.lock().expect("not poisoned");
+            assert_eq!(guard.len(), 2);
+            assert!(guard.iter().any(|(l, _)| *l == Language::British));
+            assert!(guard.iter().any(|(l, _)| *l == Language::American));
+        }
+        dictionary_in(&cache, Language::Ukrainian, build_dictionary).expect("builds");
+        let guard = cache.lock().expect("not poisoned");
+        assert_eq!(guard.len(), 2);
+        assert!(guard.iter().any(|(l, _)| *l == Language::American));
+        assert!(guard.iter().any(|(l, _)| *l == Language::Ukrainian));
     }
 
     #[test]

@@ -1535,3 +1535,61 @@ fn link_ranges_are_normalised_and_undone() {
     doc.apply(old).expect("undo");
     assert!(doc.paragraph(block).unwrap().links().is_empty());
 }
+
+#[test]
+fn section_of_tracks_section_starts_across_edits() {
+    let mut doc = doc_with(&["p0", "p1", "p2", "p3", "p4"]);
+    doc.sections = vec![Section::default(), Section::default(), Section::default()];
+    let p2 = para_id(&doc, 2);
+    let p4 = para_id(&doc, 4);
+    let mut props2 = doc.paragraph(p2).unwrap().props;
+    props2.section_start = true;
+    doc.apply(Operation::SetParaProps {
+        block: p2,
+        props: props2,
+    })
+    .unwrap();
+    let mut props4 = doc.paragraph(p4).unwrap().props;
+    props4.section_start = true;
+    doc.apply(Operation::SetParaProps {
+        block: p4,
+        props: props4,
+    })
+    .unwrap();
+    assert_eq!(
+        (0..5).map(|i| doc.section_of(i)).collect::<Vec<_>>(),
+        vec![0, 0, 1, 1, 2]
+    );
+    // Split before p2 shifts indices cleanly.
+    let p1 = para_id(&doc, 1);
+    let new_id = doc.alloc_id();
+    let inv = doc
+        .apply(Operation::SplitBlock {
+            block: p1,
+            offset: 1,
+            new_id,
+            props: None,
+        })
+        .unwrap();
+    assert_eq!(
+        (0..6).map(|i| doc.section_of(i)).collect::<Vec<_>>(),
+        vec![0, 0, 0, 1, 1, 2]
+    );
+    doc.apply(inv).unwrap();
+    assert_eq!(
+        (0..5).map(|i| doc.section_of(i)).collect::<Vec<_>>(),
+        vec![0, 0, 1, 1, 2]
+    );
+    // Toggling section_start off updates binary-search table immediately.
+    let mut clear2 = doc.paragraph(p2).unwrap().props;
+    clear2.section_start = false;
+    doc.apply(Operation::SetParaProps {
+        block: p2,
+        props: clear2,
+    })
+    .unwrap();
+    assert_eq!(
+        (0..5).map(|i| doc.section_of(i)).collect::<Vec<_>>(),
+        vec![0, 0, 0, 0, 1]
+    );
+}

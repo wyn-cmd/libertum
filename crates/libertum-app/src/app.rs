@@ -1352,6 +1352,9 @@ const BLINK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(530
 /// An autosave tick that falls within this long of the last keystroke or click waits for the
 /// next tick (once), so a snapshot is not taken mid-sentence.
 const AUTOSAVE_QUIET: Duration = Duration::from_secs(2);
+const AUTOSAVE_QUIET_LARGE: Duration = Duration::from_secs(8);
+const AUTOSAVE_DEFOCUS_COOLDOWN_LARGE: Duration = Duration::from_secs(30);
+const LARGE_DOC_BATTERY_AUTOSAVE_MIN_SECS: u64 = 120;
 const BLINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A stream of ticks every [`BLINK_INTERVAL`] from a sleeping thread. iced's
@@ -1406,8 +1409,10 @@ fn type_ticks() -> UnboundedReceiver<()> {
 }
 
 /// How long after the last keystroke, scroll or layout change spelling is checked: a short
-/// pause in the activity.
+/// pause in the activity (slightly longer on battery to batch edits).
 const SPELL_QUIET: Duration = Duration::from_millis(450);
+const SPELL_QUIET_BATTERY: Duration = Duration::from_millis(750);
+const SPELL_QUIET_BATTERY_LARGE: Duration = Duration::from_millis(1_000);
 /// How long before a failed or out-of-date check is tried again.
 const SPELL_RETRY: Duration = Duration::from_secs(2);
 
@@ -1458,7 +1463,20 @@ impl SpellTimer {
 /// Something that can change what needs checking happened (an edit, a scroll, a layout
 /// pass, the caret moving): check spelling once it has been quiet for [`SPELL_QUIET`].
 fn note_spell_edit() {
-    spell_timer().set(SPELL_QUIET, false);
+    note_spell_edit_for(false);
+}
+
+fn note_spell_edit_for(large_doc: bool) {
+    let quiet = if crate::power::on_battery() {
+        if large_doc {
+            SPELL_QUIET_BATTERY_LARGE
+        } else {
+            SPELL_QUIET_BATTERY
+        }
+    } else {
+        SPELL_QUIET
+    };
+    spell_timer().set(quiet, false);
 }
 
 /// A check failed or came back out of date: look again after [`SPELL_RETRY`], unless a
@@ -1631,10 +1649,27 @@ fn music_ticks() -> UnboundedReceiver<()> {
 /// cheap, but each one redraws the pane and costs a wake-up, and a ranking that shifts under the
 /// writer's eyes every fraction of a second is more distracting than useful.
 const CHECKLIST_QUIET: std::time::Duration = std::time::Duration::from_millis(1500);
+const CHECKLIST_QUIET_LARGE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Document id, revision, pages known, layout generation and whether pagination is complete:
 /// what a list built from the text and its page numbers is valid for.
 type PaneStamp = (u64, u64, usize, u64, bool);
+
+struct SpellRectEntry {
+    block: BlockId,
+    start: usize,
+    end: usize,
+    page_hashes: Vec<(usize, u64)>,
+    rects: Vec<libertum_layout::SelectionRect>,
+}
+
+struct SpellRectCache {
+    doc_id: u64,
+    generation: u64,
+    epoch: u64,
+    entries: Vec<SpellRectEntry>,
+    flat: Vec<libertum_layout::SelectionRect>,
+}
 
 pub struct App {
     /// A downloaded update, installed as Libertum quits.
@@ -1687,8 +1722,9 @@ pub struct App {
     qr_pending: Option<libertum_qr::Service>,
     /// Bumped whenever `spell_errors` changes, so the underline rectangles are recomputed.
     spell_errors_epoch: u64,
-    /// Cached underline rectangles, keyed by the spell epoch and page generation.
-    spell_rect_cache: std::sync::Mutex<Option<(u64, u64, Vec<libertum_layout::SelectionRect>)>>,
+    /// Cached underline rectangles, keyed per error against page hashes so untouched pages
+    /// avoid recomputing `range_rects` on every keystroke.
+    spell_rect_cache: std::sync::Mutex<Option<SpellRectCache>>,
     /// Bumped for every check; a slower, older result must not replace a newer one.
     spell_generation: u64,
     /// Fingerprint of what the last check covered, so a tick with nothing new does no work.
@@ -1767,6 +1803,7 @@ pub struct App {
     /// unchanged dirty document skips autosave instead of deep-cloning itself every minute.
     autosave_pending: Option<u64>,
     autosave_done: Option<u64>,
+    last_autosave_at: Option<Instant>,
     /// The MCP server, while dev mode and MCP are both on (`docs/mcp-plan.md`).
     mcp: Option<mcp::McpService>,
     /// Why the server could not start, shown in Settings.
@@ -1800,6 +1837,9 @@ pub struct App {
     pane_stamps: [Option<PaneStamp>; 3],
     /// The pages of the chapter and contents headings, for the document as stamped.
     chapter_pages: Option<(PaneStamp, Vec<usize>)>,
+    /// Cached chapter and contents target block ids `(doc_id, outline_epoch, style_epoch, levels, ids)`
+    /// so `update_pins` skips walking every paragraph on plain body edits.
+    chapter_ids_cache: Option<(u64, u64, u64, libertum_export::ChapterLevels, HashSet<u64>)>,
     /// A bookmark name being typed in the pane; committed on Return.
     bookmark_draft: Option<(libertum_model::BlockId, usize, String)>,
     /// Where autosave snapshots live (the platform data directory; tests point it elsewhere).
@@ -1987,6 +2027,7 @@ impl App {
             dirty: false,
             autosave_pending: None,
             autosave_done: None,
+            last_autosave_at: None,
             mcp: None,
             mcp_error: None,
             mcp_approvals: std::collections::VecDeque::new(),
@@ -2010,6 +2051,7 @@ impl App {
             bookmarks: Vec::new(),
             pane_stamps: [None; 3],
             chapter_pages: None,
+            chapter_ids_cache: None,
             bookmark_draft: None,
             thumb_cache: std::collections::HashMap::new(),
             find_generation: 0,
@@ -2629,6 +2671,7 @@ impl App {
         self.dirty = false;
         self.autosave_pending = None;
         self.autosave_done = None;
+        self.last_autosave_at = None;
         self.modal = None;
         self.after_save = None;
         self.scroll = (0.0, 0.0);
@@ -2678,6 +2721,7 @@ impl App {
         self.dirty = false;
         self.autosave_pending = None;
         self.autosave_done = None;
+        self.last_autosave_at = None;
         self.modal = None;
         self.after_save = None;
         self.scroll = (0.0, 0.0);
@@ -2828,16 +2872,19 @@ impl App {
         };
         let (first, last) = thumb_range(self.thumb_scroll.0, height, total);
         let width_px = (THUMB_W * self.scale_factor).round() as u32;
+        // Skip re-rasterising an already-cached thumbnail mid-typing: `SpellTick` refreshes it
+        // once typing pauses, avoiding a synchronous full-page CPU render on every keystroke.
+        let defer_cached = self.settings.spellcheck
+            && Instant::now().saturating_duration_since(self.caret_activity)
+                < Duration::from_millis(500);
         for page in first..last {
             let Some(hash) = doc.page_content_hash(page) else {
                 continue;
             };
-            if self
-                .thumb_cache
-                .get(&page)
-                .is_some_and(|(cached, _)| *cached == hash)
-            {
-                continue;
+            if let Some((cached, _)) = self.thumb_cache.get(&page) {
+                if *cached == hash || defer_cached {
+                    continue;
+                }
             }
             if let Some((w, h, pixels)) = doc.render_thumbnail(page, width_px) {
                 let handle = iced::widget::image::Handle::from_rgba(w, h, pixels);
@@ -3202,25 +3249,46 @@ impl App {
 
     /// The page indices of the headings a reader can jump to: the chapters (the levels the
     /// chapter setting names) and whatever a table of contents lists. Smaller headings that
-    /// neither lists are left out. One pass over the paragraphs and one over the layout.
-    fn chapter_page_indices(&self) -> Vec<usize> {
+    /// neither lists are left out. Uses cached heading ids when document outline/styles
+    /// have not changed.
+    fn chapter_page_indices(&mut self) -> Vec<usize> {
         let Some(doc) = self.doc.as_ref() else {
             return Vec::new();
         };
+        let doc_id = doc.id();
+        let outline_epoch = doc.document().outline_epoch();
+        let style_epoch = doc.style_epoch();
         let levels = self.settings.chapter_headings;
-        let mut ids = HashSet::new();
-        for paragraph in doc.editor().document().paragraphs() {
-            if let Some(target) = paragraph.props.toc_target {
-                ids.insert(target.0);
-            } else if paragraph
-                .props
-                .outline_level
-                .is_some_and(|level| levels.includes(level))
-            {
-                ids.insert(paragraph.id.0);
+        let cache_hit = self.chapter_ids_cache.as_ref().is_some_and(
+            |(id, oe, se, cached_levels, _)| {
+                *id == doc_id
+                    && *oe == outline_epoch
+                    && *se == style_epoch
+                    && *cached_levels == levels
+            },
+        );
+        if !cache_hit {
+            let mut ids = HashSet::new();
+            for paragraph in doc.document().paragraphs() {
+                if let Some(target) = paragraph.props.toc_target {
+                    ids.insert(target.0);
+                } else if paragraph
+                    .props
+                    .outline_level
+                    .is_some_and(|level| levels.includes(level))
+                {
+                    ids.insert(paragraph.id.0);
+                }
             }
+            self.chapter_ids_cache =
+                Some((doc_id, outline_epoch, style_epoch, levels, ids));
         }
-        let mut pages = doc.page_indices_of_blocks(&ids);
+        let ids = &self
+            .chapter_ids_cache
+            .as_ref()
+            .expect("populated above")
+            .4;
+        let mut pages = doc.page_indices_of_blocks(ids);
         pages.sort_unstable();
         pages.dedup();
         pages
@@ -3229,10 +3297,26 @@ impl App {
     /// Tells the page cache which chapter pages to keep ready, nearest the reader first.
     /// Called once the view has been still, never per scroll frame: the headings are only
     /// listed again when the text or the pagination changed.
+    fn is_large_doc(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|d| d.page_total() >= crate::docview::LARGE_DOC_PAGES)
+    }
+
     fn update_pins(&mut self) {
         let Some(stamp) = self.pane_stamp() else {
             return;
         };
+        let large_doc = self.is_large_doc();
+        if large_doc
+            && (self
+                .doc
+                .as_ref()
+                .is_some_and(|doc| !doc.source.pages.is_complete())
+                || self.caret_activity.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
         if self.chapter_pages.as_ref().is_none_or(|(s, _)| *s != stamp) {
             let pages = perf::timed("pins.chapter_pages", || self.chapter_page_indices());
             self.chapter_pages = Some((stamp, pages));
@@ -3247,7 +3331,12 @@ impl App {
             pages.clone()
         };
         near.sort_by_key(|page| page.abs_diff(current));
-        near.truncate(crate::docview::PIN_CHAPTERS);
+        let cap = if large_doc && crate::power::on_battery() {
+            crate::docview::LARGE_DOC_PIN_CHAPTERS
+        } else {
+            crate::docview::PIN_CHAPTERS
+        };
+        near.truncate(cap);
         if let Some(doc) = &self.doc {
             doc.source.set_chapter_pins(near);
         }
@@ -3501,6 +3590,11 @@ impl App {
             .location_of(doc.editor().caret().block)
             .map_or(0, |location| location.block);
 
+        let checklist_quiet = if doc.page_total() >= crate::docview::LARGE_DOC_PAGES {
+            CHECKLIST_QUIET_LARGE
+        } else {
+            CHECKLIST_QUIET
+        };
         if !force && let Some((scored, start, end, _)) = self.checklist.stamp {
             let in_chapter = (start..end).contains(&caret_block);
             let pending = self.checklist.waiting && self.checklist.pending == Some(revision);
@@ -3508,6 +3602,17 @@ impl App {
                 if scored == revision {
                     self.checklist.waiting = false;
                 }
+                return;
+            }
+            let recent = self
+                .checklist
+                .last_profile
+                .is_some_and(|at| Instant::now().saturating_duration_since(at) < checklist_quiet);
+            if in_chapter && recent {
+                // Typing in the same chapter within the quiet window: defer without scanning
+                // every paragraph for chapter headings on each keystroke.
+                self.checklist.waiting = true;
+                self.checklist.pending = Some(revision);
                 return;
             }
         }
@@ -3536,7 +3641,7 @@ impl App {
         let now = Instant::now();
         let recent = pane
             .last_profile
-            .is_some_and(|at| now.saturating_duration_since(at) < CHECKLIST_QUIET);
+            .is_some_and(|at| now.saturating_duration_since(at) < checklist_quiet);
         if !force && same_chapter && recent {
             // Typing in the same chapter: leave the last scores up and rescore once quiet.
             pane.waiting = true;
@@ -3750,7 +3855,8 @@ impl App {
         }
         perf::timed("refresh.reveal_caret", || self.reveal_restored_caret(false));
         // A scroll, resize or layout pass moves what is near the view: recheck once quiet.
-        perf::timed("refresh.note_spell", note_spell_edit);
+        let large_doc = self.is_large_doc();
+        perf::timed("refresh.note_spell", || note_spell_edit_for(large_doc));
         self.state.selection_words =
             perf::timed("refresh.selection_words", || self.selection_word_count());
         perf::timed("refresh.thumbnails", || self.refresh_thumbnails());
@@ -4303,7 +4409,7 @@ impl App {
         };
         // Check spelling as soon as typing pauses, and meanwhile drop underlines whose word
         // is no longer at their place: an edit moved or changed it.
-        note_spell_edit();
+        note_spell_edit_for(doc.page_total() >= crate::docview::LARGE_DOC_PAGES);
         let document = doc.document();
         let before = self.spell_errors.len();
         let typing = Self::typing_span(doc);
@@ -4706,24 +4812,66 @@ impl App {
         if self.spell_errors.is_empty() {
             return Vec::new();
         }
+        let doc_id = doc.id();
         let generation = doc.source.pages.generation();
         let epoch = self.spell_errors_epoch;
         let mut cache = self
             .spell_rect_cache
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((cached_generation, cached_epoch, rects)) = cache.as_ref()
-            && *cached_generation == generation
-            && *cached_epoch == epoch
+        if let Some(c) = cache.as_ref()
+            && c.doc_id == doc_id
+            && c.generation == generation
+            && c.epoch == epoch
         {
-            return rects.clone();
+            return c.flat.clone();
         }
-        let mut rects = Vec::new();
+        let prev = cache.take().filter(|c| c.doc_id == doc_id);
+        let mut entries = Vec::with_capacity(self.spell_errors.len());
+        let mut flat = Vec::new();
         for error in &self.spell_errors {
-            rects.extend(doc.range_rects(error.block, error.start, error.end));
+            let reused = prev.as_ref().and_then(|c| {
+                c.entries.iter().find(|e| {
+                    e.block == error.block
+                        && e.start == error.start
+                        && e.end == error.end
+                        && !e.page_hashes.is_empty()
+                        && e.page_hashes
+                            .iter()
+                            .all(|&(p, h)| doc.source.pages.hash(p) == Some(h))
+                })
+            });
+            let (page_hashes, rects) = if let Some(hit) = reused {
+                (hit.page_hashes.clone(), hit.rects.clone())
+            } else {
+                let rects = doc.range_rects(error.block, error.start, error.end);
+                let mut page_hashes: Vec<(usize, u64)> = Vec::new();
+                for r in &rects {
+                    if !page_hashes.iter().any(|&(p, _)| p == r.page)
+                        && let Some(h) = doc.source.pages.hash(r.page)
+                    {
+                        page_hashes.push((r.page, h));
+                    }
+                }
+                (page_hashes, rects)
+            };
+            flat.extend_from_slice(&rects);
+            entries.push(SpellRectEntry {
+                block: error.block,
+                start: error.start,
+                end: error.end,
+                page_hashes,
+                rects,
+            });
         }
-        *cache = Some((generation, epoch, rects.clone()));
-        rects
+        *cache = Some(SpellRectCache {
+            doc_id,
+            generation,
+            epoch,
+            entries,
+            flat: flat.clone(),
+        });
+        flat
     }
 
     /// The misspelt word under a page point, with suggestions, for the context menu.
@@ -5037,6 +5185,7 @@ impl App {
         self.dirty = false;
         self.autosave_pending = None;
         self.autosave_done = None;
+        self.last_autosave_at = None;
         self.modal = toc_notice.then(|| Modal::Notice {
             title: s::TOC_NOTICE_TITLE.to_owned(),
             detail: s::TOC_NOTICE_DETAIL.to_owned(),
@@ -5247,6 +5396,7 @@ impl App {
         self.dirty = false;
         self.autosave_pending = None;
         self.autosave_done = None;
+        self.last_autosave_at = None;
         self.modal = None;
         self.after_save = None;
         self.context_menu = None;
@@ -5308,14 +5458,26 @@ impl App {
 
     // ------------------------------------------------------------ autosave and recovery
 
-    /// The autosave period, when there is a document open and autosave is switched on.
     /// The autosave period, or `None` when no timer is needed: autosave is off, there is no
-    /// document, or the window is unfocused with nothing unsaved (a tick would only wake the
-    /// app to find there is nothing to write).
+    /// document, or there are no unsaved changes left to snapshot (clean document, or the
+    /// current revision has already been snapshotted or is being written).
     fn autosave_interval(&self) -> Option<u64> {
-        let seconds = u64::from(self.settings.autosave_secs);
-        (seconds > 0 && self.doc.is_some() && (self.window_focused || self.dirty))
-            .then_some(seconds)
+        let mut seconds = u64::from(self.settings.autosave_secs);
+        if seconds == 0 {
+            return None;
+        }
+        let needs_snapshot = self.dirty
+            && self.doc.as_ref().is_some_and(|doc| {
+                let rev = doc.document().revision();
+                self.autosave_done != Some(rev) && self.autosave_pending != Some(rev)
+            });
+        if !needs_snapshot {
+            return None;
+        }
+        if self.is_large_doc() && crate::power::on_battery() {
+            seconds = seconds.max(LARGE_DOC_BATTERY_AUTOSAVE_MIN_SECS);
+        }
+        Some(seconds)
     }
 
     /// Offers the snapshot of a window that crashed (or was killed), if one survived.
@@ -5808,6 +5970,7 @@ impl App {
                 self.dirty = false;
                 self.autosave_pending = None;
                 self.autosave_done = None;
+                self.last_autosave_at = None;
                 self.modal = None;
                 // The document is safe on disk, so the snapshot is no longer needed.
                 recovery::clear(&self.recovery_dir);
@@ -6085,7 +6248,7 @@ impl App {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned());
         match name {
-            Some(name) => format!("{name} — {}", if self.dirty { s::EDITED } else { s::SAVED }),
+            Some(name) => format!("{name} - {}", if self.dirty { s::EDITED } else { s::SAVED }),
             None => s::window_title(
                 s::UNTITLED,
                 Format::from_settings(&self.settings).extension(),
@@ -7333,11 +7496,15 @@ impl App {
                 // moment mid-sentence (and a disk write the writer did not need yet). Put it
                 // off one tick when they have just typed or clicked; the next tick saves.
                 // Leaving the window calls this too, after the focus flag drops, and must not wait.
+                let quiet = if self.is_large_doc() {
+                    AUTOSAVE_QUIET_LARGE
+                } else {
+                    AUTOSAVE_QUIET
+                };
                 if self.dirty
                     && !self.autosave_deferred
                     && self.window_focused
-                    && Instant::now().saturating_duration_since(self.caret_activity)
-                        < AUTOSAVE_QUIET
+                    && Instant::now().saturating_duration_since(self.caret_activity) < quiet
                 {
                     self.autosave_deferred = true;
                     return Task::none();
@@ -7381,7 +7548,10 @@ impl App {
                 if self.doc.as_ref().is_some_and(|doc| doc.id() == doc_id) {
                     self.autosave_pending = None;
                     match result {
-                        Ok(()) => self.autosave_done = Some(revision),
+                        Ok(()) => {
+                            self.autosave_done = Some(revision);
+                            self.last_autosave_at = Some(Instant::now());
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "could not write the recovery snapshot")
                         }
@@ -7478,6 +7648,8 @@ impl App {
                 }
                 if self.settings_open {
                     self.settings_open = false;
+                    self.about_text = None;
+                    return Task::none();
                 }
                 let something_open = self.settings_open
                     || self.state.find.open
@@ -7878,8 +8050,10 @@ impl App {
             }
             Message::Doc(event) => return self.on_doc_event(event),
             Message::SpellTick => {
-                // The view has been still for a moment: the time to look after the pinned pages.
+                // The view has been still for a moment: the time to look after the pinned pages
+                // and any thumbnails deferred while typing.
                 self.update_pins();
+                self.refresh_thumbnails();
                 return self.check_spelling_if_changed();
             }
             Message::TypeHookTick => {
@@ -8110,8 +8284,15 @@ impl App {
                     self.caret_on = true;
                     self.caret_activity = Instant::now();
                 } else if self.dirty {
-                    // Leaving the window is when work is most at risk: snapshot it now.
-                    return self.update(Message::AutosaveTick);
+                    // Leaving the window is when work is most at risk: snapshot it now
+                    // (rate-limited on large docs to prevent rapid Alt-Tab thrashing).
+                    let cooldown = self.is_large_doc()
+                        && self
+                            .last_autosave_at
+                            .is_some_and(|at| at.elapsed() < AUTOSAVE_DEFOCUS_COOLDOWN_LARGE);
+                    if !cooldown {
+                        return self.update(Message::AutosaveTick);
+                    }
                 }
             }
             Message::Frame(now) => {
@@ -9845,7 +10026,6 @@ impl App {
         let Some(doc) = &self.doc else {
             return;
         };
-        let document = doc.editor().document();
         // Focus mode makes the view pageless without it being the writer's choice: the choice
         // is what the file remembers and what leaving focus goes back to.
         self.state.pageless = if self.state.focus {
@@ -9857,6 +10037,7 @@ impl App {
         let language = self.doc_language();
         let language2 = self.doc_language2();
         let vertical = doc.is_vertical();
+        let document = doc.editor().document();
         let d = &mut self.state.document;
         d.page_size = Mixed::Value(PageSize::from_model(setup.paper));
         d.orientation = Mixed::Value(Orientation::from_model(setup.orientation));
@@ -9866,18 +10047,25 @@ impl App {
         d.margin_right = Mixed::Value(Margin::from_points(setup.margins.right));
         d.hyphenation = Mixed::Value(document.styles.para_defaults.hyphenate);
         d.ligatures = Mixed::Value(document.styles.defaults.ligatures != Ligatures::None);
-        let watermark = document.sections.first().and_then(|s| s.watermark.clone());
+        let watermark = document.sections.first().and_then(|s| s.watermark.as_ref());
         d.watermark_on = watermark.is_some();
-        d.watermark_diagonal = watermark.as_ref().is_none_or(|w| w.diagonal);
-        d.watermark_text = watermark.map(|w| w.text).unwrap_or_default();
+        d.watermark_diagonal = watermark.is_none_or(|w| w.diagonal);
+        let want_watermark = watermark.map_or("", |w| w.text.as_str());
+        if d.watermark_text != want_watermark {
+            d.watermark_text.clear();
+            d.watermark_text.push_str(want_watermark);
+        }
         d.page_colour = doc.editor().page_colour();
         d.language = language;
         d.language2 = language2;
         d.vertical = vertical;
-        d.page_colour_hex = d
-            .page_colour
-            .map(|[r, g, b, _]| format!("#{r:02X}{g:02X}{b:02X}"))
-            .unwrap_or_default();
+        if let Some([r, g, b, _]) = d.page_colour {
+            use std::fmt::Write;
+            d.page_colour_hex.clear();
+            let _ = write!(&mut d.page_colour_hex, "#{r:02X}{g:02X}{b:02X}");
+        } else {
+            d.page_colour_hex.clear();
+        }
         self.refresh_section();
     }
 
@@ -9886,16 +10074,24 @@ impl App {
         let Some(doc) = &self.doc else {
             return;
         };
+        let sync_str = |dst: &mut String, src: &str| {
+            if dst != src {
+                dst.clear();
+                dst.push_str(src);
+            }
+        };
         let index = doc.editor().caret_section();
-        let section = doc
-            .editor()
-            .document()
-            .sections
-            .get(index)
-            .cloned()
-            .unwrap_or_default();
+        let document = doc.editor().document();
+        let default_section;
+        let section = match document.sections.get(index) {
+            Some(s) => s,
+            None => {
+                default_section = libertum_model::Section::default();
+                &default_section
+            }
+        };
         // Page numbering belongs to the document, not the caret's section.
-        let numbering = doc.editor().document().page_numbering();
+        let numbering = document.page_numbering();
         let d = &mut self.state.document;
         d.numbering_start = Some(numbering.start_at.min(u32::from(u16::MAX)) as u16);
         d.numbering_start_page = Some(numbering.start_page.min(u32::from(u16::MAX)) as u16);
@@ -9909,17 +10105,32 @@ impl App {
         d.hide_on_first_page = Mixed::Value(numbering.hide_first_page);
         // Headers and footers: the Document pane edits the caret's section, like the
         // page-number options above.
-        let header_text = |hf: Option<&libertum_model::HeaderFooter>| {
-            hf.map_or_else(String::new, |h| h.text.clone())
-        };
         d.header = Mixed::Value(section.headers.enabled());
         d.footer = Mixed::Value(section.footers.enabled());
-        d.header_text = header_text(section.headers.default.as_ref());
-        d.first_header_text = header_text(section.headers.first.as_ref());
-        d.even_header_text = header_text(section.headers.even.as_ref());
-        d.footer_text = header_text(section.footers.default.as_ref());
-        d.first_footer_text = header_text(section.footers.first.as_ref());
-        d.even_footer_text = header_text(section.footers.even.as_ref());
+        sync_str(
+            &mut d.header_text,
+            section.headers.default.as_ref().map_or("", |h| &h.text),
+        );
+        sync_str(
+            &mut d.first_header_text,
+            section.headers.first.as_ref().map_or("", |h| &h.text),
+        );
+        sync_str(
+            &mut d.even_header_text,
+            section.headers.even.as_ref().map_or("", |h| &h.text),
+        );
+        sync_str(
+            &mut d.footer_text,
+            section.footers.default.as_ref().map_or("", |h| &h.text),
+        );
+        sync_str(
+            &mut d.first_footer_text,
+            section.footers.first.as_ref().map_or("", |h| &h.text),
+        );
+        sync_str(
+            &mut d.even_footer_text,
+            section.footers.even.as_ref().map_or("", |h| &h.text),
+        );
         d.different_first_page =
             Mixed::Value(section.headers.different_first || section.footers.different_first);
         d.different_even_odd =
@@ -9927,14 +10138,14 @@ impl App {
         d.link_headers = Mixed::Value(section.link_headers_to_previous);
         d.link_footers = Mixed::Value(section.link_footers_to_previous);
         let block = doc.editor().caret().block;
-        d.footnote_number = doc.editor().footnote_number(block);
-        d.footnote_text = doc
-            .editor()
-            .document()
-            .paragraph(block)
-            .and_then(|paragraph| paragraph.note())
-            .unwrap_or_default()
-            .to_owned();
+        d.footnote_number = doc.footnote_number(block);
+        sync_str(
+            &mut d.footnote_text,
+            document
+                .paragraph(block)
+                .and_then(|paragraph| paragraph.note())
+                .unwrap_or(""),
+        );
         d.header_distance = Mixed::Value(Margin::from_points(section.header_distance_pt));
         d.footer_distance = Mixed::Value(Margin::from_points(section.footer_distance_pt));
         // The Layout pane's Columns and Gutter are section settings; show the caret's.
@@ -9981,6 +10192,8 @@ impl App {
         let (compare_added, compare_removed) = self.compare_rects();
         // The canvas uses the geometry the document is laid out with, so a page-setup change
         // resizes the pages as soon as `DocView` has re-paginated.
+        let caret_rect = doc.caret_rect();
+        let (geometries, used_heights) = doc.page_views();
         let canvas = canvas::view(
             CanvasProps {
                 zoom: self.state.zoom,
@@ -9997,10 +10210,10 @@ impl App {
                     },
                     doc.editor().page_colour(),
                 ),
-                caret: doc.caret_rect().filter(|_| self.caret_on),
+                caret: caret_rect.filter(|_| self.caret_on),
                 ime_enabled: self.canvas_focused && self.state.editing.is_none(),
                 caret_style: doc.caret_style(),
-                ime_caret: doc.caret_rect(),
+                ime_caret: caret_rect,
                 vertical_text: doc.is_vertical(),
                 composition_vertical: doc.is_vertical() && !doc.caret_in_upright_cell(),
                 selection: doc.selection_rects_on(self.pages_near_view()),
@@ -10018,8 +10231,8 @@ impl App {
                 animate: self.autoscroll.as_ref().is_some_and(AutoScroll::active),
                 booklet: self.state.booklet,
                 continuous: doc.pageless,
-                geometries: doc.page_geometries(),
-                used_heights: doc.page_used_heights(),
+                geometries,
+                used_heights,
                 metrics_cache: self.canvas_metrics_cache.clone(),
             },
             Message::Canvas,
@@ -11505,7 +11718,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseSettings),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -13275,6 +13488,12 @@ fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option
         }
         Event::Keyboard(key) => {
             crate::palm::note_key(&key);
+            // `on_keyboard` and `shortcuts::from_event` only act on `KeyPressed`; forwarding
+            // `KeyReleased` or `ModifiersChanged` would only wake `update`, run `refresh_format`
+            // and trigger a redundant UI + GPU redraw for every keystroke.
+            if !matches!(key, keyboard::Event::KeyPressed { .. }) {
+                return None;
+            }
             let shortcut = shortcuts::from_event(&key);
             // A text field (the Find bar, an inspector field) used this key: typing, Enter,
             // Backspace, the arrows, or Ctrl/Cmd+A, C, X and V. It is not for the document,

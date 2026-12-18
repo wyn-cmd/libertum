@@ -602,6 +602,18 @@ pub struct Document {
     /// Where each paragraph lives: O(1) on the keystroke path.
     #[serde(skip)]
     locations: HashMap<BlockId, ParaLocation>,
+    /// Flat indices of top-level paragraphs after index 0 that open a section.
+    #[serde(skip)]
+    section_starts: Vec<usize>,
+    /// Number of table-of-contents entry paragraphs in the document.
+    #[serde(skip)]
+    toc_count: usize,
+    /// Number of top-level tables in the document.
+    #[serde(skip)]
+    table_count: usize,
+    /// Bumped whenever structure, heading levels, TOC entries or styles change.
+    #[serde(skip)]
+    outline_epoch: u64,
     pub sections: Vec<Section>,
     pub styles: StyleSheet,
     /// Page numbering for the whole document. `None` uses the first section's settings (an
@@ -670,6 +682,10 @@ impl Document {
             revision: Revision::default(),
             flat: Vec::new(),
             locations: HashMap::new(),
+            section_starts: Vec::new(),
+            toc_count: 0,
+            table_count: 0,
+            outline_epoch: 0,
             sections: vec![Section::default()],
             styles: StyleSheet::default(),
             page_numbering: None,
@@ -805,6 +821,10 @@ impl Document {
             revision: Revision::default(),
             flat: Vec::new(),
             locations: HashMap::new(),
+            section_starts: Vec::new(),
+            toc_count: 0,
+            table_count: 0,
+            outline_epoch: 0,
             sections,
             styles,
             page_numbering: None,
@@ -879,6 +899,10 @@ impl Document {
             revision: Revision::default(),
             flat: Vec::new(),
             locations: HashMap::new(),
+            section_starts: Vec::new(),
+            toc_count: 0,
+            table_count: 0,
+            outline_epoch: 0,
             sections: vec![Section::default()],
             styles: StyleSheet::default(),
             page_numbering: None,
@@ -894,10 +918,20 @@ impl Document {
     fn reindex(&mut self) {
         self.flat.clear();
         self.locations.clear();
+        self.section_starts.clear();
+        self.toc_count = 0;
+        self.table_count = 0;
+        self.outline_epoch = self.outline_epoch.wrapping_add(1);
         for (block_index, block) in self.body.iter().enumerate() {
             match block {
                 Block::Paragraph(p) => {
                     let index = self.flat.len();
+                    if index > 0 && p.props.section_start {
+                        self.section_starts.push(index);
+                    }
+                    if p.props.toc_target.is_some() {
+                        self.toc_count += 1;
+                    }
                     self.flat.push(p.id);
                     self.locations.insert(
                         p.id,
@@ -909,10 +943,14 @@ impl Document {
                     );
                 }
                 Block::Table(t) => {
+                    self.table_count += 1;
                     for (row, r) in t.rows.iter().enumerate() {
                         for (cell, c) in r.cells.iter().enumerate() {
                             for (paragraph, p) in c.paragraphs.iter().enumerate() {
                                 let index = self.flat.len();
+                                if p.props.toc_target.is_some() {
+                                    self.toc_count += 1;
+                                }
                                 self.flat.push(p.id);
                                 self.locations.insert(
                                     p.id,
@@ -1019,6 +1057,21 @@ impl Document {
 
     pub fn is_empty(&self) -> bool {
         self.body.is_empty()
+    }
+
+    /// True when the document contains at least one generated table-of-contents entry.
+    pub fn has_toc(&self) -> bool {
+        self.toc_count > 0
+    }
+
+    /// True when the document contains at least one table.
+    pub fn has_tables(&self) -> bool {
+        self.table_count > 0
+    }
+
+    /// Monotonic counter bumped when paragraph structure, outline levels or TOC links change.
+    pub fn outline_epoch(&self) -> u64 {
+        self.outline_epoch
     }
 
     pub fn word_count(&self) -> usize {
@@ -1398,7 +1451,40 @@ impl Document {
                 Ok(Operation::SetRuns { block, runs: old })
             }
             Operation::SetParaProps { block, props } => {
+                let loc = self.location_of(block);
+                let new_toc = props.toc_target.is_some();
+                let new_section = props.section_start;
+                let new_outline = props.outline_level;
+                let new_toc_target = props.toc_target;
+                let new_style = props.style;
                 let old = self.paragraph_mut(block)?.set_props(props);
+                if old.outline_level != new_outline
+                    || old.toc_target != new_toc_target
+                    || old.style != new_style
+                {
+                    self.outline_epoch = self.outline_epoch.wrapping_add(1);
+                }
+                match (old.toc_target.is_some(), new_toc) {
+                    (false, true) => self.toc_count += 1,
+                    (true, false) => self.toc_count = self.toc_count.saturating_sub(1),
+                    _ => {}
+                }
+                if old.section_start != new_section
+                    && let Some(loc) = loc
+                    && loc.table.is_none()
+                    && loc.index > 0
+                {
+                    match (
+                        self.section_starts.binary_search(&loc.index),
+                        new_section,
+                    ) {
+                        (Err(pos), true) => self.section_starts.insert(pos, loc.index),
+                        (Ok(pos), false) => {
+                            self.section_starts.remove(pos);
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(Operation::SetParaProps { block, props: old })
             }
             Operation::SetFootnote { block, note } => {
@@ -1508,31 +1594,16 @@ impl Document {
     }
 
     /// Index of the section paragraph `index` belongs to: the number of section starts at or
-    /// before it, not counting paragraph 0, clamped to the sections that exist. O(index).
+    /// before it, not counting paragraph 0, clamped to the sections that exist. O(log sections).
     pub fn section_of(&self, index: usize) -> usize {
-        // One section (the usual document): nothing to count, so skip the O(index) walk
-        // that otherwise runs twice on every keystroke.
-        if self.sections.len() <= 1 {
+        // One section (the usual document): nothing to count, so skip the lookup entirely.
+        if self.sections.len() <= 1 || self.section_starts.is_empty() {
             return 0;
         }
-        // Cell paragraphs cannot open a section; each flat paragraph up to `index` that is
-        // top-level and carries `section_start` starts one.
-        let mut starts = 0usize;
-        for i in 1..=index.min(self.flat.len().saturating_sub(1)) {
-            let Some(location) = self.locations.get(&self.flat[i]) else {
-                continue;
-            };
-            if location.table.is_some() {
-                continue;
-            }
-            if self
-                .paragraph(self.flat[i])
-                .is_some_and(|p| p.props.section_start)
-            {
-                starts += 1;
-            }
-        }
-        starts.min(self.sections.len().saturating_sub(1))
+        let capped = index.min(self.flat.len().saturating_sub(1));
+        self.section_starts
+            .partition_point(|&start| start <= capped)
+            .min(self.sections.len().saturating_sub(1))
     }
 
     /// The document's page setup: section 0's, which every section shares until per-section

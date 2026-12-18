@@ -76,21 +76,65 @@ pub fn paper(theme: PageTheme, colour: Option<[u8; 4]>) -> Option<[u8; 4]> {
     Some([r, g, b, a])
 }
 
+/// Precomputed channel lookup tables for [`PageTheme::Sepia`].
+const fn sepia_lut(factor: u8) -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = ((i as u16 * factor as u16 + 127) / 255) as u8;
+        i += 1;
+    }
+    table
+}
+
+const SEPIA_R: [u8; 256] = sepia_lut(SEPIA[0]);
+const SEPIA_G: [u8; 256] = sepia_lut(SEPIA[1]);
+const SEPIA_B: [u8; 256] = sepia_lut(SEPIA[2]);
+
+/// Precomputed grayscale lookup table for [`PageTheme::Dark`].
+///
+/// Matches [`dark`] bit-for-bit for every neutral pixel (`r == g == b`), which covers almost
+/// all document paper, black/grey text and anti-aliased glyph edges.
+fn dark_gray_lut() -> &'static [u8; 256] {
+    static LUT: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| dark([i as u8; 3])[0]))
+}
+
 /// Applies `theme` to opaque straight-RGBA pixels (a rendered page is opaque).
 pub fn apply(theme: PageTheme, rgba: &mut [u8]) {
-    if theme == PageTheme::Document {
-        return;
-    }
-    // Pages are mostly one colour, so the last answer is reused while the pixel repeats.
-    let mut last_in = [0u8; 3];
-    let mut last_out = map_rgb(theme, last_in);
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let rgb = [pixel[0], pixel[1], pixel[2]];
-        if rgb != last_in {
-            last_in = rgb;
-            last_out = map_rgb(theme, rgb);
+    match theme {
+        PageTheme::Document => {}
+        PageTheme::Sepia => {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel[0] = SEPIA_R[usize::from(pixel[0])];
+                pixel[1] = SEPIA_G[usize::from(pixel[1])];
+                pixel[2] = SEPIA_B[usize::from(pixel[2])];
+            }
         }
-        pixel[..3].copy_from_slice(&last_out);
+        PageTheme::Dark => {
+            let gray = dark_gray_lut();
+            // Coloured runs repeat too; keep a 1-entry cache for non-greyscale pixels.
+            let mut last_in = [0u8; 3];
+            let mut last_out = [gray[0]; 3];
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                let r = pixel[0];
+                let g = pixel[1];
+                let b = pixel[2];
+                if r == g && g == b {
+                    let v = gray[usize::from(r)];
+                    pixel[0] = v;
+                    pixel[1] = v;
+                    pixel[2] = v;
+                } else {
+                    let rgb = [r, g, b];
+                    if rgb != last_in {
+                        last_in = rgb;
+                        last_out = dark(rgb);
+                    }
+                    pixel[..3].copy_from_slice(&last_out);
+                }
+            }
+        }
     }
 }
 

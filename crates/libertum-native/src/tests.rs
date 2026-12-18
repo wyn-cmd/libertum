@@ -598,3 +598,20 @@ fn page_numbering_survives_a_round_trip() {
     assert_eq!(section.first_page_number, Some(5));
     assert!(section.hide_first_page);
 }
+
+#[test]
+fn recovery_bytes_round_trip_for_large_documents() {
+    let paragraphs = (1..=2_600)
+        .map(|i| Paragraph::new(BlockId(i), format!("Paragraph {i}")))
+        .collect();
+    let doc = Document::from_paragraphs(paragraphs);
+    let bytes = Native::new(doc.clone())
+        .to_recovery_bytes()
+        .expect("recovery save");
+    let back = Native::parse(&bytes).expect("parse recovery");
+    assert_eq!(back.document().paragraph_count(), 2_600);
+    assert_eq!(
+        back.document().paragraph_at(2_599).map(Paragraph::text),
+        Some("Paragraph 2600")
+    );
+}

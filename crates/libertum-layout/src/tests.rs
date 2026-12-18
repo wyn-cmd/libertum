@@ -3276,3 +3276,62 @@ fn a_snapshot_says_what_each_picture_stands_for() {
         ]
     );
 }
+
+#[test]
+fn structural_edits_converge_early_in_multi_page_document() {
+    let mut s = state(120);
+    s.paginate_all();
+    assert!(s.page_count() >= 6);
+    let index = 12;
+    let ins_stats = s.insert_paragraph(
+        index,
+        ParagraphSnapshot::new(9_999_999, "short split paragraph"),
+    );
+    assert!(ins_stats.converged, "insert should converge: {ins_stats:?}");
+    assert!(ins_stats.pages_reused > 0, "must reuse trailing pages");
+    let mut fresh = LayoutState::new(
+        PageGeometry::a4(),
+        s.paragraphs().to_vec(),
+        LayoutOptions::default(),
+    );
+    fresh.paginate_all();
+    assert_eq!(s.pages(), fresh.pages(), "after converging insert");
+
+    let rem_stats = s.remove_paragraph(index).expect("remove");
+    assert!(rem_stats.converged, "remove should converge: {rem_stats:?}");
+    assert!(rem_stats.pages_reused > 0, "must reuse trailing pages");
+    let mut fresh = LayoutState::new(
+        PageGeometry::a4(),
+        s.paragraphs().to_vec(),
+        LayoutOptions::default(),
+    );
+    fresh.paginate_all();
+    assert_eq!(s.pages(), fresh.pages(), "after converging remove");
+}
+
+#[test]
+fn editing_last_line_of_tall_paragraph_keeps_earlier_line_item_keys() {
+    let text = "word ".repeat(140) + "tail";
+    let mut s = LayoutState::new(
+        PageGeometry::a4(),
+        vec![ParagraphSnapshot::new(1, text.clone())],
+        LayoutOptions::default(),
+    );
+    s.paginate_all();
+    let before = s.page_items(0);
+    assert!(before.len() >= 4, "expected tall paragraph, got {} items", before.len());
+
+    let mut edited = s.paragraphs()[0].clone();
+    edited.text.push('!');
+    edited.version += 1;
+    s.replace_paragraph(0, edited);
+    let after = s.page_items(0);
+    assert_eq!(before.len(), after.len());
+    // All lines above the last line keep identical item keys across the edit.
+    assert_eq!(
+        before[..before.len() - 1],
+        after[..after.len() - 1],
+        "earlier lines of the same paragraph must keep their strip keys"
+    );
+    assert_ne!(before.last(), after.last());
+}
