@@ -117,11 +117,14 @@ pub struct Span {
 /// without bouncing between builds on every background pass).
 const DICTIONARY_CACHE_CAP: usize = 2;
 
+/// Recently used dictionaries, oldest first.
+type DictionaryCache = Vec<(Language, Arc<Dictionary>)>;
+
 /// The global dictionaries, built on first use. Building one takes from 10 ms (English) to
 /// about 110 ms (Ukrainian) and holds from 3 MB to about 40 MB, so the UI never does it on a
 /// keystroke, and each active language is built once.
 fn dictionary(language: Language) -> Result<Arc<Dictionary>, String> {
-    static CACHE: OnceLock<Mutex<Vec<(Language, Arc<Dictionary>)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<DictionaryCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     dictionary_in(cache, language, build_dictionary)
 }

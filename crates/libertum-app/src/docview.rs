@@ -1644,13 +1644,12 @@ impl DocView {
             // or used heights. Reuse the exact same `Arc`s so `MetricsCache`'s `Arc::ptr_eq`
             // stays hot and skips rebuilding `Metrics` in O(pages) on every keystroke.
             if known == views.known {
-                let start = if views.generation.wrapping_add(1) == generation
-                    && changed_from <= known
-                {
-                    changed_from
-                } else {
-                    0
-                };
+                let start =
+                    if views.generation.wrapping_add(1) == generation && changed_from <= known {
+                        changed_from
+                    } else {
+                        0
+                    };
                 let layout = self
                     .layout
                     .read()
@@ -1985,7 +1984,8 @@ impl DocView {
                             rebuilt_to = match (rebuilt_to, stats) {
                                 (Some(to), Some(s)) if s.converged && !had_notes => {
                                     min_stats_first = Some(
-                                        min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)),
+                                        min_stats_first
+                                            .map_or(s.first_page, |m| m.min(s.first_page)),
                                     );
                                     Some(to.max(s.first_page + s.pages_rebuilt))
                                 }
@@ -2865,11 +2865,7 @@ impl SharedLayout {
     }
 }
 
-fn range_has_heading(
-    layout: &LayoutState,
-    doc: &Document,
-    pages: std::ops::Range<usize>,
-) -> bool {
+fn range_has_heading(layout: &LayoutState, doc: &Document, pages: std::ops::Range<usize>) -> bool {
     pages.into_iter().any(|page| {
         layout.pages().get(page).is_some_and(|pg| {
             pg.slices.iter().any(|s| {
@@ -3074,10 +3070,9 @@ fn spawn_render_worker(
                         format!("{rendered} page(s)")
                     });
                 }
-                if rendered > 0 || plan_changed {
-                    if tx.unbounded_send(DocEvent::PageReady).is_err() {
-                        return;
-                    }
+                if (rendered > 0 || plan_changed) && tx.unbounded_send(DocEvent::PageReady).is_err()
+                {
+                    return;
                 }
             }
         });
@@ -4675,15 +4670,20 @@ mod typing_probe {
             })
             .collect();
         let mut document = Document::from_paragraphs(std::mem::take(&mut paras));
-        document.sections[0].footers = libertum_model::HeadersFooters::with_default("{page} of {pages}");
+        document.sections[0].footers =
+            libertum_model::HeadersFooters::with_default("{page} of {pages}");
         let (mut view, _rx) = DocView::open(document);
         view.paginate_everything();
         let pages_before = view.page_total();
-        assert!(pages_before >= 3, "expected multi-page doc, got {pages_before}");
+        assert!(
+            pages_before >= 3,
+            "expected multi-page doc, got {pages_before}"
+        );
         let gen_before = view.source.pages.generation();
         let views_before = view.page_views();
         view.move_caret(|ed| ed.move_doc_end(false));
-        view.edit(|ed| ed.insert_text(" a")).expect("edit on last page");
+        view.edit(|ed| ed.insert_text(" a"))
+            .expect("edit on last page");
         assert_eq!(view.page_total(), pages_before);
         assert!(view.source.pages.generation() > gen_before);
         assert!(

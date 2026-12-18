@@ -1314,7 +1314,15 @@ impl LayoutState {
         }
         let old_tail = self.pages.split_off(first);
         let start = old_tail.first().map_or(FlowPos::default(), |p| p.start);
-        self.run(first, start, None, old_tail, Some(last + 1), None, self.resume)
+        self.run(
+            first,
+            start,
+            None,
+            old_tail,
+            Some(last + 1),
+            None,
+            self.resume,
+        )
     }
 
     /// Inserts a paragraph (a split, or a new block) and re-paginates from its page.
@@ -1501,6 +1509,7 @@ impl LayoutState {
             .saturating_sub(1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         first_page: usize,
@@ -2497,11 +2506,7 @@ impl LayoutState {
                 };
                 let top = geo.margins.top + s.y + (line.top - first.top);
                 let pad = line.height * INK_OVERHANG;
-                let line_hash = pl
-                    .line_hashes
-                    .get(li)
-                    .copied()
-                    .unwrap_or(p.version);
+                let line_hash = pl.line_hashes.get(li).copied().unwrap_or(p.version);
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 (
                     p.id,

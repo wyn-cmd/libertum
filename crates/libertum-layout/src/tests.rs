@@ -3319,7 +3319,11 @@ fn editing_last_line_of_tall_paragraph_keeps_earlier_line_item_keys() {
     );
     s.paginate_all();
     let before = s.page_items(0);
-    assert!(before.len() >= 4, "expected tall paragraph, got {} items", before.len());
+    assert!(
+        before.len() >= 4,
+        "expected tall paragraph, got {} items",
+        before.len()
+    );
 
     let mut edited = s.paragraphs()[0].clone();
     edited.text.push('!');

@@ -1031,6 +1031,7 @@ pub fn render_page(state: &LayoutState, page_index: usize, scale: f32) -> Option
 }
 
 /// Source-over blend of an 8-bit coverage mask tinted with `color` onto an opaque pixmap.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 fn blit_alpha(
     pm: &mut Pixmap,
     left: i32,

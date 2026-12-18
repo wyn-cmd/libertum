@@ -1474,10 +1474,7 @@ impl Document {
                     && loc.table.is_none()
                     && loc.index > 0
                 {
-                    match (
-                        self.section_starts.binary_search(&loc.index),
-                        new_section,
-                    ) {
+                    match (self.section_starts.binary_search(&loc.index), new_section) {
                         (Err(pos), true) => self.section_starts.insert(pos, loc.index),
                         (Ok(pos), false) => {
                             self.section_starts.remove(pos);
