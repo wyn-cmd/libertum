@@ -159,6 +159,7 @@ pub enum ImportMsg {
     PickShown,
     PickNone,
     Add,
+    AddCustom(String),
     Paste(String),
     UseNames,
     FromFile,
@@ -468,6 +469,21 @@ impl App {
                 }
                 self.modal = None;
                 self.characters_changed();
+            }
+            ImportMsg::AddCustom(raw) => {
+                let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !name.is_empty()
+                    && self
+                        .characters
+                        .list
+                        .add(&name, "", s::IMPORT_OC_DETAILS, Vec::new())
+                        .is_ok()
+                {
+                    if let Some(state) = self.import_state() {
+                        state.search.clear();
+                    }
+                    self.characters_changed();
+                }
             }
             ImportMsg::Paste(text) => {
                 if let Some(state) = self.import_state() {
@@ -862,6 +878,15 @@ impl App {
                 }
                 if shown.is_empty() {
                     list = list.push(note(t, s::IMPORT_NONE_LEFT));
+                    let query = state.search.trim();
+                    if !query.is_empty() && !self.characters.list.has_name(query, None) {
+                        let name = query.to_owned();
+                        list = list.push(link(
+                            t,
+                            s::IMPORT_ADD_AS_OC,
+                            import(ImportMsg::AddCustom(name)),
+                        ));
+                    }
                 }
                 // Tall enough for ten names; the rest scroll.
                 body = body.push(scrollable(list).height(Length::Fixed(206.0)).spacing(4));
@@ -922,7 +947,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::Import(ImportMsg::Close)),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)

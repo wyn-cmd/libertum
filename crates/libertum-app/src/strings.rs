@@ -179,6 +179,8 @@ pub const IMPORT_CLEAR: &str = "Clear";
 pub const IMPORT_ADD_SELECTED: &str = "Add selected";
 pub const IMPORT_NONE_LEFT: &str =
     "Nothing to show. Everyone found is already saved, or no name matches the search.";
+pub const IMPORT_ADD_AS_OC: &str = "Add as OC (Original Character)";
+pub const IMPORT_OC_DETAILS: &str = "OC (Original Character)";
 pub const IMPORT_BACK: &str = "Back";
 pub const IMPORT_NOTHING_FOUND: &str = "No characters were found.";
 pub const IMPORT_STOPPED_SLOW: &str =

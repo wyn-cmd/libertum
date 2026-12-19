@@ -789,7 +789,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseBenchmarkReport),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)

@@ -1632,15 +1632,19 @@ fn clip_id(url: &str) -> u64 {
     libertum_model::audio_hash(url.trim().as_bytes())
 }
 
-/// One tick of [`MUSIC_TICK`], then the thread ends: the subscription is only alive while a
-/// clip plays, so nothing wakes the machine otherwise.
+/// Ticks every [`MUSIC_TICK`] from a single sleeping thread while a clip plays. The thread
+/// ends at its next tick once the subscription (and so the receiver) is dropped.
 fn music_ticks() -> UnboundedReceiver<()> {
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
     let _ = std::thread::Builder::new()
         .name("libertum-music-tick".into())
         .spawn(move || {
-            std::thread::sleep(MUSIC_TICK);
-            let _ = tx.unbounded_send(());
+            loop {
+                std::thread::sleep(MUSIC_TICK);
+                if tx.unbounded_send(()).is_err() {
+                    return;
+                }
+            }
         });
     rx
 }
@@ -6332,7 +6336,11 @@ impl App {
     }
 
     fn on_blink_tick(&mut self, now: Instant) {
-        self.caret_on = !self.blinking(now) || !self.caret_on;
+        if !self.blinking(now) || now.saturating_duration_since(self.caret_activity) < BLINK_INTERVAL {
+            self.caret_on = true;
+            return;
+        }
+        self.caret_on = !self.caret_on;
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -10517,7 +10525,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseDateTime),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -10618,7 +10626,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseLinkedMedia),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -10733,7 +10741,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseLink),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -10815,7 +10823,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseStitch),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -10842,7 +10850,7 @@ impl App {
             });
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(close),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -12298,7 +12306,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseAo3),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -12523,7 +12531,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseTagVocabulary),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -12930,7 +12938,7 @@ impl App {
         .on_press(Message::ModalChoice(ModalChoice::Cancel));
         stack![
             backdrop,
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -13114,7 +13122,7 @@ impl App {
         .on_press(Message::DismissUpdate);
         stack![
             backdrop,
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)

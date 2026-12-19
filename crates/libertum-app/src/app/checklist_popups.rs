@@ -194,7 +194,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::ChecklistScopeCancel),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -282,7 +282,7 @@ impl App {
         stack![
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::ChecklistEditCancel),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)

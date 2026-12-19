@@ -546,7 +546,7 @@ impl App {
             // A click outside closes it, as for the other windows.
             mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::Runner(RunnerMsg::Close)),
-            container(card)
+            container(iced::widget::opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
