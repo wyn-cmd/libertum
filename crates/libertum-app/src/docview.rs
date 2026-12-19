@@ -196,8 +196,6 @@ const PACE_QUIET: Duration = Duration::from_millis(400);
 /// How many pages beyond the furthest one the view has asked for the paginator keeps ready
 /// before it will hold back for a scroll. Asking for a page beyond this runs it flat out.
 const PACE_LOOKAHEAD: usize = 60;
-/// How often a held-back paginator looks again.
-const PACE_POLL: Duration = Duration::from_millis(50);
 
 /// Two changes of the visible pages this close together (milliseconds) are a fast scroll.
 /// A page-key jump, typing onto the next page or a slow read crosses a page edge once in a
@@ -319,17 +317,33 @@ impl Pace {
         !self.fast_for().is_zero()
     }
 
-    /// True when the paginator, holding `have` pages, should wait: the reader is moving and
-    /// nothing they asked for is anywhere near the end of what is paginated.
-    fn should_wait(&self, have: usize) -> bool {
+    /// How long the paginator, holding `have` pages, should wait: the reader is moving and
+    /// nothing they asked for is anywhere near the end of what is paginated. Sleeping for the
+    /// remaining quiet period avoids waking up on a fixed poll interval when nothing has changed.
+    fn wait_for(&self, have: usize) -> Option<Duration> {
         let moved = self.moved.load(Ordering::Relaxed);
-        moved != 0
-            && pace_clock().saturating_sub(moved) < PACE_QUIET.as_millis() as u64
-            && have
-                >= self
-                    .demand
-                    .load(Ordering::Relaxed)
-                    .saturating_add(PACE_LOOKAHEAD)
+        if moved == 0 {
+            return None;
+        }
+        let elapsed = pace_clock().saturating_sub(moved);
+        let quiet_ms = PACE_QUIET.as_millis() as u64;
+        if elapsed >= quiet_ms {
+            return None;
+        }
+        if have
+            < self
+                .demand
+                .load(Ordering::Relaxed)
+                .saturating_add(PACE_LOOKAHEAD)
+        {
+            return None;
+        }
+        Some(Duration::from_millis((quiet_ms - elapsed).max(1)))
+    }
+
+    #[cfg(test)]
+    fn should_wait(&self, have: usize) -> bool {
+        self.wait_for(have).is_some()
     }
 
     fn recent(&self, ms: u64) -> bool {
@@ -2906,8 +2920,8 @@ fn spawn_paginator(
                 }
                 // While the reader scrolls and the pages they can reach are already built,
                 // leave the cores to the rastering; carry on once they stop.
-                if pace.should_wait(lock(&map.0).hashes.len()) {
-                    std::thread::sleep(PACE_POLL);
+                if let Some(wait) = pace.wait_for(lock(&map.0).hashes.len()) {
+                    std::thread::sleep(wait);
                     continue;
                 }
                 let (pages, complete, built) = {
