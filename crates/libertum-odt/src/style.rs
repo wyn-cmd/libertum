@@ -624,22 +624,7 @@ impl Styles {
             } else {
                 libertum_model::Orientation::Portrait
             };
-            let (long, short) = if width >= height {
-                (width, height)
-            } else {
-                (height, width)
-            };
-            let mut best = libertum_model::PaperSize::A4;
-            let mut best_delta = f32::MAX;
-            for paper in libertum_model::PaperSize::ALL {
-                let (pw, ph) = paper.points();
-                let (paper_long, paper_short) = if pw >= ph { (pw, ph) } else { (ph, pw) };
-                let delta = (paper_long - long).abs() + (paper_short - short).abs();
-                if delta < best_delta {
-                    best_delta = delta;
-                    best = paper;
-                }
-            }
+            let (best, _) = units::nearest_paper(width, height);
             layout.page.paper = best;
         }
         let margin =

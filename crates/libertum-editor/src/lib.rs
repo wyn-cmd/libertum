@@ -128,6 +128,12 @@ pub struct ParaSummary {
     pub differs_from_style: bool,
 }
 
+fn keep_if_same<T: PartialEq>(slot: &mut Option<T>, v: T) {
+    if slot.as_ref() != Some(&v) {
+        *slot = None;
+    }
+}
+
 impl ParaSummary {
     fn of(props: &ParaProps, r: &ResolvedPara) -> Self {
         Self {
@@ -152,26 +158,21 @@ impl ParaSummary {
     }
 
     fn merge(&mut self, props: &ParaProps, r: &ResolvedPara) {
-        fn keep<T: PartialEq>(slot: &mut Option<T>, v: T) {
-            if slot.as_ref() != Some(&v) {
-                *slot = None;
-            }
-        }
-        keep(&mut self.style, props.style);
-        keep(&mut self.align, r.align);
-        keep(&mut self.indent_left_pt, r.indent_left_pt);
-        keep(&mut self.indent_right_pt, r.indent_right_pt);
-        keep(&mut self.indent_first_pt, r.indent_first_pt);
-        keep(&mut self.space_before_pt, r.space_before_pt);
-        keep(&mut self.space_after_pt, r.space_after_pt);
-        keep(&mut self.line_spacing, r.line_spacing);
-        keep(&mut self.keep_with_next, r.keep_with_next);
-        keep(&mut self.keep_together, r.keep_together);
-        keep(&mut self.widow_control, r.widow_control);
-        keep(&mut self.page_break_before, props.page_break_before);
-        keep(&mut self.hyphenate, r.hyphenate);
-        keep(&mut self.list, props.list.map(|l| l.style));
-        keep(&mut self.borders, r.borders);
+        keep_if_same(&mut self.style, props.style);
+        keep_if_same(&mut self.align, r.align);
+        keep_if_same(&mut self.indent_left_pt, r.indent_left_pt);
+        keep_if_same(&mut self.indent_right_pt, r.indent_right_pt);
+        keep_if_same(&mut self.indent_first_pt, r.indent_first_pt);
+        keep_if_same(&mut self.space_before_pt, r.space_before_pt);
+        keep_if_same(&mut self.space_after_pt, r.space_after_pt);
+        keep_if_same(&mut self.line_spacing, r.line_spacing);
+        keep_if_same(&mut self.keep_with_next, r.keep_with_next);
+        keep_if_same(&mut self.keep_together, r.keep_together);
+        keep_if_same(&mut self.widow_control, r.widow_control);
+        keep_if_same(&mut self.page_break_before, props.page_break_before);
+        keep_if_same(&mut self.hyphenate, r.hyphenate);
+        keep_if_same(&mut self.list, props.list.map(|l| l.style));
+        keep_if_same(&mut self.borders, r.borders);
         if self.list_level != props.list.map(|l| l.level) {
             self.list_level = None;
         }
@@ -201,22 +202,17 @@ impl CharSummary {
 
     /// Keeps each property only where `r` agrees with it.
     fn merge(&mut self, r: &ResolvedChar) {
-        fn keep<T: PartialEq>(slot: &mut Option<T>, v: T) {
-            if slot.as_ref() != Some(&v) {
-                *slot = None;
-            }
-        }
-        keep(&mut self.family, r.family.clone());
-        keep(&mut self.size_pt, r.size_pt);
-        keep(&mut self.weight, r.weight);
-        keep(&mut self.italic, r.italic);
-        keep(&mut self.underline, r.underline);
-        keep(&mut self.strikethrough, r.strikethrough);
-        keep(&mut self.colour, r.colour);
-        keep(&mut self.highlight, r.highlight);
-        keep(&mut self.vertical, r.vertical);
-        keep(&mut self.letter_spacing_pt, r.letter_spacing_pt);
-        keep(&mut self.ligatures, r.ligatures);
+        keep_if_same(&mut self.family, r.family.clone());
+        keep_if_same(&mut self.size_pt, r.size_pt);
+        keep_if_same(&mut self.weight, r.weight);
+        keep_if_same(&mut self.italic, r.italic);
+        keep_if_same(&mut self.underline, r.underline);
+        keep_if_same(&mut self.strikethrough, r.strikethrough);
+        keep_if_same(&mut self.colour, r.colour);
+        keep_if_same(&mut self.highlight, r.highlight);
+        keep_if_same(&mut self.vertical, r.vertical);
+        keep_if_same(&mut self.letter_spacing_pt, r.letter_spacing_pt);
+        keep_if_same(&mut self.ligatures, r.ligatures);
     }
 
     pub fn is_bold(&self) -> Option<bool> {
@@ -1297,28 +1293,27 @@ impl Editor {
         })
     }
 
+    fn toggle_char_flag(
+        &mut self,
+        current: impl FnOnce(&CharSummary) -> Option<bool>,
+        set: impl FnOnce(&mut CharFormat, bool),
+    ) -> Result<ChangeSet, EditorError> {
+        let on = current(&self.char_summary()) != Some(true);
+        let mut fmt = CharFormat::default();
+        set(&mut fmt, on);
+        self.format_selection(&fmt)
+    }
+
     pub fn toggle_italic(&mut self) -> Result<ChangeSet, EditorError> {
-        let on = self.char_summary().italic != Some(true);
-        self.format_selection(&CharFormat {
-            italic: Some(on),
-            ..CharFormat::default()
-        })
+        self.toggle_char_flag(|s| s.italic, |f, on| f.italic = Some(on))
     }
 
     pub fn toggle_underline(&mut self) -> Result<ChangeSet, EditorError> {
-        let on = self.char_summary().underline != Some(true);
-        self.format_selection(&CharFormat {
-            underline: Some(on),
-            ..CharFormat::default()
-        })
+        self.toggle_char_flag(|s| s.underline, |f, on| f.underline = Some(on))
     }
 
     pub fn toggle_strikethrough(&mut self) -> Result<ChangeSet, EditorError> {
-        let on = self.char_summary().strikethrough != Some(true);
-        self.format_selection(&CharFormat {
-            strikethrough: Some(on),
-            ..CharFormat::default()
-        })
+        self.toggle_char_flag(|s| s.strikethrough, |f, on| f.strikethrough = Some(on))
     }
 
     /// The selection's resolved character formatting (see [`CharSummary`]). O(selected runs

@@ -10,3 +10,4 @@ libertum-model = { workspace = true }
 image = { workspace = true }
 quick-xml = { workspace = true }
 thiserror = { workspace = true }
+zip = { workspace = true }

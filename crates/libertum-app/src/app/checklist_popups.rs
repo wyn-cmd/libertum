@@ -1,8 +1,6 @@
 //! The checklist's pop-ups: which chapters a new point is for, and editing a point.
 
-use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, space, stack, text, text_input,
-};
+use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Element, Length, border};
 
 use libertum_model::{ChapterRef, Scope, TimelineSpot};
@@ -178,29 +176,15 @@ impl App {
                 row![space::horizontal(), cancel, add].spacing(8),
             ]
             .spacing(14),
+        );
+        controls::modal_card(
+            t,
+            420.0,
+            18.0,
+            false,
+            card.into(),
+            Message::ChecklistScopeCancel,
         )
-        .padding(18)
-        .width(Length::Fixed(420.0))
-        .style(move |_| container::Style {
-            background: Some(t.inspector.into()),
-            border: border::rounded(12),
-            shadow: iced::Shadow {
-                color: t.shadow,
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
-            ..container::Style::default()
-        });
-        stack![
-            mouse_area(space().width(Length::Fill).height(Length::Fill))
-                .on_press(Message::ChecklistScopeCancel),
-            container(iced::widget::opaque(card))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        ]
-        .into()
     }
 }
 
@@ -266,29 +250,15 @@ impl App {
                 row![space::horizontal(), cancel, save].spacing(8),
             ]
             .spacing(14),
+        );
+        controls::modal_card(
+            t,
+            420.0,
+            18.0,
+            false,
+            card.into(),
+            Message::ChecklistEditCancel,
         )
-        .padding(18)
-        .width(Length::Fixed(420.0))
-        .style(move |_| container::Style {
-            background: Some(t.inspector.into()),
-            border: border::rounded(12),
-            shadow: iced::Shadow {
-                color: t.shadow,
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
-            ..container::Style::default()
-        });
-        stack![
-            mouse_area(space().width(Length::Fill).height(Length::Fill))
-                .on_press(Message::ChecklistEditCancel),
-            container(iced::widget::opaque(card))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        ]
-        .into()
     }
 }
 

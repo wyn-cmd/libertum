@@ -71,6 +71,28 @@ pub fn format(points: f32) -> String {
     format!("{points}pt")
 }
 
+/// Finds the closest standard paper size to `(width_pt, height_pt)` (orientation-insensitive)
+/// and returns `(paper, L1_delta_pt)`.
+pub fn nearest_paper(width_pt: f32, height_pt: f32) -> (libertum_model::PaperSize, f32) {
+    let (long, short) = if width_pt >= height_pt {
+        (width_pt, height_pt)
+    } else {
+        (height_pt, width_pt)
+    };
+    let mut best = libertum_model::PaperSize::A4;
+    let mut best_delta = f32::MAX;
+    for paper in libertum_model::PaperSize::ALL {
+        let (pw, ph) = paper.points();
+        let (paper_long, paper_short) = if pw >= ph { (pw, ph) } else { (ph, pw) };
+        let delta = (paper_long - long).abs() + (paper_short - short).abs();
+        if delta < best_delta {
+            best_delta = delta;
+            best = paper;
+        }
+    }
+    (best, best_delta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

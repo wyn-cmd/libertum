@@ -1197,17 +1197,32 @@ impl LayoutState {
         Some(self.repaginate_from(index, index, flow_changed || kept))
     }
 
-    /// Replaces many paragraphs at once (a paragraph style changed) and re-paginates once,
-    /// from the page of the first one. Entries with an index out of range are ignored.
-    pub fn replace_paragraphs(
+    /// Swaps in `items` while preserving each paragraph's `upright` flag, invalidating the id
+    /// index if any id changed and renumbering notes only when note kinds changed. Returns the
+    /// `(first, last)` indices touched.
+    fn swap_paragraphs(
         &mut self,
         items: Vec<(usize, ParagraphSnapshot)>,
-    ) -> Option<PaginationStats> {
+    ) -> Option<(usize, usize)> {
         let mut range: Option<(usize, usize)> = None;
         let mut id_changed = false;
-        for (index, snapshot) in items {
+        let mut notes_changed = false;
+        for (index, mut snapshot) in items {
             if let Some(p) = self.paragraphs.get_mut(index) {
                 id_changed |= p.id != snapshot.id;
+                let compatible = p.notes.len() == snapshot.notes.len()
+                    && p.notes
+                        .iter()
+                        .zip(&snapshot.notes)
+                        .all(|(old, new)| old.kind == new.kind);
+                if compatible {
+                    for (new_note, old_note) in snapshot.notes.iter_mut().zip(&p.notes) {
+                        new_note.number = old_note.number;
+                    }
+                } else {
+                    notes_changed = true;
+                }
+                snapshot.upright = p.upright;
                 *p = snapshot;
                 range = Some(range.map_or((index, index), |(a, b)| (a.min(index), b.max(index))));
             }
@@ -1215,8 +1230,19 @@ impl LayoutState {
         if id_changed {
             self.invalidate_para_index();
         }
-        let (first, last) = range?;
-        self.renumber_notes();
+        if notes_changed {
+            self.renumber_notes();
+        }
+        range
+    }
+
+    /// Replaces many paragraphs at once (a paragraph style changed) and re-paginates once,
+    /// from the page of the first one. Entries with an index out of range are ignored.
+    pub fn replace_paragraphs(
+        &mut self,
+        items: Vec<(usize, ParagraphSnapshot)>,
+    ) -> Option<PaginationStats> {
+        let (first, last) = self.swap_paragraphs(items)?;
         Some(self.repaginate_from(first, last, true))
     }
 
@@ -1227,24 +1253,9 @@ impl LayoutState {
     /// change), where re-paginating on the caller's thread froze the window for over a second
     /// at 500 pages. Returns true when pages were dropped and a pagination pass is needed.
     pub fn replace_paragraphs_deferred(&mut self, items: Vec<(usize, ParagraphSnapshot)>) -> bool {
-        let mut first: Option<usize> = None;
-        let mut id_changed = false;
-        for (index, snapshot) in items {
-            if let Some(p) = self.paragraphs.get_mut(index) {
-                id_changed |= p.id != snapshot.id;
-                let upright = p.upright;
-                *p = snapshot;
-                p.upright = upright;
-                first = Some(first.map_or(index, |f| f.min(index)));
-            }
-        }
-        if id_changed {
-            self.invalidate_para_index();
-        }
-        let Some(first) = first else {
+        let Some((first, _)) = self.swap_paragraphs(items) else {
             return false;
         };
-        self.renumber_notes();
         if self.pages.is_empty() {
             return false;
         }
@@ -2544,12 +2555,12 @@ impl LayoutState {
                     t.bottom,
                     t.sides,
                 ),
-                t.cells
-                    .iter()
-                    .map(|c| (c.x.to_bits(), c.width.to_bits(), c.fill, c.top, c.left))
-                    .collect::<Vec<_>>(),
             )
                 .hash(&mut h);
+            t.cells.len().hash(&mut h);
+            for c in &t.cells {
+                (c.x.to_bits(), c.width.to_bits(), c.fill, c.top, c.left).hash(&mut h);
+            }
             out.push(PageItem {
                 top: geo.margins.top + t.y,
                 bottom: geo.margins.top + t.y + t.height,

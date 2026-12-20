@@ -1,6 +1,6 @@
 //! LRU page bitmap cache with a byte cap (PLAN §4.4).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use tiny_skia::Pixmap;
@@ -26,6 +26,7 @@ struct Entry {
 /// Least-recently-used cache of rendered pages, evicting oldest-first until under the cap.
 pub struct PageCache {
     map: HashMap<PageKey, Entry>,
+    order: BTreeMap<u64, PageKey>,
     bytes: usize,
     cap_bytes: usize,
     tick: u64,
@@ -35,6 +36,7 @@ impl PageCache {
     pub fn new(cap_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
+            order: BTreeMap::new(),
             bytes: 0,
             cap_bytes,
             tick: 0,
@@ -44,10 +46,11 @@ impl PageCache {
     pub fn get(&mut self, key: &PageKey) -> Option<Arc<Pixmap>> {
         self.tick += 1;
         let t = self.tick;
-        self.map.get_mut(key).map(|e| {
-            e.tick = t;
-            e.pixmap.clone()
-        })
+        let e = self.map.get_mut(key)?;
+        self.order.remove(&e.tick);
+        e.tick = t;
+        self.order.insert(t, *key);
+        Some(e.pixmap.clone())
     }
 
     pub fn insert(&mut self, key: PageKey, pixmap: Arc<Pixmap>) {
@@ -61,19 +64,21 @@ impl PageCache {
                 bytes,
             },
         ) {
+            self.order.remove(&old.tick);
             self.bytes -= old.bytes;
         }
+        self.order.insert(self.tick, key);
         self.bytes += bytes;
         // Evict oldest first, but never the entry just inserted.
         while self.bytes > self.cap_bytes && self.map.len() > 1 {
-            let oldest = self
-                .map
-                .iter()
-                .filter(|(k, _)| **k != key)
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| *k);
-            let Some(k) = oldest else { break };
-            if let Some(e) = self.map.remove(&k) {
+            let Some((&oldest_tick, &oldest_key)) = self.order.first_key_value() else {
+                break;
+            };
+            if oldest_key == key {
+                break;
+            }
+            self.order.remove(&oldest_tick);
+            if let Some(e) = self.map.remove(&oldest_key) {
                 self.bytes -= e.bytes;
             }
         }
@@ -82,6 +87,7 @@ impl PageCache {
     /// Drops every cached page (for example on a font or theme change).
     pub fn clear(&mut self) {
         self.map.clear();
+        self.order.clear();
         self.bytes = 0;
     }
 

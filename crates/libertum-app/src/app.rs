@@ -1624,23 +1624,31 @@ struct MusicPane {
     watch_until: Option<Instant>,
 }
 
-/// How often the players redraw while one plays.
-const MUSIC_TICK: Duration = Duration::from_millis(250);
+/// How often the players redraw while one plays (1 Hz on battery, since the clock shows whole
+/// seconds; 2 Hz when plugged in).
+const MUSIC_TICK: Duration = Duration::from_millis(500);
+const MUSIC_TICK_BATTERY: Duration = Duration::from_millis(1000);
 
 /// The number a link goes by in the player.
 fn clip_id(url: &str) -> u64 {
     libertum_model::audio_hash(url.trim().as_bytes())
 }
 
-/// Ticks every [`MUSIC_TICK`] from a single sleeping thread while a clip plays. The thread
-/// ends at its next tick once the subscription (and so the receiver) is dropped.
+/// Ticks from a single sleeping thread while a clip plays and is visible. The thread ends at
+/// its next tick once the subscription (and so the receiver) is dropped.
 fn music_ticks() -> UnboundedReceiver<()> {
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
     let _ = std::thread::Builder::new()
         .name("libertum-music-tick".into())
         .spawn(move || {
+            crate::power::lower_current_thread(crate::power::Level::Utility);
             loop {
-                std::thread::sleep(MUSIC_TICK);
+                let interval = if crate::power::on_battery() {
+                    MUSIC_TICK_BATTERY
+                } else {
+                    MUSIC_TICK
+                };
+                std::thread::sleep(interval);
                 if tx.unbounded_send(()).is_err() {
                     return;
                 }
@@ -1672,7 +1680,7 @@ struct SpellRectCache {
     generation: u64,
     epoch: u64,
     entries: Vec<SpellRectEntry>,
-    flat: Vec<libertum_layout::SelectionRect>,
+    flat: std::sync::Arc<[libertum_layout::SelectionRect]>,
 }
 
 pub struct App {
@@ -3825,10 +3833,18 @@ impl App {
         self.refresh_view();
     }
 
-    /// Gives the window its frame cap: the chosen one, or Auto's current step.
+    /// Gives the window its frame cap: the chosen one, or Auto's current step (capped at 60 fps
+    /// on battery so 120/144 Hz laptops do not burn power on routine scrolling).
     fn apply_frame_cap(&self) {
         let cap = match self.settings.frame_cap {
-            FrameCap::Auto => Some(self.auto_cap.cap(iced_winit::frame_cap::display_fps())),
+            FrameCap::Auto => {
+                let auto = self.auto_cap.cap(iced_winit::frame_cap::display_fps());
+                Some(if crate::power::on_battery() {
+                    auto.min(60)
+                } else {
+                    auto
+                })
+            }
             cap => cap.max_fps(),
         };
         iced_winit::frame_cap::set_max_fps(cap);
@@ -3854,9 +3870,6 @@ impl App {
             return;
         }
         perf::timed("refresh.reveal_caret", || self.reveal_restored_caret(false));
-        // A scroll, resize or layout pass moves what is near the view: recheck once quiet.
-        let large_doc = self.is_large_doc();
-        perf::timed("refresh.note_spell", || note_spell_edit_for(large_doc));
         self.state.selection_words =
             perf::timed("refresh.selection_words", || self.selection_word_count());
         perf::timed("refresh.thumbnails", || self.refresh_thumbnails());
@@ -3891,7 +3904,14 @@ impl App {
         let current = perf::timed("refresh.current_page", || {
             m.current_page(self.scroll.1, vp.height, vp.width)
         });
+        let prev_page = self.state.current_page;
         self.state.current_page = current + 1;
+        // A scroll across pages moves what is near the view: recheck spellcheck once quiet,
+        // without resetting the timer on every pixel of a scroll within the same page.
+        if self.state.current_page != prev_page {
+            let large_doc = self.is_large_doc();
+            perf::timed("refresh.note_spell", || note_spell_edit_for(large_doc));
+        }
         if self.viewport.is_none() {
             return;
         }
@@ -4144,11 +4164,7 @@ impl App {
                 return Task::none();
             }
             CanvasEvent::Viewport(size) => {
-                let old = self.metrics();
-                let old_vp = self.viewport_physical();
-                self.viewport = Some(size);
-                self.reanchor(old, old_vp);
-                self.refresh_view();
+                self.with_reanchor(|this| this.viewport = Some(size));
                 return if self.scale_factor_known {
                     Task::none()
                 } else {
@@ -4615,12 +4631,16 @@ impl App {
         })
     }
 
-    fn set_zoom(&mut self, zoom: Zoom) {
+    fn with_reanchor(&mut self, change: impl FnOnce(&mut Self)) {
         let old = self.metrics();
         let old_vp = self.viewport_physical();
-        self.state.zoom = zoom;
+        change(self);
         self.reanchor(old, old_vp);
         self.refresh_view();
+    }
+
+    fn set_zoom(&mut self, zoom: Zoom) {
+        self.with_reanchor(|this| this.state.zoom = zoom);
     }
 
     /// Sets an exact zoom percentage, clamped to the supported 1 to 800%.
@@ -4653,12 +4673,8 @@ impl App {
         if (sf - self.scale_factor).abs() < f32::EPSILON {
             return;
         }
-        let old = self.metrics();
-        let old_vp = self.viewport_physical();
         // The viewport is stored in logical pixels, so only the physical size changes.
-        self.scale_factor = sf;
-        self.reanchor(old, old_vp);
-        self.refresh_view();
+        self.with_reanchor(|this| this.scale_factor = sf);
         tracing::info!(scale_factor = sf, "window scale factor");
     }
 
@@ -4759,6 +4775,7 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("libertum-spell-check".into())
             .spawn(move || {
+                crate::power::lower_current_thread(crate::power::Level::Background);
                 let _ = tx.send(spell::check_paragraphs_any(
                     &targets, &languages, &personal, &ignored,
                 ));
@@ -4805,12 +4822,12 @@ impl App {
     /// The underline rectangles for the current misspellings, cached until the misspellings
     /// or the page layout change. Recomputing every line rectangle on every draw cost about
     /// 30 ms a frame in the 5,000-page demo, where much of the lorem ipsum is misspelt.
-    fn spell_rects(&self) -> Vec<libertum_layout::SelectionRect> {
+    fn spell_rects(&self) -> std::sync::Arc<[libertum_layout::SelectionRect]> {
         let Some(doc) = self.doc.as_ref() else {
-            return Vec::new();
+            return std::sync::Arc::from([]);
         };
         if self.spell_errors.is_empty() {
-            return Vec::new();
+            return std::sync::Arc::from([]);
         }
         let doc_id = doc.id();
         let generation = doc.source.pages.generation();
@@ -4824,25 +4841,31 @@ impl App {
             && c.generation == generation
             && c.epoch == epoch
         {
-            return c.flat.clone();
+            return std::sync::Arc::clone(&c.flat);
         }
-        let prev = cache.take().filter(|c| c.doc_id == doc_id);
+        let mut prev_map: std::collections::HashMap<(BlockId, usize, usize), SpellRectEntry> =
+            cache
+                .take()
+                .filter(|c| c.doc_id == doc_id)
+                .map(|c| {
+                    c.entries
+                        .into_iter()
+                        .map(|e| ((e.block, e.start, e.end), e))
+                        .collect()
+                })
+                .unwrap_or_default();
         let mut entries = Vec::with_capacity(self.spell_errors.len());
         let mut flat = Vec::new();
         for error in &self.spell_errors {
-            let reused = prev.as_ref().and_then(|c| {
-                c.entries.iter().find(|e| {
-                    e.block == error.block
-                        && e.start == error.start
-                        && e.end == error.end
-                        && !e.page_hashes.is_empty()
-                        && e.page_hashes
-                            .iter()
-                            .all(|&(p, h)| doc.source.pages.hash(p) == Some(h))
-                })
+            let key = (error.block, error.start, error.end);
+            let reused = prev_map.remove(&key).filter(|e| {
+                !e.page_hashes.is_empty()
+                    && e.page_hashes
+                        .iter()
+                        .all(|&(p, h)| doc.source.pages.hash(p) == Some(h))
             });
             let (page_hashes, rects) = if let Some(hit) = reused {
-                (hit.page_hashes.clone(), hit.rects.clone())
+                (hit.page_hashes, hit.rects)
             } else {
                 let rects = doc.range_rects(error.block, error.start, error.end);
                 let mut page_hashes: Vec<(usize, u64)> = Vec::new();
@@ -4864,12 +4887,13 @@ impl App {
                 rects,
             });
         }
+        let flat: std::sync::Arc<[libertum_layout::SelectionRect]> = std::sync::Arc::from(flat);
         *cache = Some(SpellRectCache {
             doc_id,
             generation,
             epoch,
             entries,
-            flat: flat.clone(),
+            flat: std::sync::Arc::clone(&flat),
         });
         flat
     }
@@ -6286,9 +6310,9 @@ impl App {
         if self.blinking(Instant::now()) {
             subs.push(Subscription::run(blink_ticks).map(Message::BlinkTick));
         }
-        // The performance overlay measures real frames: while it is visible the window
-        // redraws continuously, which is also what makes its figures meaningful.
-        if self.settings.show_performance && self.doc.is_some() {
+        // The performance overlay measures real frames: pause it when unfocused so a hidden
+        // window does not burn battery redrawing continuously.
+        if self.settings.show_performance && self.doc.is_some() && self.window_focused {
             subs.push(window::frames().map(Message::FpsFrame));
         }
         if !self.type_hook.is_empty() {
@@ -6297,11 +6321,13 @@ impl App {
         if self.doc.is_some() && self.settings.spellcheck {
             subs.push(Subscription::run(spell_ticks).map(|_| Message::SpellTick));
         }
-        if self.music.snap.playing
-            || self
-                .music
-                .watch_until
-                .is_some_and(|until| Instant::now() < until)
+        let music_visible = self.window_focused && !(self.state.focus && self.beta.is_none());
+        if music_visible
+            && (self.music.snap.playing
+                || self
+                    .music
+                    .watch_until
+                    .is_some_and(|until| Instant::now() < until))
         {
             subs.push(Subscription::run(music_ticks).map(|_| Message::MusicTick));
         }
@@ -6336,7 +6362,9 @@ impl App {
     }
 
     fn on_blink_tick(&mut self, now: Instant) {
-        if !self.blinking(now) || now.saturating_duration_since(self.caret_activity) < BLINK_INTERVAL {
+        if !self.blinking(now)
+            || now.saturating_duration_since(self.caret_activity) < BLINK_INTERVAL
+        {
             self.caret_on = true;
             return;
         }
@@ -6548,26 +6576,20 @@ impl App {
                         self.save_settings();
                     }
                     ViewAction::Booklet => {
-                        let old = self.metrics();
-                        let old_vp = self.viewport_physical();
-                        self.state.booklet = !self.state.booklet;
-                        self.reanchor(old, old_vp);
-                        self.refresh_view();
+                        self.with_reanchor(|this| this.state.booklet = !this.state.booklet);
                     }
                     ViewAction::Focus => self.toggle_focus(),
                     // Focus mode owns the layout while it is on.
                     ViewAction::Pageless if self.state.focus => {}
                     ViewAction::Pageless => {
-                        let old = self.metrics();
-                        let old_vp = self.viewport_physical();
-                        let next = !self.state.pageless;
-                        if let Some(doc) = self.doc.as_mut() {
-                            doc.set_pageless(next);
-                        }
-                        self.state.pageless = next;
-                        self.reanchor(old, old_vp);
+                        self.with_reanchor(|this| {
+                            let next = !this.state.pageless;
+                            if let Some(doc) = this.doc.as_mut() {
+                                doc.set_pageless(next);
+                            }
+                            this.state.pageless = next;
+                        });
                         self.refresh_document();
-                        self.refresh_view();
                         self.refresh_format();
                     }
                 }
@@ -10229,8 +10251,8 @@ impl App {
                 } else {
                     self.player_overlays()
                 },
-                compare_added: compare_added.clone(),
-                compare_removed: compare_removed.clone(),
+                compare_added,
+                compare_removed,
                 preedit: self.preedit_overlay(),
                 animate: self.autoscroll.as_ref().is_some_and(AutoScroll::active),
                 booklet: self.state.booklet,
@@ -10754,11 +10776,7 @@ impl App {
     fn stitch_layer(&self, t: Tokens) -> Element<'_, Message> {
         use crate::widgets::controls::{bold, caption};
         let plain = |label: &'static str, message: Message| -> Element<'_, Message> {
-            button(text(label).size(12))
-                .padding([3, 8])
-                .style(move |_, status| flat(t, status))
-                .on_press(message)
-                .into()
+            crate::widgets::controls::plain_button(t, label, [3, 8], message)
         };
         let list = self.stitch_sources.iter().enumerate().fold(
             column![].spacing(3),
@@ -10868,11 +10886,7 @@ impl App {
     ) -> Element<'a, Message> {
         use crate::widgets::controls::{bold, caption};
         let plain = |label: &'static str, message: Message| -> Element<'a, Message> {
-            button(text(label).size(12))
-                .padding([3, 8])
-                .style(move |_, status| flat(t, status))
-                .on_press(message)
-                .into()
+            crate::widgets::controls::plain_button(t, label, [3, 8], message)
         };
         let root = self.settings.library_folder.as_deref();
         let when = |secs: u64| {
@@ -11024,11 +11038,7 @@ impl App {
     ) -> Element<'a, Message> {
         use crate::widgets::controls::{bold, caption};
         let plain = |label: &'static str, message: Message| -> Element<'a, Message> {
-            button(text(label).size(12))
-                .padding([3, 8])
-                .style(move |_, status| flat(t, status))
-                .on_press(message)
-                .into()
+            crate::widgets::controls::plain_button(t, label, [3, 8], message)
         };
         let name = path
             .file_name()
@@ -11175,15 +11185,26 @@ impl App {
                 .spacing(5)
                 .into()
         }
-        let theme = segmented::select(
+        fn choice<'a, T: Copy + PartialEq + 'a>(
+            t: Tokens,
+            items: &[(T, &'static str)],
+            selected: T,
+            on_select: impl Fn(T) -> Message + 'a,
+        ) -> Element<'a, Message> {
+            let options: Vec<(T, Content)> = items
+                .iter()
+                .map(|&(v, label)| (v, Content::Label(label)))
+                .collect();
+            segmented::select(t, Look::Raised, &options, Some(selected), on_select)
+        }
+        let theme = choice(
             t,
-            Look::Raised,
             &[
-                (ThemePreference::System, Content::Label(s::THEME_SYSTEM)),
-                (ThemePreference::Light, Content::Label(s::THEME_LIGHT)),
-                (ThemePreference::Dark, Content::Label(s::THEME_DARK)),
+                (ThemePreference::System, s::THEME_SYSTEM),
+                (ThemePreference::Light, s::THEME_LIGHT),
+                (ThemePreference::Dark, s::THEME_DARK),
             ],
-            Some(self.settings.theme),
+            self.settings.theme,
             Message::SetTheme,
         );
         // Under "Auto", say what was found, so a desktop Libertum cannot read is not a mystery.
@@ -11199,43 +11220,37 @@ impl App {
         } else {
             theme
         };
-        let format = segmented::select(
+        let format = choice(
             t,
-            Look::Raised,
             &[
-                (DefaultFormat::Odt, Content::Label(s::FORMAT_ODT)),
-                (DefaultFormat::Docx, Content::Label(s::FORMAT_DOCX)),
-                (DefaultFormat::Rtf, Content::Label(s::FORMAT_RTF)),
-                (DefaultFormat::Markdown, Content::Label(s::FORMAT_MARKDOWN)),
-                (DefaultFormat::Native, Content::Label(s::FORMAT_NATIVE)),
+                (DefaultFormat::Odt, s::FORMAT_ODT),
+                (DefaultFormat::Docx, s::FORMAT_DOCX),
+                (DefaultFormat::Rtf, s::FORMAT_RTF),
+                (DefaultFormat::Markdown, s::FORMAT_MARKDOWN),
+                (DefaultFormat::Native, s::FORMAT_NATIVE),
             ],
-            Some(self.settings.default_format),
+            self.settings.default_format,
             Message::SetDefaultFormat,
         );
-        let autosave = segmented::select(
+        let autosave = choice(
             t,
-            Look::Raised,
             &[
-                (0u32, Content::Label(s::AUTOSAVE_OFF)),
-                (30, Content::Label(s::AUTOSAVE_30)),
-                (60, Content::Label(s::AUTOSAVE_60)),
-                (300, Content::Label(s::AUTOSAVE_300)),
+                (0u32, s::AUTOSAVE_OFF),
+                (30, s::AUTOSAVE_30),
+                (60, s::AUTOSAVE_60),
+                (300, s::AUTOSAVE_300),
             ],
-            Some(self.settings.autosave_secs),
+            self.settings.autosave_secs,
             Message::SetAutosave,
         );
-        let units = segmented::select(
+        let units = choice(
             t,
-            Look::Raised,
             &[
-                (UnitsPreference::Auto, Content::Label(s::UNITS_AUTO)),
-                (
-                    UnitsPreference::Centimetres,
-                    Content::Label(s::UNITS_CENTIMETRES),
-                ),
-                (UnitsPreference::Inches, Content::Label(s::UNITS_INCHES)),
+                (UnitsPreference::Auto, s::UNITS_AUTO),
+                (UnitsPreference::Centimetres, s::UNITS_CENTIMETRES),
+                (UnitsPreference::Inches, s::UNITS_INCHES),
             ],
-            Some(self.settings.units),
+            self.settings.units,
             Message::SetUnits,
         );
         let qr_service = self.qr_service_section(t);
@@ -11246,46 +11261,43 @@ impl App {
                 labelled(
                     t,
                     s::SETTINGS_NEW_PAPER,
-                    segmented::select(
+                    choice(
                         t,
-                        Look::Raised,
                         &[
-                            (NewPaper::Auto, Content::Label(s::NEW_PAPER_AUTO)),
-                            (NewPaper::A4, Content::Label(s::NEW_PAPER_A4)),
-                            (NewPaper::Letter, Content::Label(s::NEW_PAPER_LETTER)),
-                            (NewPaper::A5, Content::Label(s::NEW_PAPER_A5)),
-                            (NewPaper::Legal, Content::Label(s::NEW_PAPER_LEGAL)),
+                            (NewPaper::Auto, s::NEW_PAPER_AUTO),
+                            (NewPaper::A4, s::NEW_PAPER_A4),
+                            (NewPaper::Letter, s::NEW_PAPER_LETTER),
+                            (NewPaper::A5, s::NEW_PAPER_A5),
+                            (NewPaper::Legal, s::NEW_PAPER_LEGAL),
                         ],
-                        Some(defaults.paper),
+                        defaults.paper,
                         Message::SetNewPaper,
                     )
                 ),
                 labelled(
                     t,
                     s::SETTINGS_NEW_ORIENTATION,
-                    segmented::select(
+                    choice(
                         t,
-                        Look::Raised,
                         &[
-                            (NewOrientation::Portrait, Content::Label(s::NEW_PORTRAIT)),
-                            (NewOrientation::Landscape, Content::Label(s::NEW_LANDSCAPE)),
+                            (NewOrientation::Portrait, s::NEW_PORTRAIT),
+                            (NewOrientation::Landscape, s::NEW_LANDSCAPE),
                         ],
-                        Some(defaults.orientation),
+                        defaults.orientation,
                         Message::SetNewOrientation,
                     )
                 ),
                 labelled(
                     t,
                     s::SETTINGS_NEW_MARGINS,
-                    segmented::select(
+                    choice(
                         t,
-                        Look::Raised,
                         &[
-                            (NewMargins::Narrow, Content::Label(s::NEW_MARGINS_NARROW)),
-                            (NewMargins::Normal, Content::Label(s::NEW_MARGINS_NORMAL)),
-                            (NewMargins::Wide, Content::Label(s::NEW_MARGINS_WIDE)),
+                            (NewMargins::Narrow, s::NEW_MARGINS_NARROW),
+                            (NewMargins::Normal, s::NEW_MARGINS_NORMAL),
+                            (NewMargins::Wide, s::NEW_MARGINS_WIDE),
                         ],
-                        Some(defaults.margins),
+                        defaults.margins,
                         Message::SetNewMargins,
                     )
                 ),
@@ -11294,66 +11306,56 @@ impl App {
             .spacing(10)
         };
         let frame_cap = column![
-            segmented::select(
+            choice(
                 t,
-                Look::Raised,
                 &[
-                    (FrameCap::Auto, Content::Label(s::FRAME_CAP_AUTO)),
-                    (FrameCap::Fps30, Content::Label(s::FRAME_CAP_30)),
-                    (FrameCap::Fps60, Content::Label(s::FRAME_CAP_60)),
-                    (FrameCap::Fps90, Content::Label(s::FRAME_CAP_90)),
-                    (FrameCap::Fps120, Content::Label(s::FRAME_CAP_120)),
-                    (FrameCap::Fps144, Content::Label(s::FRAME_CAP_144)),
+                    (FrameCap::Auto, s::FRAME_CAP_AUTO),
+                    (FrameCap::Fps30, s::FRAME_CAP_30),
+                    (FrameCap::Fps60, s::FRAME_CAP_60),
+                    (FrameCap::Fps90, s::FRAME_CAP_90),
+                    (FrameCap::Fps120, s::FRAME_CAP_120),
+                    (FrameCap::Fps144, s::FRAME_CAP_144),
                 ],
-                Some(self.settings.frame_cap),
+                self.settings.frame_cap,
                 Message::SetFrameCap,
             ),
             controls::caption(t, s::SETTINGS_FRAME_CAP_HINT),
         ]
         .spacing(6);
         let page_quality = column![
-            segmented::select(
+            choice(
                 t,
-                Look::Raised,
                 &[
-                    (PageQuality::Auto, Content::Label(s::PAGE_QUALITY_AUTO)),
-                    (PageQuality::Sharp, Content::Label(s::PAGE_QUALITY_SHARP)),
+                    (PageQuality::Auto, s::PAGE_QUALITY_AUTO),
+                    (PageQuality::Sharp, s::PAGE_QUALITY_SHARP),
                 ],
-                Some(self.settings.page_quality),
+                self.settings.page_quality,
                 Message::SetPageQuality,
             ),
             controls::caption(t, s::SETTINGS_PAGE_QUALITY_HINT),
         ]
         .spacing(6);
         let page_theme = column![
-            segmented::select(
+            choice(
                 t,
-                Look::Raised,
                 &[
-                    (PageTheme::Document, Content::Label(s::PAGE_THEME_DOCUMENT)),
-                    (PageTheme::Sepia, Content::Label(s::PAGE_THEME_SEPIA)),
-                    (PageTheme::Dark, Content::Label(s::PAGE_THEME_DARK)),
+                    (PageTheme::Document, s::PAGE_THEME_DOCUMENT),
+                    (PageTheme::Sepia, s::PAGE_THEME_SEPIA),
+                    (PageTheme::Dark, s::PAGE_THEME_DARK),
                 ],
-                Some(self.settings.page_theme),
+                self.settings.page_theme,
                 Message::SetPageTheme,
             ),
             controls::caption(t, s::SETTINGS_PAGE_THEME_HINT),
         ]
         .spacing(6);
-        let spelling_language = segmented::select(
+        let spelling_language = choice(
             t,
-            Look::Raised,
             &[
-                (
-                    spell::Language::British,
-                    Content::Label(spell::Language::British.label()),
-                ),
-                (
-                    spell::Language::American,
-                    Content::Label(spell::Language::American.label()),
-                ),
+                (spell::Language::British, spell::Language::British.label()),
+                (spell::Language::American, spell::Language::American.label()),
             ],
-            Some(self.settings.spellcheck_language),
+            self.settings.spellcheck_language,
             Message::SetSpellLanguage,
         );
         let update_status: Element<'_, Message> = match self.update_check {
@@ -11394,36 +11396,22 @@ impl App {
                 t,
                 s::SETTINGS_CHAPTERS,
                 column![
-                    row![
-                        controls::checkbox_row(
-                            t,
+                    row([
+                        (
+                            1u8,
                             s::SETTINGS_CHAPTER_H1,
-                            self.settings.chapter_headings.h1,
-                            false,
-                            |on| Message::SetChapterHeading(1, on),
+                            self.settings.chapter_headings.h1
                         ),
-                        controls::checkbox_row(
-                            t,
-                            s::SETTINGS_CHAPTER_H2,
-                            self.settings.chapter_headings.h2,
-                            false,
-                            |on| Message::SetChapterHeading(2, on),
-                        ),
-                        controls::checkbox_row(
-                            t,
-                            s::SETTINGS_CHAPTER_H3,
-                            self.settings.chapter_headings.h3,
-                            false,
-                            |on| Message::SetChapterHeading(3, on),
-                        ),
-                        controls::checkbox_row(
-                            t,
-                            s::SETTINGS_CHAPTER_H4,
-                            self.settings.chapter_headings.h4,
-                            false,
-                            |on| Message::SetChapterHeading(4, on),
-                        ),
+                        (2, s::SETTINGS_CHAPTER_H2, self.settings.chapter_headings.h2),
+                        (3, s::SETTINGS_CHAPTER_H3, self.settings.chapter_headings.h3),
+                        (4, s::SETTINGS_CHAPTER_H4, self.settings.chapter_headings.h4),
                     ]
+                    .into_iter()
+                    .map(|(level, label, on)| {
+                        controls::checkbox_row(t, label, on, false, move |v| {
+                            Message::SetChapterHeading(level, v)
+                        })
+                    }))
                     .spacing(10),
                     controls::caption(t, s::SETTINGS_CHAPTERS_HINT),
                 ]
@@ -12573,11 +12561,7 @@ impl App {
                 .into()
         };
         let plain = |label: &'static str, message: Message| -> Element<'_, Message> {
-            button(text(label).size(12))
-                .padding([4, 8])
-                .style(move |_, status| flat(t, status))
-                .on_press(message)
-                .into()
+            crate::widgets::controls::plain_button(t, label, [4, 8], message)
         };
         let mut bar = row![
             field(
@@ -12910,41 +12894,14 @@ impl App {
             top: 8.0,
             ..Padding::ZERO
         }));
-        let card = container(card)
-            .padding(24)
-            .width(Length::Fixed(440.0))
-            .style(move |_| container::Style {
-                background: Some(t.inspector.into()),
-                border: iced::Border {
-                    color: t.divider,
-                    width: 1.0,
-                    radius: 12.0.into(),
-                },
-                shadow: iced::Shadow {
-                    color: t.shadow,
-                    offset: iced::Vector::new(0.0, 8.0),
-                    blur_radius: 24.0,
-                },
-                ..container::Style::default()
-            });
-        let backdrop = mouse_area(
-            container(space().width(Length::Fill).height(Length::Fill)).style(move |_| {
-                container::Style {
-                    background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.28).into()),
-                    ..container::Style::default()
-                }
-            }),
+        crate::widgets::controls::modal_card(
+            t,
+            440.0,
+            24.0,
+            true,
+            card.into(),
+            Message::ModalChoice(ModalChoice::Cancel),
         )
-        .on_press(Message::ModalChoice(ModalChoice::Cancel));
-        stack![
-            backdrop,
-            container(iced::widget::opaque(card))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-        ]
-        .into()
     }
 
     fn modal_button(
@@ -13094,41 +13051,7 @@ impl App {
             .spacing(10)
             .into(),
         };
-        let card = container(content)
-            .padding(24)
-            .width(Length::Fixed(640.0))
-            .style(move |_| container::Style {
-                background: Some(t.inspector.into()),
-                border: iced::Border {
-                    color: t.divider,
-                    width: 1.0,
-                    radius: 12.0.into(),
-                },
-                shadow: iced::Shadow {
-                    color: t.shadow,
-                    offset: iced::Vector::new(0.0, 8.0),
-                    blur_radius: 24.0,
-                },
-                ..container::Style::default()
-            });
-        let backdrop = mouse_area(
-            container(space().width(Length::Fill).height(Length::Fill)).style(move |_| {
-                container::Style {
-                    background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.28).into()),
-                    ..container::Style::default()
-                }
-            }),
-        )
-        .on_press(Message::DismissUpdate);
-        stack![
-            backdrop,
-            container(iced::widget::opaque(card))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-        ]
-        .into()
+        crate::widgets::controls::modal_card(t, 640.0, 24.0, true, content, Message::DismissUpdate)
     }
 
     /// The floating "Page 1 of 506 · 288,323 words" pill at the bottom centre of the canvas.

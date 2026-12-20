@@ -1807,6 +1807,13 @@ fn write_text(out: &mut String, text: &str, first: bool, last: bool) {
         text
     };
 
+    write_text_inner(out, body, false);
+    if trailing > 0 {
+        write_spaces(out, trailing);
+    }
+}
+
+fn write_text_inner(out: &mut String, text: &str, strict: bool) {
     let mut plain = String::new();
     let flush = |plain: &mut String, out: &mut String| {
         if !plain.is_empty() {
@@ -1814,7 +1821,7 @@ fn write_text(out: &mut String, text: &str, first: bool, last: bool) {
             plain.clear();
         }
     };
-    let mut chars = body.chars().peekable();
+    let mut chars = text.chars().peekable();
     while let Some(character) = chars.next() {
         match character {
             ' ' => {
@@ -1823,7 +1830,10 @@ fn write_text(out: &mut String, text: &str, first: bool, last: bool) {
                     chars.next();
                     count += 1;
                 }
-                if count == 1 {
+                if strict {
+                    flush(&mut plain, out);
+                    write_spaces(out, count);
+                } else if count == 1 {
                     plain.push(' ');
                 } else {
                     flush(&mut plain, out);
@@ -1843,9 +1853,6 @@ fn write_text(out: &mut String, text: &str, first: bool, last: bool) {
         }
     }
     flush(&mut plain, out);
-    if trailing > 0 {
-        write_spaces(out, trailing);
-    }
 }
 
 fn write_spaces(out: &mut String, count: usize) {
@@ -1859,37 +1866,7 @@ fn write_spaces(out: &mut String, count: usize) {
 /// Header and footer text is short, so every space is explicit; that also keeps a space next
 /// to a `{page}` field unambiguous.
 fn write_text_strict(out: &mut String, text: &str) {
-    let mut plain = String::new();
-    let flush = |plain: &mut String, out: &mut String| {
-        if !plain.is_empty() {
-            out.push_str(&escape_text(plain));
-            plain.clear();
-        }
-    };
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            ' ' => {
-                flush(&mut plain, out);
-                let mut count = 1usize;
-                while chars.peek() == Some(&' ') {
-                    chars.next();
-                    count += 1;
-                }
-                write_spaces(out, count);
-            }
-            '\t' => {
-                flush(&mut plain, out);
-                out.push_str("<text:tab/>");
-            }
-            '\n' => {
-                flush(&mut plain, out);
-                out.push_str("<text:line-break/>");
-            }
-            other => plain.push(other),
-        }
-    }
-    flush(&mut plain, out);
+    write_text_inner(out, text, true);
 }
 
 /// A zero-width thing anchored at a byte offset of a paragraph.

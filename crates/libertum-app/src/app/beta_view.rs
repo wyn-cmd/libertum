@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text, text_input};
+use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Center, Element, Length, border};
 
 use libertum_editor::DocPosition;
@@ -312,29 +312,15 @@ impl App {
                 row![space::horizontal(), done],
             ]
             .spacing(16),
+        );
+        controls::modal_card(
+            t,
+            520.0,
+            20.0,
+            false,
+            card.into(),
+            Message::BetaSettingsToggle,
         )
-        .padding(20)
-        .width(Length::Fixed(520.0))
-        .style(move |_| container::Style {
-            background: Some(t.inspector.into()),
-            border: border::rounded(12),
-            shadow: iced::Shadow {
-                color: t.shadow,
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
-            ..container::Style::default()
-        });
-        stack![
-            mouse_area(space().width(Length::Fill).height(Length::Fill))
-                .on_press(Message::BetaSettingsToggle),
-            container(iced::widget::opaque(card))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        ]
-        .into()
     }
 
     /// The pop-up that takes the words to put in place of the selection.
@@ -380,28 +366,14 @@ impl App {
                 row![space::horizontal(), cancel, go].spacing(8),
             ]
             .spacing(12),
+        );
+        controls::modal_card(
+            t,
+            460.0,
+            18.0,
+            false,
+            card.into(),
+            Message::BetaCorrectCancel,
         )
-        .padding(18)
-        .width(Length::Fixed(460.0))
-        .style(move |_| container::Style {
-            background: Some(t.inspector.into()),
-            border: border::rounded(12),
-            shadow: iced::Shadow {
-                color: t.shadow,
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
-            ..container::Style::default()
-        });
-        stack![
-            mouse_area(space().width(Length::Fill).height(Length::Fill))
-                .on_press(Message::BetaCorrectCancel),
-            container(iced::widget::opaque(card))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        ]
-        .into()
     }
 }

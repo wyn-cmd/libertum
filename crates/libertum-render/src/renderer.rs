@@ -147,73 +147,156 @@ impl PageRenderer {
         if state.is_vertical() {
             return self.render_band_vertical(state, page_index, scale, y0, rows);
         }
-        let page = state.pages().get(page_index)?;
+        self.render_bands(state, page_index, scale, &[(y0, rows)])
+            .into_iter()
+            .next()
+            .map(|(_, pm)| pm)
+    }
+
+    /// Rasterises multiple horizontal bands of a page in one pass over its slices, tables,
+    /// and decorations, returning `(index_in_spans, pixmap)` for each non-empty band.
+    /// Produces the same pixels as calling [`render_band`](Self::render_band) for each span.
+    pub fn render_bands(
+        &mut self,
+        state: &LayoutState,
+        page_index: usize,
+        scale: f32,
+        spans: &[(u32, u32)],
+    ) -> Vec<(usize, Pixmap)> {
+        if spans.is_empty() {
+            return Vec::new();
+        }
+        if state.is_vertical() {
+            return spans
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &(y0, rows))| {
+                    self.render_band_vertical(state, page_index, scale, y0, rows)
+                        .map(|pm| (idx, pm))
+                })
+                .collect();
+        }
+        let Some(page) = state.pages().get(page_index) else {
+            return Vec::new();
+        };
         let geo = state.page_geometry(page_index);
         let (w, h) = page_pixel_size(state, page_index, scale);
-        let rows = rows.min(h.saturating_sub(y0));
-        let mut pm = Pixmap::new(w, rows)?;
-        pm.fill(page_fill(state.page_colour(page_index)));
-        // The band in page points, and the shift from page points to band pixels.
-        let shift = y0 as f32 / scale;
-        let band_end = (y0 + rows) as f32 / scale;
+        let fill = page_fill(state.page_colour(page_index));
 
-        // The watermark lies under everything else (the lightweight view leaves it out).
+        struct BandTarget {
+            idx: usize,
+            pm: Pixmap,
+            shift: f32,
+            band_end: f32,
+        }
+
+        let mut targets: Vec<BandTarget> = spans
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(y0, rows))| {
+                let rows = rows.min(h.saturating_sub(y0));
+                let mut pm = Pixmap::new(w, rows)?;
+                pm.fill(fill);
+                Some(BandTarget {
+                    idx,
+                    pm,
+                    shift: y0 as f32 / scale,
+                    band_end: (y0 + rows) as f32 / scale,
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
         if !self.lite
             && let Some(watermark) = state.page_watermark(page_index)
         {
-            self.draw_watermark(&mut pm, &watermark, shift, scale, None);
+            for target in &mut targets {
+                self.draw_watermark(&mut target.pm, &watermark, target.shift, scale, None);
+            }
         }
 
-        // Table cell fills and borders sit under the text.
-        draw_tables(
-            page,
-            &geo,
-            shift,
-            Some(band_end),
-            false,
-            self.lite,
-            &mut |x, y, w, h, colour| {
-                fill_rect(&mut pm, x, y, w, h, colour, scale);
-            },
-        );
+        for target in &mut targets {
+            draw_tables(
+                page,
+                &geo,
+                target.shift,
+                Some(target.band_end),
+                false,
+                self.lite,
+                &mut |x, y, rw, rh, colour| {
+                    fill_rect(&mut target.pm, x, y, rw, rh, colour, scale);
+                },
+            );
+        }
+
         for slice in &page.slices {
             let Some(pl) = state.paragraph_layout(slice.para) else {
                 continue;
             };
             let Some(first) = pl.lines.get(slice.line_start) else {
-                continue; // synthetic line of an empty paragraph has no glyphs anyway
+                continue;
             };
             let dy = geo.margins.top + slice.y - first.top;
             let dx = geo.margins.left + slice.x + pl.x_offset;
             for li in slice.line_start..slice.line_end {
-                // Only lines whose padded box reaches into the band.
-                let inside = pl.lines.get(li).is_some_and(|l| {
-                    let pad = l.height * INK_OVERHANG;
-                    dy + l.top + l.height + pad >= shift && dy + l.top - pad <= band_end
-                });
-                if inside {
-                    self.draw_lines(&mut pm, &pl, li..li + 1, dx, dy - shift, scale);
+                let Some(line) = pl.lines.get(li) else {
+                    continue;
+                };
+                let pad = line.height * INK_OVERHANG;
+                let line_top = dy + line.top - pad;
+                let line_bottom = dy + line.top + line.height + pad;
+                for target in &mut targets {
+                    if line_bottom >= target.shift && line_top <= target.band_end {
+                        self.draw_lines(
+                            &mut target.pm,
+                            &pl,
+                            li..li + 1,
+                            dx,
+                            dy - target.shift,
+                            scale,
+                        );
+                    }
                 }
             }
         }
+
         for decoration in state.page_decorations(page_index) {
             match decoration {
                 Decoration::Text { layout, x, y, .. } => {
-                    let inside = layout.lines.iter().any(|l| {
-                        let pad = l.height * INK_OVERHANG;
-                        y + l.top + l.height + pad >= shift && y + l.top - pad <= band_end
-                    });
-                    if !inside {
-                        continue;
-                    }
                     let lines = 0..layout.lines.len();
-                    self.draw_lines(&mut pm, &layout, lines, x, y - shift, scale);
+                    for target in &mut targets {
+                        let inside = layout.lines.iter().any(|l| {
+                            let pad = l.height * INK_OVERHANG;
+                            y + l.top + l.height + pad >= target.shift
+                                && y + l.top - pad <= target.band_end
+                        });
+                        if inside {
+                            self.draw_lines(
+                                &mut target.pm,
+                                &layout,
+                                lines.clone(),
+                                x,
+                                y - target.shift,
+                                scale,
+                            );
+                        }
+                    }
                 }
                 Decoration::Leader { x0, x1, baseline } => {
-                    if baseline + 4.0 < shift || baseline - 4.0 > band_end {
-                        continue;
+                    for target in &mut targets {
+                        if baseline + 4.0 >= target.shift && baseline - 4.0 <= target.band_end {
+                            draw_leader(
+                                &mut target.pm,
+                                x0,
+                                x1,
+                                baseline - target.shift,
+                                scale,
+                                self.antialias,
+                            );
+                        }
                     }
-                    draw_leader(&mut pm, x0, x1, baseline - shift, scale, self.antialias);
                 }
                 Decoration::Rect {
                     x,
@@ -222,10 +305,19 @@ impl PageRenderer {
                     height,
                     colour,
                 } => {
-                    if y + height < shift || y > band_end {
-                        continue;
+                    for target in &mut targets {
+                        if y + height >= target.shift && y <= target.band_end {
+                            fill_rect(
+                                &mut target.pm,
+                                x,
+                                y - target.shift,
+                                width,
+                                height,
+                                colour,
+                                scale,
+                            );
+                        }
                     }
-                    fill_rect(&mut pm, x, y - shift, width, height, colour, scale);
                 }
                 Decoration::Image {
                     media,
@@ -235,36 +327,37 @@ impl PageRenderer {
                     height,
                     role,
                 } => {
-                    // Skip images wholly outside the band; they are never decoded for it.
-                    if y + height < shift || y > band_end {
-                        continue;
-                    }
-                    let left = (x * scale).round();
-                    let top = ((y - shift) * scale).round();
+                    let left = (x * scale).round() as i32;
                     let w = (width * scale).round().max(1.0) as u32;
                     let h = (height * scale).round().max(1.0) as u32;
-                    if !self.draw_picture(
-                        &mut pm,
-                        &media,
-                        role,
-                        (left as i32, top as i32, w, h),
-                        scale,
-                    ) {
-                        // A damaged image: a grey box where it would be.
-                        fill_rect(
-                            &mut pm,
-                            x,
-                            y - shift,
-                            width,
-                            height,
-                            IMAGE_PLACEHOLDER,
+                    for target in &mut targets {
+                        if y + height < target.shift || y > target.band_end {
+                            continue;
+                        }
+                        let top = ((y - target.shift) * scale).round() as i32;
+                        if !self.draw_picture(
+                            &mut target.pm,
+                            &media,
+                            role,
+                            (left, top, w, h),
                             scale,
-                        );
+                        ) {
+                            fill_rect(
+                                &mut target.pm,
+                                x,
+                                y - target.shift,
+                                width,
+                                height,
+                                IMAGE_PLACEHOLDER,
+                                scale,
+                            );
+                        }
                     }
                 }
             }
         }
-        Some(pm)
+
+        targets.into_iter().map(|t| (t.idx, t.pm)).collect()
     }
 
     /// Draws one picture into the device rectangle `(left, top, width, height)`. Returns false
@@ -438,11 +531,12 @@ impl PageRenderer {
             },
         );
         // Upright tables are on the sheet itself, drawn as on any horizontal page.
+        let band_end = turn.shift + rows as f32 / scale;
         draw_tables(
             page,
             &sheet,
             turn.shift,
-            None,
+            Some(band_end),
             true,
             lite,
             &mut |x, y, w, h, colour| {
@@ -565,6 +659,8 @@ impl PageRenderer {
     ) {
         // The band's extent down the sheet, points: glyphs outside it are not drawn.
         let band_end = turn.shift + pm.height() as f32 / scale;
+        let mut coords: Vec<i16> = Vec::new();
+        let mut positions = Vec::new();
         for li in lines {
             let Some(line) = pl.layout.get(li) else {
                 continue;
@@ -599,11 +695,13 @@ impl PageRenderer {
                 let size_pt = r.font_size();
                 let size_px = size_pt * scale;
                 let synth = r.synthesis();
-                let coords: Vec<i16> = r.normalized_coords().iter().map(|c| c.to_bits()).collect();
+                coords.clear();
+                coords.extend(r.normalized_coords().iter().map(|c| c.to_bits()));
                 let metrics = r.font_metrics();
                 // Which glyphs stand upright, in the order the glyphs come in.
                 let upright = crate::vertical::upright_glyphs(&pl.text, r);
-                let positions: Vec<_> = run.positioned_glyphs().collect();
+                positions.clear();
+                positions.extend(run.positioned_glyphs());
                 for (index, g) in positions.iter().enumerate() {
                     let stand = upright
                         .get(index)
@@ -860,19 +958,18 @@ fn fill_turned(
     }
 }
 
-/// Table cell fills and borders of a page, as calls to `fill(x, y, width, height, colour)` in
+/// Emits table cell fills and borders as calls to `fill(x, y, width, height, colour)` in
 /// layout-page points with `y` already less `shift`. Tables wholly outside the band, which
 /// ends `band_end` points down, are skipped when it is given.
-fn draw_tables(
-    page: &libertum_layout::PageLayout,
+pub(crate) fn emit_table_rects<'a>(
+    tables: impl Iterator<Item = &'a libertum_layout::TableDraw>,
     geo: &libertum_layout::PageGeometry,
     shift: f32,
     band_end: Option<f32>,
-    upright: bool,
     lite: bool,
     fill: &mut dyn FnMut(f32, f32, f32, f32, [u8; 4]),
 ) {
-    for table in page.tables.iter().filter(|t| t.upright == upright) {
+    for table in tables {
         let top = geo.margins.top + table.y - shift;
         if band_end.is_some_and(|end| top + table.height < 0.0 || top + shift > end) {
             continue;
@@ -913,6 +1010,26 @@ fn draw_tables(
             }
         }
     }
+}
+
+/// Table cell fills and borders of a page, filtered by `upright`.
+fn draw_tables(
+    page: &libertum_layout::PageLayout,
+    geo: &libertum_layout::PageGeometry,
+    shift: f32,
+    band_end: Option<f32>,
+    upright: bool,
+    lite: bool,
+    fill: &mut dyn FnMut(f32, f32, f32, f32, [u8; 4]),
+) {
+    emit_table_rects(
+        page.tables.iter().filter(|t| t.upright == upright),
+        geo,
+        shift,
+        band_end,
+        lite,
+        fill,
+    );
 }
 
 /// Fills a rectangle given in points (opaque or translucent colour, straight alpha).
@@ -994,7 +1111,7 @@ fn draw_media_placeholder(pm: &mut Pixmap, role: ImageRole, (x, y, w, h): (i32, 
 }
 
 /// Size of a leader dot, points.
-const LEADER_DOT_PT: f32 = 0.9;
+pub(crate) const LEADER_DOT_PT: f32 = 0.9;
 
 /// A dot leader: small squares every [`LEADER_PITCH_PT`], right-aligned to `x1` so the dots
 /// line up from entry to entry, sitting on the baseline.

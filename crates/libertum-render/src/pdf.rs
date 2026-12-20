@@ -1178,72 +1178,9 @@ fn table_rects<'a>(
     geometry: &PageGeometry,
     page_height: f32,
 ) {
-    for table in tables {
-        let top = geometry.margins.top + table.y;
-        for cell in &table.cells {
-            if let Some(fill) = cell.fill {
-                rect(
-                    ops,
-                    geometry.margins.left + cell.x,
-                    top,
-                    cell.width,
-                    table.height,
-                    fill,
-                    page_height,
-                );
-            }
-        }
-        if table.borders.is_visible() {
-            let colour = table.borders.colour;
-            let line = table.borders.width_pt.max(0.5);
-            let x = geometry.margins.left + table.x;
-            for cell in table.cells.iter().filter(|cell| cell.top) {
-                rect(
-                    ops,
-                    geometry.margins.left + cell.x,
-                    top,
-                    cell.width,
-                    line,
-                    colour,
-                    page_height,
-                );
-            }
-            if table.bottom {
-                rect(
-                    ops,
-                    x,
-                    top + table.height - line,
-                    table.width,
-                    line,
-                    colour,
-                    page_height,
-                );
-            }
-            if table.sides {
-                rect(ops, x, top, line, table.height, colour, page_height);
-                rect(
-                    ops,
-                    x + table.width - line,
-                    top,
-                    line,
-                    table.height,
-                    colour,
-                    page_height,
-                );
-            }
-            for cell in table.cells.iter().filter(|cell| cell.left) {
-                rect(
-                    ops,
-                    geometry.margins.left + cell.x,
-                    top,
-                    line,
-                    table.height,
-                    colour,
-                    page_height,
-                );
-            }
-        }
-    }
+    crate::renderer::emit_table_rects(tables, geometry, 0.0, None, false, &mut |x, y, w, h, c| {
+        rect(ops, x, y, w, h, c, page_height);
+    });
 }
 
 #[cfg(test)]

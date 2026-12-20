@@ -843,6 +843,7 @@ async fn run_instance<P>(
                             || physical_size.height == 0
                             || window.occluded
                         {
+                            window.redraw_at = None;
                             continue;
                         }
 

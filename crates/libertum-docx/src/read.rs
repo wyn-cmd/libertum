@@ -15,9 +15,9 @@ use libertum_formats_common::toc::TOC_REBUILT_WARNING;
 use libertum_model::{
     Align, Block, BlockId, Bookmark, BorderSides, Borders, CharFormat, CrossRef, CrossRefKind,
     Document, InlineImage, Ligatures, LineSpacing, Link, ListItem, ListStyle, MAX_LIST_LEVEL,
-    MIN_TABLE_COLUMN_PT, Media, Note, NoteKind, Orientation, PaperSize, ParaFormat, ParaProps,
-    Paragraph, ParagraphStyle, Ruby, Run, Section, StyleId, StyleSheet, TabStop, TabStopKind,
-    TabStops, Table, TableBorders, TableCell, TableRow, TableStyle, VerticalAlign,
+    MIN_TABLE_COLUMN_PT, Media, Note, NoteKind, Orientation, ParaFormat, ParaProps, Paragraph,
+    ParagraphStyle, Ruby, Run, Section, StyleId, StyleSheet, TabStop, TabStopKind, TabStops, Table,
+    TableBorders, TableCell, TableRow, TableStyle, VerticalAlign,
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -1311,22 +1311,7 @@ fn parse_section(node: &XmlNode, warnings: &mut Vec<String>) -> (Section, Sectio
         } else {
             Orientation::Portrait
         };
-        let (long, short) = if width >= height {
-            (width, height)
-        } else {
-            (height, width)
-        };
-        let mut best = PaperSize::A4;
-        let mut best_delta = f32::MAX;
-        for paper in PaperSize::ALL {
-            let (pw, ph) = paper.points();
-            let (paper_long, paper_short) = if pw >= ph { (pw, ph) } else { (ph, pw) };
-            let delta = (paper_long - long).abs() + (paper_short - short).abs();
-            if delta < best_delta {
-                best_delta = delta;
-                best = paper;
-            }
-        }
+        let (best, best_delta) = libertum_formats_common::units::nearest_paper(width, height);
         if best_delta > 8.0 {
             warnings.push(format!(
                 "page size {width:.0}x{height:.0} pt is not a standard paper; using {best:?}"
@@ -2228,13 +2213,10 @@ fn background_colour(start: &quick_xml::events::BytesStart<'_>) -> Option<[u8; 4
 
 fn parse_hex_colour(value: &str) -> Option<[u8; 4]> {
     let value = value.trim();
-    if value.eq_ignore_ascii_case("auto") || value.len() != 6 {
+    if value.starts_with('#') || value.eq_ignore_ascii_case("auto") {
         return None;
     }
-    let r = u8::from_str_radix(&value[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&value[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&value[4..6], 16).ok()?;
-    Some([r, g, b, 255])
+    libertum_formats_common::colour::parse(value)
 }
 
 fn highlight_colour(name: &str) -> Option<[u8; 4]> {
