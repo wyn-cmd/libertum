@@ -90,15 +90,20 @@ impl GlyphCache {
     /// (spaces, missing glyphs).
     pub fn get(&mut self, req: &GlyphRequest<'_>) -> Option<Arc<GlyphBitmap>> {
         self.tick += 1;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        req.coords.hash(&mut h);
+        let coords_hash = if req.coords.is_empty() {
+            0
+        } else {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            req.coords.hash(&mut h);
+            h.finish()
+        };
         let key = GlyphKey {
             font_id: req.font_id,
             font_index: req.font_index,
             glyph: req.glyph,
             size_bits: req.size_px.to_bits(),
             subpx: req.subpx,
-            coords_hash: h.finish(),
+            coords_hash,
             embolden: req.embolden,
             skew: req.skew_degrees.map_or(0, |s| s as i8),
             rotated: req.rotated,

@@ -391,6 +391,8 @@ struct RubySpec {
     range: std::ops::Range<usize>,
     spacing: f32,
     box_height: f32,
+    font_size: f32,
+    layout: Arc<ParagraphLayout>,
 }
 
 /// The size an image is drawn at: its own, scaled down in proportion to fit the line width
@@ -1116,36 +1118,24 @@ impl Engine {
                 range: range.clone(),
                 spacing: 0.0,
                 box_height: size * (RUBY_BASE_ASCENT_EM + RUBY_GAP_EM) + line,
+                font_size: size,
+                layout,
             });
         }
         out
-    }
-
-    /// The reading of `spec`, in the order `ruby_specs` made them, to match against `para.ruby`.
-    fn readings<'a>(para: &'a SpikeParagraph, specs: &[RubySpec]) -> Vec<(&'a str, usize)> {
-        specs
-            .iter()
-            .filter_map(|spec| {
-                para.ruby
-                    .iter()
-                    .find(|(range, _)| *range == spec.range)
-                    .map(|(range, text)| (text.as_str(), range.start))
-            })
-            .collect()
     }
 
     /// For each ruby, the extra letter spacing that makes its base as wide as its reading
     /// (0 when it is), and the height of the room above its line: the font's ascent there,
     /// the gap and the reading.
     fn ruby_adjustments(
-        &mut self,
         para: &SpikeParagraph,
         layout: &Layout<Brush>,
         specs: &[RubySpec],
     ) -> Vec<(f32, f32)> {
         let mut out = Vec::with_capacity(specs.len());
-        for ((reading, start), spec) in Self::readings(para, specs).into_iter().zip(specs) {
-            let reading_layout = self.ruby_layout(para, start, reading);
+        for spec in specs {
+            let reading_layout = &spec.layout;
             let selection = parley::editing::Selection::new(
                 Cursor::from_byte_index(layout, spec.range.start, Affinity::Downstream),
                 Cursor::from_byte_index(layout, spec.range.end, Affinity::Downstream),
@@ -1157,8 +1147,7 @@ impl Engine {
                 .sum();
             let chars = para.text[spec.range.clone()].chars().count().max(1) as f32;
             let spacing = ((reading_layout.layout.width() - base_width) / chars).max(0.0);
-            let fallback = SpanStyle::new(self.opts.base_size_pt);
-            let size = Self::style_at(para, start, &fallback).font_size;
+            let size = spec.font_size;
             let ascent = fragments
                 .first()
                 .and_then(|(_, line)| layout.get(*line))
@@ -1181,19 +1170,10 @@ impl Engine {
 
     /// Where each reading goes: centred over the start of its base, its bottom just above the
     /// tallest glyphs on that line.
-    fn place_ruby(
-        &mut self,
-        para: &SpikeParagraph,
-        layout: &Layout<Brush>,
-        specs: &[RubySpec],
-    ) -> Vec<PlacedRuby> {
+    fn place_ruby(layout: &Layout<Brush>, specs: &[RubySpec]) -> Vec<PlacedRuby> {
         let mut out = Vec::new();
-        for (i, ((reading, start), spec)) in Self::readings(para, specs)
-            .into_iter()
-            .zip(specs)
-            .enumerate()
-        {
-            let reading_layout = self.ruby_layout(para, start, reading);
+        for (i, spec) in specs.iter().enumerate() {
+            let reading_layout = &spec.layout;
             let selection = parley::editing::Selection::new(
                 Cursor::from_byte_index(layout, spec.range.start, Affinity::Downstream),
                 Cursor::from_byte_index(layout, spec.range.end, Affinity::Downstream),
@@ -1206,9 +1186,7 @@ impl Engine {
             };
             let metrics = line_ref.metrics();
             let ascent = Self::glyph_ascent(line_ref);
-            let fallback = SpanStyle::new(self.opts.base_size_pt);
-            let size = Self::style_at(para, start, &fallback).font_size;
-            let gap = size * RUBY_GAP_EM;
+            let gap = spec.font_size * RUBY_GAP_EM;
             let reading_height = reading_layout.lines.first().map_or(0.0, |l| l.height);
             let centre = (rect.x0 + rect.x1) as f32 * 0.5;
             out.push(PlacedRuby {
@@ -1216,7 +1194,7 @@ impl Engine {
                 line,
                 x: centre - reading_layout.layout.width() * 0.5,
                 y: metrics.baseline - ascent - gap - reading_height,
-                layout: reading_layout,
+                layout: reading_layout.clone(),
             });
         }
         out
@@ -1247,7 +1225,7 @@ impl Engine {
             // A reading wider than its base spreads the base's letters to match, so
             // neighbouring readings never overlap, and the room above each line is what the
             // font's real ascent leaves. One more pass with those.
-            let wanted = self.ruby_adjustments(para, &layout, &ruby_specs);
+            let wanted = Self::ruby_adjustments(para, &layout, &ruby_specs);
             let mut changed = false;
             for (spec, (spacing, box_height)) in ruby_specs.iter_mut().zip(wanted) {
                 changed |= (spec.spacing - spacing).abs() > 0.01
@@ -1259,7 +1237,7 @@ impl Engine {
                 (layout, points) = self.settle(para, width, &tabs, &mut widths, &ruby_specs);
             }
         }
-        let placed_ruby = self.place_ruby(para, &layout, &ruby_specs);
+        let placed_ruby = Self::place_ruby(&layout, &ruby_specs);
         let mut lines: Vec<LineBox> = Vec::with_capacity(layout.len().max(1));
         let mut line_hashes: Vec<u64> = Vec::with_capacity(layout.len().max(1));
         for l in layout.lines() {

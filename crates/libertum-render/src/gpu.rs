@@ -179,6 +179,14 @@ impl HeadlessGpu {
 /// Encodes page `page_index` into a vello scene in page-point units (origin top-left, white
 /// background rectangle included). `None` if the page does not exist.
 pub fn build_scene(state: &LayoutState, page_index: usize) -> Option<Scene> {
+    build_scene_with_cache(state, page_index, None)
+}
+
+fn build_scene_with_cache(
+    state: &LayoutState,
+    page_index: usize,
+    mut image_cache: Option<&mut HashMap<u64, ImageData>>,
+) -> Option<Scene> {
     let page = state.pages().get(page_index)?;
     let geo = state.page_geometry(page_index);
     let mut scene = Scene::new();
@@ -226,18 +234,11 @@ pub fn build_scene(state: &LayoutState, page_index: usize) -> Option<Scene> {
             }
             Decoration::Leader { x0, x1, baseline } => {
                 // Same dots as the CPU renderer (`renderer::draw_leader`).
-                let dot = 0.9f64;
-                let mut x = f64::from(x1) - dot;
-                while x >= f64::from(x0) {
-                    let y = f64::from(baseline) - dot;
-                    scene.fill(
-                        Fill::NonZero,
-                        Affine::IDENTITY,
-                        Color::BLACK,
-                        None,
-                        &Rect::new(x, y, x + dot, y + dot),
-                    );
-                    x -= f64::from(LEADER_PITCH_PT);
+                let dot = crate::renderer::LEADER_DOT_PT;
+                let mut x = x1 - dot;
+                while x >= x0 {
+                    fill(&mut scene, x, baseline - dot, dot, dot, [0, 0, 0, 255]);
+                    x -= LEADER_PITCH_PT;
                 }
             }
             Decoration::Image {
@@ -254,19 +255,41 @@ pub fn build_scene(state: &LayoutState, page_index: usize) -> Option<Scene> {
                     f64::from(x + width),
                     f64::from(y + height),
                 );
-                match crate::images::decode(&media) {
-                    Some(decoded) => {
-                        let image = ImageData {
+                let image = if let Some(cache) = image_cache.as_deref_mut() {
+                    let key = media.hash();
+                    if let Some(cached) = cache.get(&key) {
+                        Some(cached.clone())
+                    } else {
+                        let built = crate::images::decode(&media).map(|decoded| ImageData {
                             data: Blob::new(Arc::new(decoded.rgba)),
                             format: ImageFormat::Rgba8,
                             alpha_type: ImageAlphaType::Alpha,
                             width: decoded.width,
                             height: decoded.height,
-                        };
+                        });
+                        if let Some(img) = &built {
+                            if cache.len() >= SCENE_CACHE_PAGES {
+                                cache.clear();
+                            }
+                            cache.insert(key, img.clone());
+                        }
+                        built
+                    }
+                } else {
+                    crate::images::decode(&media).map(|decoded| ImageData {
+                        data: Blob::new(Arc::new(decoded.rgba)),
+                        format: ImageFormat::Rgba8,
+                        alpha_type: ImageAlphaType::Alpha,
+                        width: decoded.width,
+                        height: decoded.height,
+                    })
+                };
+                match image {
+                    Some(image) => {
                         let transform = Affine::translate((f64::from(x), f64::from(y)))
                             * Affine::scale_non_uniform(
-                                f64::from(width) / f64::from(decoded.width),
-                                f64::from(height) / f64::from(decoded.height),
+                                f64::from(width) / f64::from(image.width),
+                                f64::from(height) / f64::from(image.height),
                             );
                         scene.draw_image(&image, transform);
                     }
@@ -290,18 +313,7 @@ pub fn build_scene(state: &LayoutState, page_index: usize) -> Option<Scene> {
                 height,
                 colour,
             } => {
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::from_rgba8(colour[0], colour[1], colour[2], colour[3]),
-                    None,
-                    &Rect::new(
-                        f64::from(x),
-                        f64::from(y),
-                        f64::from(x + width),
-                        f64::from(y + height),
-                    ),
-                );
+                fill(&mut scene, x, y, width, height, colour);
             }
         }
     }
@@ -421,11 +433,7 @@ fn fill(scene: &mut Scene, x: f32, y: f32, w: f32, h: f32, c: [u8; 4]) {
 
 /// Pixel size of a page at `scale`, matching the CPU renderer.
 pub fn page_pixel_size(state: &LayoutState, page: usize, scale: f32) -> (u32, u32) {
-    let geo = state.page_geometry(page);
-    (
-        (geo.width_pt * scale).ceil().max(1.0) as u32,
-        (geo.height_pt * scale).ceil().max(1.0) as u32,
-    )
+    crate::renderer::page_pixel_size(state, page, scale)
 }
 
 /// Pixel dimensions and tightly packed RGBA8 data read back from the GPU.
@@ -543,6 +551,7 @@ pub struct VelloPageRenderer {
     renderer: Renderer,
     scenes: HashMap<(usize, u64), Arc<Scene>>,
     order: VecDeque<(usize, u64)>,
+    images: HashMap<u64, ImageData>,
     root: Scene,
     /// Whether page textures can list an sRGB view format (downlevel `VIEW_FORMATS`).
     view_formats_supported: bool,
@@ -600,6 +609,7 @@ impl VelloPageRenderer {
             renderer,
             scenes: HashMap::new(),
             order: VecDeque::new(),
+            images: HashMap::new(),
             root: Scene::new(),
             view_formats_supported,
             scene_hits: 0,
@@ -716,10 +726,20 @@ impl VelloPageRenderer {
         let key = (page_index, state.page_content_hash(page_index)?);
         if let Some(s) = self.scenes.get(&key) {
             self.scene_hits += 1;
+            if self.order.back() != Some(&key)
+                && let Some(pos) = self.order.iter().position(|k| *k == key)
+            {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
             return Some(s.clone());
         }
         self.scene_misses += 1;
-        let scene = Arc::new(build_scene(state, page_index)?);
+        let scene = Arc::new(build_scene_with_cache(
+            state,
+            page_index,
+            Some(&mut self.images),
+        )?);
         // Drop stale versions of the same page, then enforce the cap (oldest first).
         let scenes = &mut self.scenes;
         self.order.retain(|k| {

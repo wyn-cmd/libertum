@@ -9,9 +9,8 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
+use libertum_formats_common::xml::{XmlNode, parse as parse_xml};
 use libertum_model::Document;
-use quick_xml::Reader as XmlReader;
-use quick_xml::events::Event;
 
 use crate::HtmlError;
 use crate::dom::Dom;
@@ -109,57 +108,50 @@ pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Document, Vec<String>), HtmlEr
 fn package(opf: &str) -> (HashMap<String, (String, String)>, Vec<String>) {
     let mut manifest = HashMap::new();
     let mut spine = Vec::new();
-    let mut reader = XmlReader::from_str(opf);
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => {
-                let name = e.local_name();
-                let attr = |key: &str| {
-                    e.attributes()
-                        .flatten()
-                        .find_map(|a| (a.key.local_name().as_ref() == key).then(|| attr_value(&a)))
-                };
-                match name.as_ref() {
-                    "item" => {
-                        if let (Some(id), Some(href)) = (attr("id"), attr("href")) {
-                            manifest.insert(id, (href, attr("media-type").unwrap_or_default()));
-                        }
-                    }
-                    "itemref" => {
-                        if let Some(id) = attr("idref") {
-                            spine.push(id);
-                        }
-                    }
-                    _ => {}
+    let Ok(root) = parse_xml(opf, "package.opf") else {
+        return (manifest, spine);
+    };
+    fn walk(
+        node: &XmlNode,
+        manifest: &mut HashMap<String, (String, String)>,
+        spine: &mut Vec<String>,
+    ) {
+        match node.name.as_str() {
+            "item" => {
+                if let (Some(id), Some(href)) = (node.attr("id"), node.attr("href")) {
+                    manifest.insert(
+                        id.to_owned(),
+                        (
+                            href.to_owned(),
+                            node.attr("media-type").unwrap_or_default().to_owned(),
+                        ),
+                    );
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            "itemref" => {
+                if let Some(id) = node.attr("idref") {
+                    spine.push(id.to_owned());
+                }
+            }
             _ => {}
         }
+        for child in node.elements() {
+            walk(child, manifest, spine);
+        }
     }
+    walk(&root, &mut manifest, &mut spine);
     (manifest, spine)
 }
 
 fn first_attr(xml: &str, element: &str, key: &str) -> Option<String> {
-    let mut reader = XmlReader::from_str(xml);
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == element => {
-                return e
-                    .attributes()
-                    .flatten()
-                    .find_map(|a| (a.key.local_name().as_ref() == key).then(|| attr_value(&a)));
-            }
-            Ok(Event::Eof) | Err(_) => return None,
-            _ => {}
+    fn find<'a>(node: &'a XmlNode, element: &str, key: &str) -> Option<&'a str> {
+        if node.name == element {
+            return node.attr(key);
         }
+        node.elements().find_map(|c| find(c, element, key))
     }
-}
-
-fn attr_value(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-        .map(|v| v.into_owned())
-        .unwrap_or_else(|_| a.value.to_string())
+    let root = parse_xml(xml, element).ok()?;
+    find(&root, element, key).map(str::to_owned)
 }
 
 /// What is inside `<body>`, or the whole text when there is no body tag.

@@ -231,8 +231,11 @@ impl ImageCache {
         let rgba = if (width, height) == (decoded.width, decoded.height) {
             decoded.rgba.clone()
         } else {
-            let source =
-                image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba.clone())?;
+            let source = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+                decoded.width,
+                decoded.height,
+                decoded.rgba.as_slice(),
+            )?;
             image::imageops::resize(
                 &source,
                 width,

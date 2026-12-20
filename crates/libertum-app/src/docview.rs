@@ -102,9 +102,10 @@ const LITE_HANDLE_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// iced_wgpu uploads an image synchronously (in the frame that draws it) only when it is
 /// smaller than this (`MAX_SYNC_SIZE` in `iced_wgpu::image::cache`, 0.14).
 const SYNC_UPLOAD_BYTES: u32 = 2 * 1024 * 1024;
-/// Upper bound on strip height, device pixels (keeps re-rendering and GPU upload after a
-/// keystroke small: ~2 to 4 lines per strip instead of ~10 to 15).
-const MAX_BAND_ROWS: u32 = 64;
+/// Upper bound on strip height, device pixels. Kept at 256 (still well under `SYNC_UPLOAD_BYTES`
+/// so uploads stay synchronous) to cut per-page texture count, atlas churn, and per-frame
+/// `draw_image` calls by 4x during scrolling while keeping dirty-strip re-renders small.
+const MAX_BAND_ROWS: u32 = 256;
 /// `BandKey::page` of strips with nothing on them: identical on every page, so shared.
 const BLANK_BAND_PAGE: usize = usize::MAX;
 
@@ -706,6 +707,8 @@ pub struct PlayerSpot {
 /// LRU cache of strip image handles (PLAN §4.4 bitmap cache, per strip).
 pub struct HandleCache {
     map: HashMap<BandKey, Entry>,
+    /// Eviction order: `tick -> key`, oldest first, kept in exact sync with `map`.
+    order: std::collections::BTreeMap<u64, BandKey>,
     bytes: usize,
     cap: usize,
     tick: u64,
@@ -718,6 +721,7 @@ impl HandleCache {
     fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
+            order: std::collections::BTreeMap::new(),
             bytes: 0,
             cap,
             tick: 0,
@@ -737,11 +741,12 @@ impl HandleCache {
             .map(|(k, e)| (self.is_pinned(k), e.tick, *k))
             .collect();
         order.sort_unstable_by_key(|(pinned, tick, _)| (*pinned, *tick));
-        for (_, _, k) in order {
+        for (_, tick, k) in order {
             if self.bytes <= self.cap || self.map.len() <= 1 {
                 break;
             }
             if let Some(e) = self.map.remove(&k) {
+                self.order.remove(&tick);
                 self.bytes -= e.bytes;
             }
         }
@@ -750,6 +755,7 @@ impl HandleCache {
     /// Drops every strip (they were drawn the other way and will not be asked for again).
     fn clear(&mut self) {
         self.map.clear();
+        self.order.clear();
         self.bytes = 0;
     }
 
@@ -781,36 +787,46 @@ impl HandleCache {
     pub fn get(&mut self, key: &BandKey) -> Option<Handle> {
         self.tick += 1;
         let t = self.tick;
-        self.map.get_mut(key).map(|e| {
-            e.tick = t;
-            e.handle.clone()
-        })
+        let entry = self.map.get_mut(key)?;
+        self.order.remove(&entry.tick);
+        entry.tick = t;
+        self.order.insert(t, *key);
+        Some(entry.handle.clone())
     }
 
     fn insert(&mut self, key: BandKey, handle: Handle, bytes: usize) {
         self.tick += 1;
+        let t = self.tick;
         if let Some(old) = self.map.insert(
             key,
             Entry {
                 handle,
                 bytes,
-                tick: self.tick,
+                tick: t,
             },
         ) {
+            self.order.remove(&old.tick);
             self.bytes -= old.bytes;
         }
+        self.order.insert(t, key);
         self.bytes += bytes;
         let honour = self.bytes <= self.cap || self.pins_honoured();
-        while self.bytes > self.cap && self.map.len() > 1 {
-            let oldest = self
-                .map
-                .iter()
-                .filter(|(k, _)| **k != key && !(honour && self.is_pinned(k)))
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| *k);
-            let Some(k) = oldest else { break };
-            if let Some(e) = self.map.remove(&k) {
-                self.bytes -= e.bytes;
+        if self.bytes > self.cap && self.map.len() > 1 {
+            let mut skipped: Vec<(u64, BandKey)> = Vec::new();
+            while self.bytes > self.cap && self.map.len() > 1 {
+                let Some((old_tick, old_key)) = self.order.pop_first() else {
+                    break;
+                };
+                if old_key == key || (honour && self.is_pinned(&old_key)) {
+                    skipped.push((old_tick, old_key));
+                    continue;
+                }
+                if let Some(e) = self.map.remove(&old_key) {
+                    self.bytes -= e.bytes;
+                }
+            }
+            for (old_tick, old_key) in skipped {
+                self.order.insert(old_tick, old_key);
             }
         }
     }
@@ -822,11 +838,13 @@ impl HandleCache {
         let mut freed = 0;
         let honour = self.pins_honoured();
         let pinned = &self.pinned;
+        let order = &mut self.order;
         self.map.retain(|key, entry| {
             let keep = key.page == BLANK_BAND_PAGE
                 || (lo..=hi).contains(&key.page)
                 || (honour && pinned.contains(&(key.page, key.scale_bits)));
             if !keep {
+                order.remove(&entry.tick);
                 freed += entry.bytes;
             }
             keep
@@ -843,21 +861,37 @@ impl HandleCache {
     }
 }
 
-/// Strip plans per (page, scale bits): the current plan first, then the one it replaced
-/// (whose strips stand in while the current one renders).
+/// Strip plans grouped by page, with per-scale entries (usually 1–2 scales per page).
+/// Each scale holds its current plan first, then the one it replaced (whose strips stand in
+/// while the current one renders).
 #[derive(Default)]
-struct Plans(HashMap<(usize, u32), Vec<BandPlan>>);
+struct Plans(HashMap<usize, Vec<(u32, Vec<BandPlan>)>>);
 
 impl Plans {
-    fn current(&self, page: usize, scale: f32, page_hash: u64) -> Option<&BandPlan> {
+    fn get_scale(&self, page: usize, scale_bits: u32) -> Option<&[BandPlan]> {
         self.0
-            .get(&(page, scale.to_bits()))?
+            .get(&page)?
+            .iter()
+            .find(|(s, _)| *s == scale_bits)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    fn current(&self, page: usize, scale: f32, page_hash: u64) -> Option<&BandPlan> {
+        self.get_scale(page, scale.to_bits())?
             .first()
             .filter(|p| p.page_hash == page_hash)
     }
 
     fn set(&mut self, page: usize, scale: f32, plan: BandPlan) -> bool {
-        let slot = self.0.entry((page, scale.to_bits())).or_default();
+        let bits = scale.to_bits();
+        let scales = self.0.entry(page).or_default();
+        let slot = match scales.iter().position(|(s, _)| *s == bits) {
+            Some(idx) => &mut scales[idx].1,
+            None => {
+                scales.push((bits, Vec::new()));
+                &mut scales.last_mut().expect("just pushed").1
+            }
+        };
         if slot.first() == Some(&plan) {
             return false;
         }
@@ -869,12 +903,12 @@ impl Plans {
     /// Forgets the plans of pages outside `lo..=hi`, at every scale. Their strips stay in
     /// the handle cache and are reused if the worker plans the same content again.
     fn retain_pages(&mut self, lo: usize, hi: usize) {
-        self.0.retain(|(page, _), _| (lo..=hi).contains(page));
+        self.0.retain(|page, _| (lo..=hi).contains(page));
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.0.len()
+        self.0.values().map(Vec::len).sum()
     }
 }
 
@@ -1030,17 +1064,14 @@ impl PageSource {
                 .sum()
         };
         let same = plans
-            .0
-            .get(&(page, scale.to_bits()))
+            .get_scale(page, scale.to_bits())
             .and_then(|v| v.iter().find(|p| Some(*p) != current))
             .filter(|p| covered(&cache, p) >= SAME_SCALE_COVERAGE);
         let fallback = same.map(|p| (p, false)).or_else(|| {
+            let page_scales = plans.0.get(&page)?;
             // (coverage in percent, nearness, scale bits for a stable tie-break, plan)
             let mut best: Option<(i32, i32, u32, &BandPlan, bool)> = None;
-            for ((p, s), slot) in &plans.0 {
-                if *p != page {
-                    continue;
-                }
+            for (s, slot) in page_scales {
                 let other = *s != scale.to_bits();
                 let distance = if other {
                     let d = (f32::from_bits(*s) / scale).ln().abs();
@@ -1973,6 +2004,18 @@ impl DocView {
             // Set by an edit that re-paginated only up to a page it already had.
             let mut converged_to: Option<usize> = None;
             let mut min_stats_first: Option<usize> = None;
+            let mut track_rebuilt = |rebuilt_to: &mut Option<usize>,
+                                     stats: Option<libertum_layout::PaginationStats>,
+                                     has_notes: bool| {
+                *rebuilt_to = match (*rebuilt_to, stats) {
+                    (Some(to), Some(s)) if s.converged && !has_notes => {
+                        min_stats_first =
+                            Some(min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)));
+                        Some(to.max(s.first_page + s.pages_rebuilt))
+                    }
+                    _ => None,
+                };
+            };
             if change.structural {
                 // Drop blocks the document no longer has, from the back.
                 // When the tables change `set_tables` below drops every page, so re-paginating
@@ -1995,16 +2038,7 @@ impl DocView {
                         } else {
                             let had_notes = !layout.paragraphs()[i].notes.is_empty();
                             let stats = layout.remove_paragraph(i);
-                            rebuilt_to = match (rebuilt_to, stats) {
-                                (Some(to), Some(s)) if s.converged && !had_notes => {
-                                    min_stats_first = Some(
-                                        min_stats_first
-                                            .map_or(s.first_page, |m| m.min(s.first_page)),
-                                    );
-                                    Some(to.max(s.first_page + s.pages_rebuilt))
-                                }
-                                _ => None,
-                            };
+                            track_rebuilt(&mut rebuilt_to, stats, had_notes);
                         }
                     }
                 }
@@ -2032,28 +2066,12 @@ impl DocView {
                     }
                     if same {
                         let stats = layout.replace_paragraph(index, snapshot);
-                        rebuilt_to = match (rebuilt_to, stats) {
-                            (Some(to), Some(s)) if s.converged && !notes => {
-                                min_stats_first = Some(
-                                    min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)),
-                                );
-                                Some(to.max(s.first_page + s.pages_rebuilt))
-                            }
-                            _ => None,
-                        };
+                        track_rebuilt(&mut rebuilt_to, stats, notes);
                     } else if tables_changed {
                         layout.insert_paragraph_unpaginated(index, snapshot);
                     } else {
                         let s = layout.insert_paragraph(index, snapshot);
-                        rebuilt_to = match rebuilt_to {
-                            Some(to) if s.converged && !notes => {
-                                min_stats_first = Some(
-                                    min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)),
-                                );
-                                Some(to.max(s.first_page + s.pages_rebuilt))
-                            }
-                            _ => None,
-                        };
+                        track_rebuilt(&mut rebuilt_to, Some(s), notes);
                     }
                 }
                 // A table's structure may have changed (insert, delete, replace). Rebuilding
@@ -2097,15 +2115,7 @@ impl DocView {
                         let stats = perf::timed("sync.replace", || {
                             layout.replace_paragraph(index, snapshot)
                         });
-                        rebuilt_to = match (rebuilt_to, stats) {
-                            (Some(to), Some(s)) if s.converged && !notes => {
-                                min_stats_first = Some(
-                                    min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)),
-                                );
-                                Some(to.max(s.first_page + s.pages_rebuilt))
-                            }
-                            _ => None,
-                        };
+                        track_rebuilt(&mut rebuilt_to, stats, notes);
                     }
                 }
                 converged_to = rebuilt_to;
@@ -3046,28 +3056,48 @@ fn spawn_render_worker(
                 let lite = lite();
                 renderer.set_lite(lite);
                 let plan_changed;
+                let mut raw: Vec<(BandKey, u32, u32, Vec<u8>)> = Vec::new();
                 {
                     let st = layout.read().unwrap_or_else(|e| e.into_inner());
                     let Some(plan) = plan_bands_for(&st, page, scale, theme, lite) else {
                         continue;
                     };
                     plan_changed = lock(&plans).set(page, scale, plan.clone());
-                    for (i, key) in plan.keys.iter().enumerate() {
-                        if lock(&cache).contains(key) {
-                            continue;
+                    let missing: Vec<(usize, BandKey)> = {
+                        let c = lock(&cache);
+                        plan.keys
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, key)| !c.contains(key))
+                            .map(|(i, key)| (i, *key))
+                            .collect()
+                    };
+                    if !missing.is_empty() {
+                        let spans: Vec<(u32, u32)> =
+                            missing.iter().map(|&(i, _)| plan.span(i)).collect();
+                        let rendered_bands = renderer.render_bands(&st, page, scale, &spans);
+                        for (idx, pixmap) in rendered_bands {
+                            let (_, key) = missing[idx];
+                            let (w, h) = (pixmap.width(), pixmap.height());
+                            // Pages are opaque white with glyphs blended in, so tiny-skia's
+                            // premultiplied RGBA equals straight RGBA (alpha is 255 everywhere).
+                            raw.push((key, w, h, pixmap.take()));
                         }
-                        let (y0, rows) = plan.span(i);
-                        let Some(pixmap) = renderer.render_band(&st, page, scale, y0, rows) else {
-                            continue;
-                        };
-                        let (w, h) = (pixmap.width(), pixmap.height());
-                        // Pages are opaque white with glyphs blended in, so tiny-skia's
-                        // premultiplied RGBA equals straight RGBA (alpha is 255 everywhere).
-                        let mut pixels = pixmap.take();
-                        // The writer's page theme: a view-only recolouring, part of the key.
-                        crate::pagetheme::apply(theme, &mut pixels);
-                        let bytes = pixels.len();
-                        lock(&cache).insert(*key, Handle::from_rgba(w, h, pixels), bytes);
+                    }
+                }
+                if !raw.is_empty() {
+                    let prepared: Vec<(BandKey, Handle, usize)> = raw
+                        .into_iter()
+                        .map(|(key, w, h, mut pixels)| {
+                            // The writer's page theme: a view-only recolouring, part of the key.
+                            crate::pagetheme::apply(theme, &mut pixels);
+                            let bytes = pixels.len();
+                            (key, Handle::from_rgba(w, h, pixels), bytes)
+                        })
+                        .collect();
+                    let mut c = lock(&cache);
+                    for (key, handle, bytes) in prepared {
+                        c.insert(key, handle, bytes);
                         rendered += 1;
                     }
                 }

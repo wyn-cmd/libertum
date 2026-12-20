@@ -4,7 +4,9 @@ use std::borrow::Borrow;
 
 use iced::font::Weight;
 use iced::widget::overlay::menu;
-use iced::widget::{button, checkbox, column, container, pick_list, rule, space, text};
+use iced::widget::{
+    button, checkbox, column, container, mouse_area, opaque, pick_list, rule, space, stack, text,
+};
 use iced::{Border, Color, Element, Font, Length, Padding, Shadow, Vector};
 
 use crate::theme::Tokens;
@@ -34,11 +36,82 @@ pub fn flat(t: Tokens, status: button::Status) -> button::Style {
             t.text
         },
         border: Border {
-            radius: 6.0.into(),
+            radius: 7.0.into(),
             ..Border::default()
         },
         ..button::Style::default()
     }
+}
+
+/// Compact flat text button used in toolbars, dialogs, and inspectors.
+pub fn plain_button<'a, M: Clone + 'a>(
+    t: Tokens,
+    label: impl Into<String>,
+    padding: [u16; 2],
+    on_press: M,
+) -> Element<'a, M> {
+    button(text(label.into()).size(12))
+        .padding(padding)
+        .style(move |_, status| flat(t, status))
+        .on_press(on_press)
+        .into()
+}
+
+/// Centered modal card with a rounded shadow and a clickable backdrop that sends `on_close`.
+pub fn modal_card<'a, M: Clone + 'a>(
+    t: Tokens,
+    width: f32,
+    padding: f32,
+    dim_backdrop: bool,
+    content: Element<'a, M>,
+    on_close: M,
+) -> Element<'a, M> {
+    let card = container(content)
+        .padding(padding)
+        .width(Length::Fixed(width))
+        .style(move |_| container::Style {
+            background: Some(t.inspector.into()),
+            border: Border {
+                color: if dim_backdrop {
+                    t.divider
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if dim_backdrop { 1.0 } else { 0.0 },
+                radius: 12.0.into(),
+            },
+            shadow: Shadow {
+                color: t.shadow,
+                offset: Vector::new(0.0, 8.0),
+                blur_radius: 24.0,
+            },
+            ..container::Style::default()
+        });
+    let backdrop: Element<'a, M> = if dim_backdrop {
+        mouse_area(
+            container(space().width(Length::Fill).height(Length::Fill)).style(move |_| {
+                container::Style {
+                    background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.28).into()),
+                    ..container::Style::default()
+                }
+            }),
+        )
+        .on_press(on_close)
+        .into()
+    } else {
+        mouse_area(space().width(Length::Fill).height(Length::Fill))
+            .on_press(on_close)
+            .into()
+    };
+    stack![
+        backdrop,
+        container(opaque(card))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    ]
+    .into()
 }
 
 /// A popup button (Iced `pick_list`) styled like a Pages popup.
@@ -60,10 +133,10 @@ where
         .width(Length::Fill)
         .text_size(13)
         .padding(Padding {
-            top: 3.0,
-            bottom: 3.0,
-            left: 8.0,
-            right: 8.0,
+            top: 5.0,
+            bottom: 5.0,
+            left: 10.0,
+            right: 10.0,
         })
         .style(move |_, status| {
             let hovered = !matches!(status, pick_list::Status::Active);
@@ -75,7 +148,7 @@ where
                 border: Border {
                     color: t.control_border,
                     width: 1.0,
-                    radius: 5.0.into(),
+                    radius: 6.0.into(),
                 },
             }
         })
@@ -84,15 +157,15 @@ where
             border: Border {
                 color: t.menu_border,
                 width: 1.0,
-                radius: 6.0.into(),
+                radius: 8.0.into(),
             },
             text_color: t.text,
             selected_text_color: t.on_accent,
             selected_background: t.menu_hover.into(),
             shadow: Shadow {
                 color: t.shadow,
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 12.0,
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 16.0,
             },
         })
 }
@@ -171,11 +244,11 @@ pub fn section<'a, M: 'a>(
 ) -> Element<'a, M> {
     column![
         container(
-            column![text(title).size(13).font(bold()).color(t.text), body.into()].spacing(10)
+            column![text(title).size(13).font(bold()).color(t.text), body.into()].spacing(12)
         )
         .padding(Padding {
-            top: 12.0,
-            bottom: 14.0,
+            top: 16.0,
+            bottom: 18.0,
             left: PAD_X,
             right: PAD_X,
         })

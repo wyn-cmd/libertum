@@ -2,7 +2,7 @@
 //! live picture of the code, and a note on where AO3's text version works.
 
 use iced::widget::image::{FilterMethod, Handle};
-use iced::widget::{button, column, container, mouse_area, space, stack, text, text_input};
+use iced::widget::{button, column, container, space, text, text_input};
 use iced::{Element, Length, border};
 
 use libertum_model::BlockId;
@@ -200,28 +200,7 @@ impl App {
                 iced::widget::row![space::horizontal(), cancel, save].spacing(8),
             ]
             .spacing(14),
-        )
-        .padding(18)
-        .width(Length::Fixed(460.0))
-        .style(move |_| container::Style {
-            background: Some(t.inspector.into()),
-            border: border::rounded(12),
-            shadow: iced::Shadow {
-                color: t.shadow,
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
-            ..container::Style::default()
-        });
-        stack![
-            mouse_area(space().width(Length::Fill).height(Length::Fill))
-                .on_press(Message::QrCancel),
-            container(iced::widget::opaque(card))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        ]
-        .into()
+        );
+        controls::modal_card(t, 460.0, 18.0, false, card.into(), Message::QrCancel)
     }
 }

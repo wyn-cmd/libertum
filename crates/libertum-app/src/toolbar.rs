@@ -765,17 +765,10 @@ pub fn ao3_layer<'a>(state: &AppState, window_width: f32, t: Tokens) -> Element<
                     .width(Length::Fill)
                     .padding([5, 8])
                     .style(move |_, status| {
-                        let hot =
-                            matches!(status, button::Status::Hovered | button::Status::Pressed);
-                        button::Style {
-                            background: hot.then(|| t.menu_hover.into()),
-                            text_color: if hot { t.on_accent } else { t.text },
-                            border: Border {
-                                radius: 4.0.into(),
-                                ..Border::default()
-                            },
-                            ..button::Style::default()
-                        }
+                        menu_item_style(
+                            t,
+                            matches!(status, button::Status::Hovered | button::Status::Pressed),
+                        )
                     })
                     .on_press(Message::Ao3Chapter(index))
                     .into()
@@ -793,20 +786,7 @@ pub fn ao3_layer<'a>(state: &AppState, window_width: f32, t: Tokens) -> Element<
     )
     .padding(8)
     .width(Length::Fixed(AO3_WIDTH))
-    .style(move |_| container::Style {
-        background: Some(t.menu.into()),
-        border: Border {
-            color: t.menu_border,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        shadow: Shadow {
-            color: t.shadow,
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
-        ..container::Style::default()
-    });
+    .style(move |_| menu_card_style(t));
     container(card)
         .padding(Padding {
             top: HEIGHT - 4.0,
@@ -856,16 +836,10 @@ pub fn chapter_items_layer<'a>(
             .width(Length::Fill)
             .padding([5, 8])
             .style(move |_, status| {
-                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: hot.then(|| t.menu_hover.into()),
-                    text_color: if hot { t.on_accent } else { t.text },
-                    border: Border {
-                        radius: 4.0.into(),
-                        ..Border::default()
-                    },
-                    ..button::Style::default()
-                }
+                menu_item_style(
+                    t,
+                    matches!(status, button::Status::Hovered | button::Status::Pressed),
+                )
             })
             .on_press(Message::InsertBox(kind))
             .into()
@@ -874,20 +848,7 @@ pub fn chapter_items_layer<'a>(
     let card = container(column(rows).spacing(2).padding(2))
         .padding(4)
         .width(Length::Fixed(AO3_WIDTH))
-        .style(move |_| container::Style {
-            background: Some(t.menu.into()),
-            border: Border {
-                color: t.menu_border,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            shadow: Shadow {
-                color: t.shadow,
-                offset: Vector::new(0.0, 6.0),
-                blur_radius: 18.0,
-            },
-            ..container::Style::default()
-        });
+        .style(move |_| menu_card_style(t));
     container(card)
         .padding(Padding {
             top,
@@ -1101,36 +1062,17 @@ fn compact_panel<'a>(entries: Vec<(&'static str, Message)>, t: Tokens) -> Elemen
             .width(Length::Fixed(width))
             .padding([4, 12])
             .style(move |_, status| {
-                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: hot.then(|| t.menu_hover.into()),
-                    text_color: if hot { t.on_accent } else { t.text },
-                    border: Border {
-                        radius: 4.0.into(),
-                        ..Border::default()
-                    },
-                    ..button::Style::default()
-                }
+                menu_item_style(
+                    t,
+                    matches!(status, button::Status::Hovered | button::Status::Pressed),
+                )
             })
             .on_press(message)
             .into()
     });
     container(column(rows.collect::<Vec<Element<'a, Message>>>()))
         .padding(3)
-        .style(move |_| container::Style {
-            background: Some(t.menu.into()),
-            border: Border {
-                color: t.menu_border,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            shadow: Shadow {
-                color: t.shadow,
-                offset: Vector::new(0.0, 6.0),
-                blur_radius: 18.0,
-            },
-            ..container::Style::default()
-        })
+        .style(move |_| menu_card_style(t))
         .into()
 }
 
@@ -1185,15 +1127,7 @@ fn panel<'a>(entries: Vec<Entry>, t: Tokens) -> Element<'a, Message> {
                         let hot = open
                             || status == button::Status::Hovered
                             || status == button::Status::Pressed;
-                        button::Style {
-                            background: hot.then(|| t.menu_hover.into()),
-                            text_color: if hot { t.on_accent } else { t.text },
-                            border: Border {
-                                radius: 4.0.into(),
-                                ..Border::default()
-                            },
-                            ..button::Style::default()
-                        }
+                        menu_item_style(t, hot)
                     });
                 if let Some(message) = on_press {
                     b = b.on_press(message);
@@ -1215,21 +1149,37 @@ fn panel<'a>(entries: Vec<Entry>, t: Tokens) -> Element<'a, Message> {
     };
     container(list)
         .width(Length::Fixed(MENU_WIDTH))
-        .style(move |_| container::Style {
-            background: Some(t.menu.into()),
-            border: Border {
-                color: t.menu_border,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            shadow: Shadow {
-                color: t.shadow,
-                offset: Vector::new(0.0, 6.0),
-                blur_radius: 18.0,
-            },
-            ..container::Style::default()
-        })
+        .style(move |_| menu_card_style(t))
         .into()
+}
+
+fn menu_item_style(t: Tokens, hot: bool) -> button::Style {
+    button::Style {
+        background: hot.then(|| t.menu_hover.into()),
+        text_color: if hot { t.on_accent } else { t.text },
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+fn menu_card_style(t: Tokens) -> container::Style {
+    container::Style {
+        background: Some(t.menu.into()),
+        border: Border {
+            color: t.menu_border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        shadow: Shadow {
+            color: t.shadow,
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+        ..container::Style::default()
+    }
 }
 
 fn menu_row<'a>(

@@ -574,7 +574,7 @@ pub struct CanvasProps {
     /// selection so the match stands out exactly.
     pub find: Vec<SelectionRect>,
     /// Misspelling underline rectangles, page coordinates.
-    pub spell: Vec<SelectionRect>,
+    pub spell: Arc<[SelectionRect]>,
     /// The music players on the pages in view, drawn over the picture that stands for each.
     pub players: Vec<PlayerOverlay>,
     /// Compare mode: text added since the chapter was posted, page coordinates.
@@ -1714,7 +1714,7 @@ where
             }
 
             // Misspellings: a thin red underline at the bottom of each word's line boxes.
-            for s in &self.props.spell {
+            for s in self.props.spell.iter() {
                 if let Some(rect) = page_point_rect(
                     &m, viewport, bounds, sx, sy, s.page, s.x, s.y, s.width, s.height,
                 ) && rect.intersects(&bounds)
@@ -2106,7 +2106,7 @@ mod tests {
             caret_style: CaretStyle::default(),
             selection: Vec::new(),
             find: Vec::new(),
-            spell: Vec::new(),
+            spell: Arc::from([]),
             players: Vec::new(),
             compare_added: Vec::new(),
             compare_removed: Vec::new(),

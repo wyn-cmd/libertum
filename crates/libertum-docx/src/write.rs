@@ -307,28 +307,34 @@ pub(crate) fn ensure_content_type(package: &mut Package, part: &str, content_typ
 }
 
 /// Adds a relationship from `document.xml` to `target` (a part beside it) if there is none.
-pub(crate) fn ensure_relationship(package: &mut Package, target: &str, kind: &str) {
+fn append_relationships(package: &mut Package, xml: &str) {
     let name = "word/_rels/document.xml.rels";
     match package.text(name) {
         Some(text) => {
-            if !text.contains(&format!("Target=\"{target}\"")) {
-                let id = next_relationship_id(&text);
-                let insert = format!(
-                    "<Relationship Id=\"{id}\" Type=\"{REL_TYPE}/{kind}\" Target=\"{target}\"/></Relationships>"
-                );
-                package.set_text(name, text.replacen("</Relationships>", &insert, 1));
-            }
+            let insert = format!("{xml}</Relationships>");
+            package.set_text(name, text.replacen("</Relationships>", &insert, 1));
         }
-        None => {
-            package.set_text(
-                name,
-                format!(
-                    "{XML_DECL}<Relationships xmlns=\"{REL_NS}\">\
-                     <Relationship Id=\"rId1\" Type=\"{REL_TYPE}/{kind}\" Target=\"{target}\"/></Relationships>"
-                ),
-            );
-        }
+        None => package.set_text(
+            name,
+            format!("{XML_DECL}<Relationships xmlns=\"{REL_NS}\">{xml}</Relationships>"),
+        ),
     }
+}
+
+pub(crate) fn ensure_relationship(package: &mut Package, target: &str, kind: &str) {
+    let name = "word/_rels/document.xml.rels";
+    if let Some(text) = package.text(name)
+        && text.contains(&format!("Target=\"{target}\""))
+    {
+        return;
+    }
+    let id = package
+        .text(name)
+        .map_or_else(|| "rId1".to_owned(), |text| next_relationship_id(&text));
+    append_relationships(
+        package,
+        &format!("<Relationship Id=\"{id}\" Type=\"{REL_TYPE}/{kind}\" Target=\"{target}\"/>"),
+    );
 }
 
 /// A picture part to write, with the relationship id `document.xml` refers to it by.
@@ -396,19 +402,7 @@ fn add_media(package: &mut Package, media: &[MediaPart]) {
             "<Relationship Id=\"{}\" Type=\"{REL_TYPE}/image\" Target=\"{target}\"/>",
             part.rel_id
         );
-        let name = "word/_rels/document.xml.rels";
-        match package.text(name) {
-            Some(text) => {
-                let insert = format!("{relationship}</Relationships>");
-                package.set_text(name, text.replacen("</Relationships>", &insert, 1));
-            }
-            None => package.set_text(
-                name,
-                format!(
-                    "{XML_DECL}<Relationships xmlns=\"{REL_NS}\">{relationship}</Relationships>"
-                ),
-            ),
-        }
+        append_relationships(package, &relationship);
     }
 }
 
@@ -425,17 +419,7 @@ fn add_links(package: &mut Package, links: &[LinkPart]) {
             escape_attr(&link.url)
         ));
     }
-    let name = "word/_rels/document.xml.rels";
-    match package.text(name) {
-        Some(text) => {
-            let insert = format!("{relationships}</Relationships>");
-            package.set_text(name, text.replacen("</Relationships>", &insert, 1));
-        }
-        None => package.set_text(
-            name,
-            format!("{XML_DECL}<Relationships xmlns=\"{REL_NS}\">{relationships}</Relationships>"),
-        ),
-    }
+    append_relationships(package, &relationships);
 }
 
 /// Adds `<Default Extension=...>` to the content types if the package has none for it.

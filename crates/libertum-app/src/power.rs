@@ -121,7 +121,13 @@ mod imp {
     }
 
     pub fn on_battery() -> bool {
-        false
+        let Ok(out) = std::process::Command::new("pmset")
+            .args(["-g", "batt"])
+            .output()
+        else {
+            return false;
+        };
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Battery Power")
     }
 }
 

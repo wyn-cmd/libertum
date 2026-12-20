@@ -514,11 +514,7 @@ fn check_with_distance<'a>(
 fn section_pane<'a>(state: &'a AppState, t: Tokens) -> Element<'a, Message> {
     let d = &state.document;
     let plain = |label: &'static str, msg: DocumentMsg| -> Element<'a, Message> {
-        iced::widget::button(iced::widget::text(label).size(12))
-            .padding([4, 10])
-            .style(move |_, status| crate::widgets::controls::flat(t, status))
-            .on_press(Message::Document(msg))
-            .into()
+        crate::widgets::controls::plain_button(t, label, [4, 10], Message::Document(msg))
     };
     let start_row: Element<'a, Message> = column![
         labelled(

@@ -5,7 +5,7 @@
 //! `styles.xml`, `numbering.xml`, footnotes and endnotes) are replaced; image parts are only
 //! ever added.
 
-use std::io::{Cursor, Read, Write};
+use libertum_formats_common::package::ZipPackage;
 
 use crate::DocxError;
 
@@ -22,44 +22,24 @@ pub(crate) struct Relationship {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Package {
-    entries: Vec<(String, Vec<u8>)>,
-}
+pub(crate) struct Package(ZipPackage);
 
 impl Package {
     pub fn read(bytes: &[u8]) -> Result<Self, DocxError> {
-        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-        let names: Vec<String> = archive
-            .file_names()
-            .filter_map(|name| name.ok().map(|name| name.into_owned()))
-            .filter(|name| !name.ends_with('/'))
-            .collect();
-        let mut entries = Vec::with_capacity(names.len());
-        for name in names {
-            let mut file = archive.by_name(&name)?;
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
-            entries.push((name, buf));
-        }
-        Ok(Self { entries })
+        Ok(Self(ZipPackage::read(bytes)?))
     }
 
     pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.entries
-            .iter()
-            .find(|(entry, _)| entry == name)
-            .map(|(_, bytes)| bytes.as_slice())
+        self.0.get(name)
     }
 
     /// The UTF-8 text of a part, with a byte-order mark removed.
     pub fn text(&self, name: &str) -> Option<String> {
-        let bytes = self.get(name)?;
-        let text = String::from_utf8_lossy(bytes);
-        Some(text.trim_start_matches('\u{feff}').to_owned())
+        self.0.text(name)
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.get(name).is_some()
+        self.0.contains(name)
     }
 
     /// The part a relationship from `document.xml` of the given type points at, when that part
@@ -139,34 +119,20 @@ impl Package {
     }
 
     pub fn set(&mut self, name: &str, bytes: Vec<u8>) {
-        match self.entries.iter_mut().find(|(entry, _)| entry == name) {
-            Some(entry) => entry.1 = bytes,
-            None => self.entries.push((name.to_owned(), bytes)),
-        }
+        self.0.set(name, bytes);
     }
 
     /// Drops every entry whose name starts with `prefix`.
     pub fn remove_prefix(&mut self, prefix: &str) {
-        self.entries.retain(|(name, _)| !name.starts_with(prefix));
+        self.0.remove_prefix(prefix);
     }
 
     pub fn set_text(&mut self, name: &str, text: String) {
-        self.set(name, text.into_bytes());
+        self.0.set_text(name, text);
     }
 
     pub fn write(&self) -> Result<Vec<u8>, DocxError> {
-        let mut buffer = Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut buffer);
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            for (name, bytes) in &self.entries {
-                writer.start_file(name.as_str(), options)?;
-                writer.write_all(bytes)?;
-            }
-            writer.finish()?;
-        }
-        Ok(buffer.into_inner())
+        Ok(self.0.write(None)?)
     }
 }
 

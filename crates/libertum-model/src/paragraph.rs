@@ -272,17 +272,17 @@ impl Paragraph {
 
     /// Replaces the cross-references and returns the old list. Ranges are clamped to the
     /// text and snapped to character boundaries; empty and overlapping ones are dropped.
+    /// Replaces the cross-references and returns the old list. Ranges are clamped to the text and
+    /// snapped to character boundaries; empty and overlapping ones are dropped.
     pub fn set_cross_refs(&mut self, cross_refs: Vec<CrossRef>) -> Vec<CrossRef> {
-        let cross_refs = normalise_cross_refs(&self.text, cross_refs);
+        let cross_refs = normalise_ranged(&self.text, cross_refs);
         self.version += 1;
         std::mem::replace(&mut self.cross_refs, cross_refs)
     }
 
     /// The cross-reference whose text covers byte `offset`, if any.
     pub fn cross_ref_at(&self, offset: usize) -> Option<&CrossRef> {
-        self.cross_refs
-            .iter()
-            .find(|r| r.range.start <= offset && offset < r.range.end)
+        find_at(&self.cross_refs, offset)
     }
 
     /// Date and time fields in this paragraph, sorted by start.
@@ -293,16 +293,14 @@ impl Paragraph {
     /// Replaces the date fields and returns the old list. Ranges are clamped to the text and
     /// snapped to character boundaries; empty and overlapping ones are dropped.
     pub fn set_date_fields(&mut self, date_fields: Vec<DateTimeField>) -> Vec<DateTimeField> {
-        let date_fields = normalise_date_fields(&self.text, date_fields);
+        let date_fields = normalise_ranged(&self.text, date_fields);
         self.version += 1;
         std::mem::replace(&mut self.date_fields, date_fields)
     }
 
     /// The date field whose text covers byte `offset`, if any.
     pub fn date_field_at(&self, offset: usize) -> Option<&DateTimeField> {
-        self.date_fields
-            .iter()
-            .find(|f| f.range.start <= offset && offset < f.range.end)
+        find_at(&self.date_fields, offset)
     }
 
     /// Ruby in this paragraph, sorted by start.
@@ -313,16 +311,14 @@ impl Paragraph {
     /// Replaces the ruby and returns the old list. Ranges are clamped to the text and snapped
     /// to character boundaries; empty ranges, readings with no text and overlaps are dropped.
     pub fn set_ruby(&mut self, ruby: Vec<Ruby>) -> Vec<Ruby> {
-        let ruby = normalise_ruby(&self.text, ruby);
+        let ruby = normalise_ranged(&self.text, ruby);
         self.version += 1;
         std::mem::replace(&mut self.ruby, ruby)
     }
 
     /// The ruby whose base text covers byte `offset`, if any.
     pub fn ruby_at(&self, offset: usize) -> Option<&Ruby> {
-        self.ruby
-            .iter()
-            .find(|r| r.range.start <= offset && offset < r.range.end)
+        find_at(&self.ruby, offset)
     }
 
     /// Hyperlinks in this paragraph, sorted by start.
@@ -333,16 +329,14 @@ impl Paragraph {
     /// Replaces the links and returns the old list. Ranges are clamped to the text and snapped
     /// to character boundaries; empty ranges, links with no address and overlaps are dropped.
     pub fn set_links(&mut self, links: Vec<Link>) -> Vec<Link> {
-        let links = normalise_links(&self.text, links);
+        let links = merge_adjacent_links(normalise_ranged(&self.text, links));
         self.version += 1;
         std::mem::replace(&mut self.links, links)
     }
 
     /// The link whose text covers byte `offset`, if any.
     pub fn link_at(&self, offset: usize) -> Option<&Link> {
-        self.links
-            .iter()
-            .find(|l| l.range.start <= offset && offset < l.range.end)
+        find_at(&self.links, offset)
     }
 
     /// The first bookmark with `name` (Word names are case-insensitive).
@@ -465,19 +459,12 @@ impl Paragraph {
                 image.offset += n;
             }
         }
-        // A cross-reference grows only when text lands strictly inside it; text typed at
+        // A ranged annotation grows only when text lands strictly inside it; text typed at
         // either edge stays outside.
-        for r in &mut self.cross_refs {
-            if at <= r.range.start {
-                r.range.start += n;
-                r.range.end += n;
-            } else if at < r.range.end {
-                r.range.end += n;
-            }
-        }
-        grow_or_move_date_fields(&mut self.date_fields, at, n);
-        grow_or_move_ruby(&mut self.ruby, at, n);
-        grow_or_move_links(&mut self.links, at, n);
+        grow_or_move(&mut self.cross_refs, at, n);
+        grow_or_move(&mut self.date_fields, at, n);
+        grow_or_move(&mut self.ruby, at, n);
+        grow_or_move(&mut self.links, at, n);
         self.version += 1;
     }
 
@@ -1045,95 +1032,99 @@ pub(crate) fn normalise_runs(len: usize, mut runs: Vec<Run>) -> Vec<Run> {
     out
 }
 
-/// Puts cross-references in normal form: clamped to the text, on character boundaries,
-/// sorted, non-empty and non-overlapping (an overlapping one is dropped).
-/// Keeps date fields inside the text, sorted and non-overlapping.
-fn normalise_date_fields(text: &str, mut fields: Vec<DateTimeField>) -> Vec<DateTimeField> {
-    let len = text.len();
-    for f in &mut fields {
-        let start = floor_char_boundary(text, f.range.start.min(len));
-        let end = ceil_char_boundary(text, f.range.end.min(len).max(start));
-        f.range = start..end;
+/// A paragraph annotation anchored to a byte range in the paragraph text.
+trait RangedAnnotation {
+    fn range(&self) -> &Range<usize>;
+    fn range_mut(&mut self) -> &mut Range<usize>;
+    fn is_valid(&self) -> bool {
+        true
     }
-    fields.retain(|f| f.range.start < f.range.end);
-    fields.sort_by_key(|f| f.range.start);
-    let mut out: Vec<DateTimeField> = Vec::with_capacity(fields.len());
-    for f in fields {
-        if let Some(last) = out.last()
-            && f.range.start < last.range.end
+}
+
+impl RangedAnnotation for CrossRef {
+    fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+    fn range_mut(&mut self) -> &mut Range<usize> {
+        &mut self.range
+    }
+}
+
+impl RangedAnnotation for DateTimeField {
+    fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+    fn range_mut(&mut self) -> &mut Range<usize> {
+        &mut self.range
+    }
+}
+
+impl RangedAnnotation for Ruby {
+    fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+    fn range_mut(&mut self) -> &mut Range<usize> {
+        &mut self.range
+    }
+    fn is_valid(&self) -> bool {
+        !self.text.is_empty()
+    }
+}
+
+impl RangedAnnotation for Link {
+    fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+    fn range_mut(&mut self) -> &mut Range<usize> {
+        &mut self.range
+    }
+    fn is_valid(&self) -> bool {
+        !self.url.trim().is_empty()
+    }
+}
+
+/// Finds the first item whose byte range covers `offset`.
+fn find_at<T: RangedAnnotation>(items: &[T], offset: usize) -> Option<&T> {
+    items.iter().find(|item| {
+        let r = item.range();
+        r.start <= offset && offset < r.end
+    })
+}
+
+/// Puts ranged annotations in normal form: clamped to the text, snapped to character
+/// boundaries, filtered to non-empty valid items, sorted, and non-overlapping.
+fn normalise_ranged<T: RangedAnnotation>(text: &str, mut items: Vec<T>) -> Vec<T> {
+    let len = text.len();
+    for item in &mut items {
+        let r = item.range_mut();
+        let start = floor_char_boundary(text, r.start.min(len));
+        let end = ceil_char_boundary(text, r.end.min(len).max(start));
+        *r = start..end;
+    }
+    items.retain(|item| item.range().start < item.range().end && item.is_valid());
+    items.sort_by_key(|item| item.range().start);
+    let mut out: Vec<T> = Vec::with_capacity(items.len());
+    for item in items {
+        if out
+            .last()
+            .is_some_and(|last| item.range().start < last.range().end)
         {
             continue;
         }
-        out.push(f);
+        out.push(item);
     }
     out
 }
 
-/// Text typed inside a date field grows it; text at either edge stays outside, as with
-/// cross-references.
-fn grow_or_move_date_fields(fields: &mut [DateTimeField], at: usize, n: usize) {
-    for f in fields {
-        if at <= f.range.start {
-            f.range.start += n;
-            f.range.end += n;
-        } else if at < f.range.end {
-            f.range.end += n;
-        }
-    }
-}
-
-/// Keeps ruby inside the text, sorted and non-overlapping, with a reading each.
-fn normalise_ruby(text: &str, mut ruby: Vec<Ruby>) -> Vec<Ruby> {
-    let len = text.len();
-    for r in &mut ruby {
-        let start = floor_char_boundary(text, r.range.start.min(len));
-        let end = ceil_char_boundary(text, r.range.end.min(len).max(start));
-        r.range = start..end;
-    }
-    ruby.retain(|r| r.range.start < r.range.end && !r.text.is_empty());
-    ruby.sort_by_key(|r| r.range.start);
-    let mut out: Vec<Ruby> = Vec::with_capacity(ruby.len());
-    for r in ruby {
-        if let Some(last) = out.last()
-            && r.range.start < last.range.end
-        {
-            continue;
-        }
-        out.push(r);
-    }
-    out
-}
-
-/// Keeps links inside the text, sorted and non-overlapping, each with an address.
-fn normalise_links(text: &str, mut links: Vec<Link>) -> Vec<Link> {
-    let len = text.len();
-    for l in &mut links {
-        let start = floor_char_boundary(text, l.range.start.min(len));
-        let end = ceil_char_boundary(text, l.range.end.min(len).max(start));
-        l.range = start..end;
-    }
-    links.retain(|l| l.range.start < l.range.end && !l.url.trim().is_empty());
-    links.sort_by_key(|l| l.range.start);
-    let mut out: Vec<Link> = Vec::with_capacity(links.len());
-    for l in links {
-        if let Some(last) = out.last()
-            && l.range.start < last.range.end
-        {
-            continue;
-        }
-        out.push(l);
-    }
-    merge_adjacent_links(out)
-}
-
-/// Text typed inside a link grows it; text at either edge stays outside.
-fn grow_or_move_links(links: &mut [Link], at: usize, n: usize) {
-    for l in links {
-        if at <= l.range.start {
-            l.range.start += n;
-            l.range.end += n;
-        } else if at < l.range.end {
-            l.range.end += n;
+/// Text typed strictly inside a ranged annotation grows it; text at either edge stays outside.
+fn grow_or_move<T: RangedAnnotation>(items: &mut [T], at: usize, n: usize) {
+    for item in items {
+        let r = item.range_mut();
+        if at <= r.start {
+            r.start += n;
+            r.end += n;
+        } else if at < r.end {
+            r.end += n;
         }
     }
 }
@@ -1151,39 +1142,6 @@ fn merge_adjacent_links(links: Vec<Link>) -> Vec<Link> {
         } else {
             out.push(l);
         }
-    }
-    out
-}
-
-/// Text typed inside ruby's base grows it; text at either edge stays outside.
-fn grow_or_move_ruby(ruby: &mut [Ruby], at: usize, n: usize) {
-    for r in ruby {
-        if at <= r.range.start {
-            r.range.start += n;
-            r.range.end += n;
-        } else if at < r.range.end {
-            r.range.end += n;
-        }
-    }
-}
-
-fn normalise_cross_refs(text: &str, mut refs: Vec<CrossRef>) -> Vec<CrossRef> {
-    for r in &mut refs {
-        let start = floor_char_boundary(text, r.range.start);
-        let end = ceil_char_boundary(text, r.range.end.max(start));
-        r.range = start..end;
-    }
-    refs.retain(|r| r.range.start < r.range.end);
-    refs.sort_by_key(|r| r.range.start);
-    let mut out: Vec<CrossRef> = Vec::with_capacity(refs.len());
-    for r in refs {
-        if out
-            .last()
-            .is_some_and(|last| r.range.start < last.range.end)
-        {
-            continue;
-        }
-        out.push(r);
     }
     out
 }

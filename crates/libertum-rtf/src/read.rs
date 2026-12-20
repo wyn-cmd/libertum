@@ -15,9 +15,9 @@ use std::sync::Arc;
 use libertum_model::{
     Align, Block, BlockId, Bookmark, CharFormat, CrossRef, CrossRefKind, Document, HeaderFooter,
     HeadersFooters, HfKind, HfVariant, InlineImage, LineSpacing, ListItem, ListStyle,
-    MAX_LIST_LEVEL, MIN_TABLE_COLUMN_PT, Media, Note, NoteKind, Orientation, PaperSize, ParaFormat,
-    ParaProps, Paragraph, Run, Section, StyleId, TabStop, TabStopKind, Table, TableBorders,
-    TableCell, TableRow, TableStyle,
+    MAX_LIST_LEVEL, MIN_TABLE_COLUMN_PT, Media, Note, NoteKind, Orientation, ParaFormat, ParaProps,
+    Paragraph, Run, Section, StyleId, TabStop, TabStopKind, Table, TableBorders, TableCell,
+    TableRow, TableStyle,
 };
 
 use crate::encoding::TextDecoder;
@@ -2798,22 +2798,7 @@ impl<'a> Reader<'a> {
         } else {
             Orientation::Portrait
         };
-        let (long, short) = if width >= height {
-            (width, height)
-        } else {
-            (height, width)
-        };
-        let mut best = PaperSize::A4;
-        let mut best_delta = f32::MAX;
-        for paper in PaperSize::ALL {
-            let (pw, ph) = paper.points();
-            let (paper_long, paper_short) = if pw >= ph { (pw, ph) } else { (ph, pw) };
-            let delta = (paper_long - long).abs() + (paper_short - short).abs();
-            if delta < best_delta {
-                best_delta = delta;
-                best = paper;
-            }
-        }
+        let (best, best_delta) = libertum_formats_common::units::nearest_paper(width, height);
         if best_delta > 8.0 {
             self.warnings.push(format!(
                 "page size {width:.0}x{height:.0} pt is not a standard paper; using {best:?}"
@@ -3739,7 +3724,7 @@ mod tests {
         .expect("parse");
         let doc = rtf.document();
         assert_eq!(doc.sections.len(), 2);
-        assert_eq!(doc.sections[0].page.paper, PaperSize::A4);
+        assert_eq!(doc.sections[0].page.paper, libertum_model::PaperSize::A4);
         assert_eq!(doc.sections[0].columns, 2);
         assert!((doc.sections[0].column_gutter_pt - 36.0).abs() < 0.01);
         assert!((doc.sections[0].page.margins.left - 72.0).abs() < 0.01);

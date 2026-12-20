@@ -26,14 +26,14 @@ pub fn view<'a>(
     selected: TemplateId,
     selected_user: Option<usize>,
     user_templates: &'a [UserTemplate],
-    recents: &[std::path::PathBuf],
+    recents: &'a [std::path::PathBuf],
     t: Tokens,
 ) -> Element<'a, Message> {
     let titles = column![
-        text(s::HOME_TITLE).size(22).font(bold()).color(t.text),
-        text(s::HOME_SUBTITLE).size(13).color(t.text_secondary),
+        text(s::HOME_TITLE).size(26).font(bold()).color(t.text),
+        text(s::HOME_SUBTITLE).size(14).color(t.text_secondary),
     ]
-    .spacing(4);
+    .spacing(6);
     // The gear sits on the title's row, at the right edge of the same 48 px the title keeps
     // from the left (the gallery's padding), so the two margins match.
     let gear = button(crate::icons::icon(
@@ -46,38 +46,45 @@ pub fn view<'a>(
     .on_press(Message::OpenSettings);
     let header = row![titles, space().width(Length::Fill), gear].align_y(Center);
 
-    // Built-in and added templates sit side by side when there is room; a narrow window
-    // stacks them and the gallery scrolls.
+    // When recents exist on a wide window, templates sit on the left and recents fill the
+    // right side. Otherwise built-in and added templates sit side by side (or stack when narrow).
     let body = responsive(move |size| {
         let cards = builtin_cards(selected, selected_user, t);
         let yours = user_templates_section(selected_user, user_templates, t);
-        if size.width >= 1100.0 {
+        if !recents.is_empty() {
+            let recents_col = recent_list(recents, t);
+            if size.width >= 1100.0 {
+                let left = column![cards, yours].spacing(32);
+                row![left, space().width(Length::Fill), recents_col]
+                    .spacing(48)
+                    .into()
+            } else {
+                column![cards, yours, recents_col].spacing(28).into()
+            }
+        } else if size.width >= 1100.0 {
             row![cards, yours].spacing(48).into()
         } else {
             column![cards, yours].spacing(28).into()
         }
     });
 
-    let mut gallery = column![header, body]
-        .spacing(28)
-        .padding(Padding::from([40.0, 48.0]))
+    let gallery = column![header, body]
+        .spacing(32)
+        .padding(Padding::from([44.0, 56.0]))
         .width(Length::Fill);
-    if !recents.is_empty() {
-        gallery = gallery.push(recent_list(recents, t));
-    }
 
     let open = button(text(s::HOME_OPEN).size(13))
-        .padding(Padding::from([6.0, 16.0]))
+        .padding(Padding::from([8.0, 18.0]))
         .on_press(Message::OpenFile)
         .style(move |_, status| secondary_button(t, status));
 
     let stitch = button(text(s::HOME_STITCH).size(13))
-        .padding(Padding::from([6.0, 16.0]))
+        .padding(Padding::from([8.0, 18.0]))
         .on_press(Message::OpenStitch)
         .style(move |_, status| secondary_button(t, status));
 
     let library = button(text(s::HOME_LIBRARY).size(13))
-        .padding(Padding::from([6.0, 16.0]))
+        .padding(Padding::from([8.0, 18.0]))
         .on_press(Message::OpenLibrary)
         .style(move |_, status| secondary_button(t, status));
 
@@ -87,14 +94,14 @@ pub fn view<'a>(
 
     if selected_user.is_some() {
         let remove = button(text(s::HOME_REMOVE_TEMPLATE).size(13))
-            .padding(Padding::from([6.0, 16.0]))
+            .padding(Padding::from([8.0, 18.0]))
             .on_press(Message::RemoveSelectedTemplate)
             .style(move |_, status| secondary_button(t, status));
         footer_row = footer_row.push(remove);
     }
 
     let create = button(text(s::HOME_CREATE).size(13).font(bold()))
-        .padding(Padding::from([6.0, 20.0]))
+        .padding(Padding::from([8.0, 22.0]))
         .on_press(match selected_user {
             Some(index) => Message::CreateUserTemplate(index),
             None => Message::CreateDocument(selected),
@@ -103,7 +110,7 @@ pub fn view<'a>(
     footer_row = footer_row.push(create);
 
     let footer = container(footer_row)
-        .padding(Padding::from([12.0, 20.0]))
+        .padding(Padding::from([14.0, 24.0]))
         .style(move |_| container::background(t.chrome));
 
     container(column![
