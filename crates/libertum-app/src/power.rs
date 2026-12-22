@@ -34,19 +34,50 @@ pub fn background() {
 
 /// Whether the machine is currently running on battery power.
 ///
-/// Cached for a few seconds so callers on hot paths (keystrokes, opening documents) pay no
-/// repeated OS queries. Returns `false` on desktops, when plugged in, or when unknown.
+/// Cached so callers on hot paths (keystrokes, opening documents) pay no repeated OS queries.
+/// The first lookup runs synchronously so startup heuristics see the true state. Subsequent
+/// refreshes run on a background thread so a slow OS query (such as `pmset` on macOS) never
+/// stalls the UI thread. Returns `false` on desktops, when plugged in, or when unknown.
 pub fn on_battery() -> bool {
-    const TTL: std::time::Duration = std::time::Duration::from_secs(10);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, bool)>> =
-        std::sync::OnceLock::new();
-    let now = std::time::Instant::now();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((now, imp::on_battery())));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if now.saturating_duration_since(guard.0) >= TTL {
-        *guard = (now, imp::on_battery());
+    const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+    struct CacheState {
+        updated: std::time::Instant,
+        value: bool,
+        refreshing: bool,
     }
-    guard.1
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheState>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(CacheState {
+            updated: std::time::Instant::now(),
+            value: imp::on_battery(),
+            refreshing: false,
+        })
+    });
+    let now = std::time::Instant::now();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let value = guard.value;
+    if !guard.refreshing && now.saturating_duration_since(guard.updated) >= TTL {
+        guard.refreshing = true;
+        drop(guard);
+        let spawned = std::thread::Builder::new()
+            .name("libertum-power".into())
+            .spawn(move || {
+                lower_current_thread(Level::Background);
+                let fresh = imp::on_battery();
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.value = fresh;
+                guard.updated = std::time::Instant::now();
+                guard.refreshing = false;
+            });
+        if spawned.is_err() {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.value = imp::on_battery();
+            guard.updated = std::time::Instant::now();
+            guard.refreshing = false;
+            return guard.value;
+        }
+    }
+    value
 }
 
 /// The nice value for a level (Linux).

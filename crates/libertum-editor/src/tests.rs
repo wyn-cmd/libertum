@@ -259,6 +259,27 @@ fn delete_word_backward_and_forward() {
     ed.set_caret(pos(&ed, 0, 6), false);
     ed.delete_word_forward().unwrap();
     assert_eq!(text_at(&ed, 0), "hello world");
+
+    // After a space the word before it goes too; forward, the space after the word goes.
+    let mut ed = editor(&["one two  three", "next"]);
+    ed.set_caret(pos(&ed, 0, 9), false);
+    ed.delete_word_backward().unwrap();
+    assert_eq!(text_at(&ed, 0), "one three");
+    ed.move_doc_start(false);
+    ed.delete_word_forward().unwrap();
+    assert_eq!(text_at(&ed, 0), "three");
+    // At a paragraph's edges they join paragraphs, like the plain keys.
+    ed.set_caret(pos(&ed, 1, 0), false);
+    ed.delete_word_backward().unwrap();
+    assert_eq!(text_at(&ed, 0), "threenext");
+    // Only spaces before the caret, and an accented word: nothing is cut mid-letter.
+    let mut ed = editor(&["  café"]);
+    ed.set_caret(pos(&ed, 0, 2), false);
+    ed.delete_word_backward().unwrap();
+    assert_eq!(text_at(&ed, 0), "café");
+    ed.move_doc_end(false);
+    ed.delete_word_backward().unwrap();
+    assert_eq!(text_at(&ed, 0), "");
 }
 
 #[test]

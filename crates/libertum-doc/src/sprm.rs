@@ -23,13 +23,6 @@ impl Sprm<'_> {
         self.u16_() as i16
     }
 
-    pub fn u32_(&self) -> u32 {
-        match self.operand {
-            [a, b, c, d, ..] => u32::from_le_bytes([*a, *b, *c, *d]),
-            _ => 0,
-        }
-    }
-
     /// The kind of thing the modifier changes: 1 paragraph, 2 character, 3 picture, 4 section,
     /// 5 table.
     pub fn group(&self) -> u8 {

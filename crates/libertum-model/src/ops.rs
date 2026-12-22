@@ -125,6 +125,10 @@ pub enum Operation {
     SetPageNumbering {
         numbering: Option<crate::PageNumbering>,
     },
+    /// Replaces the words saved as accepted spelling in this document.
+    SetIgnoredWords {
+        words: std::collections::BTreeSet<String>,
+    },
     /// Replaces the document's default paragraph formatting (document-wide settings such as
     /// hyphenation).
     SetParaDefaults {
@@ -168,23 +172,11 @@ impl Operation {
             | Operation::RemoveSection { .. }
             | Operation::SetSection { .. }
             | Operation::SetPageNumbering { .. }
+            | Operation::SetIgnoredWords { .. }
             | Operation::SetStyle { .. }
             | Operation::SetParaDefaults { .. }
             | Operation::SetCharDefaults { .. } => BlockId(0),
         }
-    }
-
-    pub fn is_structural(&self) -> bool {
-        matches!(
-            self,
-            Operation::SplitBlock { .. }
-                | Operation::MergeBlocks { .. }
-                | Operation::InsertBlock { .. }
-                | Operation::RemoveBlock { .. }
-                | Operation::InsertTable { .. }
-                | Operation::RemoveTable { .. }
-                | Operation::ReplaceTable { .. }
-        )
     }
 
     pub fn validate(&self, _doc: &crate::Document) -> Result<(), ModelError> {

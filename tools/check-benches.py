@@ -7,8 +7,8 @@
 # every benchmark and reports the change in the mean.
 #
 # A regression must exceed both the percentage threshold and an absolute floor before it fails
-# the job: on a shared runner a few dozen microseconds of noise in a 300 us benchmark must not
-# fail a pull request.
+# the job, since on a shared runner a few dozen microseconds of noise in a 300 us benchmark
+# must not fail a pull request.
 #
 # Usage:
 #     tools/check-benches.py [target/criterion] [--base base] [--head head]

@@ -141,6 +141,7 @@ pub(crate) fn build(
             .first()
             .and_then(|section| section.language2.as_deref()),
     );
+    crate::headers::set_ignored_words(&mut package, document.ignored_words());
 
     if !package.contains("docProps/core.xml") {
         package.set_text("docProps/core.xml", core_properties());

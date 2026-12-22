@@ -1805,32 +1805,8 @@ impl<'a> Reader<'a> {
                 self.deff = param.unwrap_or(0);
                 return Ok(());
             }
-            "ansicpg" => {
-                let code_page = param.unwrap_or(1252).clamp(0, 65535) as u16;
-                if let Some(fallback) = self.decoder.set_codepage(code_page) {
-                    self.warnings.push(format!(
-                        "code page {code_page} is not known; CP{fallback} was used instead"
-                    ));
-                }
-                return Ok(());
-            }
-            "uc" => {
-                self.uc = param.unwrap_or(1).clamp(0, 32) as u32;
-                return Ok(());
-            }
-            "u" => {
-                self.flush_decoder_bytes();
-                let value = param.unwrap_or(0);
-                let unit = if value < 0 {
-                    (value + 65536) as u16
-                } else {
-                    value.min(65535) as u16
-                };
-                let text = self.decoder.push_unit(unit);
-                if !text.is_empty() {
-                    self.append_text(&text);
-                }
-                self.fallback = self.uc;
+            "u" | "uc" | "ansicpg" => {
+                self.handle_encoding_control(name, param);
                 return Ok(());
             }
             "par" => {
@@ -2160,6 +2136,36 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// The controls that say how text is encoded, the same in the body, furniture and notes.
+    /// `\u` (a UTF-16 unit), `\uc` (how many fallback characters follow one) and `\ansicpg`.
+    fn handle_encoding_control(&mut self, name: &str, param: Option<i32>) {
+        match name {
+            "u" => {
+                self.flush_decoder_bytes();
+                let value = param.unwrap_or(0);
+                let unit = if value < 0 {
+                    (value + 65536) as u16
+                } else {
+                    value.min(65535) as u16
+                };
+                let text = self.decoder.push_unit(unit);
+                if !text.is_empty() {
+                    self.append_text(&text);
+                }
+                self.fallback = self.uc;
+            }
+            "uc" => self.uc = param.unwrap_or(1).clamp(0, 32) as u32,
+            _ => {
+                let code_page = param.unwrap_or(1252).clamp(0, 65535) as u16;
+                if let Some(fallback) = self.decoder.set_codepage(code_page) {
+                    self.warnings.push(format!(
+                        "code page {code_page} is not known; CP{fallback} was used instead"
+                    ));
+                }
+            }
+        }
+    }
+
     /// A control word inside `\header`/`\footer`. Furniture is plain text, so character
     /// formatting is tracked only to keep `\u` and alignment right.
     fn handle_header_control(
@@ -2193,32 +2199,8 @@ impl<'a> Reader<'a> {
                 self.append_text(" ");
                 return Ok(());
             }
-            "u" => {
-                self.flush_decoder_bytes();
-                let value = param.unwrap_or(0);
-                let unit = if value < 0 {
-                    (value + 65536) as u16
-                } else {
-                    value.min(65535) as u16
-                };
-                let text = self.decoder.push_unit(unit);
-                if !text.is_empty() {
-                    self.append_text(&text);
-                }
-                self.fallback = self.uc;
-                return Ok(());
-            }
-            "ansicpg" => {
-                let code_page = param.unwrap_or(1252).clamp(0, 65535) as u16;
-                if let Some(fallback) = self.decoder.set_codepage(code_page) {
-                    self.warnings.push(format!(
-                        "code page {code_page} is not known; CP{fallback} was used instead"
-                    ));
-                }
-                return Ok(());
-            }
-            "uc" => {
-                self.uc = param.unwrap_or(1).clamp(0, 32) as u32;
+            "u" | "uc" | "ansicpg" => {
+                self.handle_encoding_control(name, param);
                 return Ok(());
             }
             "plain" => {
@@ -2297,32 +2279,8 @@ impl<'a> Reader<'a> {
                 self.append_text("\t");
                 return Ok(());
             }
-            "u" => {
-                self.flush_decoder_bytes();
-                let value = param.unwrap_or(0);
-                let unit = if value < 0 {
-                    (value + 65536) as u16
-                } else {
-                    value.min(65535) as u16
-                };
-                let text = self.decoder.push_unit(unit);
-                if !text.is_empty() {
-                    self.append_text(&text);
-                }
-                self.fallback = self.uc;
-                return Ok(());
-            }
-            "uc" => {
-                self.uc = param.unwrap_or(1).clamp(0, 32) as u32;
-                return Ok(());
-            }
-            "ansicpg" => {
-                let code_page = param.unwrap_or(1252).clamp(0, 65535) as u16;
-                if let Some(fallback) = self.decoder.set_codepage(code_page) {
-                    self.warnings.push(format!(
-                        "code page {code_page} is not known; CP{fallback} was used instead"
-                    ));
-                }
+            "u" | "uc" | "ansicpg" => {
+                self.handle_encoding_control(name, param);
                 return Ok(());
             }
             _ => {}

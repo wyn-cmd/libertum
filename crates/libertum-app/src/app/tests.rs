@@ -1,6 +1,7 @@
 //! Tests for the app's update loop, moved out of `app.rs` unchanged.
 
 use super::*;
+use crate::motion::{FLING_MIN_SPEED, SCROLL_GLIDE_RATE};
 use iced::keyboard;
 
 /// Test settings: centimetres, so paper, margins and stepper grids do not depend on the
@@ -2190,7 +2191,7 @@ fn editing_a_point_happens_in_a_popup_and_only_saves_on_save() {
     let mut app = checklist_app();
     let id = add_point(&mut app, "Mara hides the ledger");
     // The right-click menu closes when Edit is chosen, and the pop-up opens on the point.
-    note_cursor(iced::Point::new(900.0, 200.0));
+    iced_winit::pointer::set_position(900.0, 200.0);
     let _ = app.update(Message::ChecklistContext(id));
     assert!(app.context_menu.is_some());
     let _ = app.update(Message::ChecklistEditOpen(id));
@@ -2255,7 +2256,7 @@ fn right_clicking_a_point_offers_delete_where_the_pointer_is() {
     let keep = add_point(&mut app, "Mara hides the ledger");
     let drop = add_point(&mut app, "A dragon attacks the harbour");
 
-    note_cursor(iced::Point::new(1100.0, 300.0));
+    iced_winit::pointer::set_position(1100.0, 300.0);
     let _ = app.update(Message::ChecklistContext(drop));
     let menu = app.context_menu.as_ref().expect("a menu opens");
     assert_eq!(
@@ -3521,6 +3522,30 @@ fn choosing_a_spelling_action_closes_the_context_menu() {
         let _ = app.update(message);
         assert!(app.context_menu.is_none());
     }
+}
+
+#[test]
+fn ignoring_a_word_for_the_document_is_saved_and_reopened_with_it() {
+    let dir = synced_folder("doc-spelling");
+    let path = dir.join("story.lbtd");
+    let mut app = app();
+    let _ = app.update(Message::SpellIgnoreDocument("Lorecraft".to_owned()));
+    assert!(app.dirty, "saving a word for the document marks it unsaved");
+    assert!(
+        app.doc
+            .as_ref()
+            .expect("doc")
+            .document()
+            .ignored_words()
+            .contains("lorecraft")
+    );
+    let doc = app.doc.as_ref().expect("doc").document().clone();
+    FileContext::new(Format::Native, doc)
+        .save(&path)
+        .expect("save");
+    let (_, reopened, _) = FileContext::open(&path).expect("reopen");
+    assert!(reopened.ignored_words().contains("lorecraft"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A native document with `text` as its only paragraph, saved to `path`.
@@ -8466,4 +8491,105 @@ fn focus_mode_redraws_the_pages_and_ends_with_the_document() {
     app.go_home();
     assert!(!app.state.focus);
     assert!(!crate::docview::lite());
+}
+
+#[test]
+fn auto_is_held_to_60_on_battery_only_and_fixed_caps_never_are() {
+    let mut app = app();
+    iced_winit::frame_cap::set_display_millihertz(Some(120_000));
+    for _ in 0..4 {
+        app.auto_cap.window(60.0, Some(120.0));
+    }
+    app.settings.frame_cap = FrameCap::Auto;
+    app.on_battery = false;
+    assert_eq!(app.effective_cap(), Some(120), "plugged in");
+    app.on_battery = true;
+    assert_eq!(app.effective_cap(), Some(60), "on battery");
+    app.settings.frame_cap = FrameCap::Fps120;
+    assert_eq!(
+        app.effective_cap(),
+        Some(120),
+        "a fixed choice is respected"
+    );
+}
+
+#[test]
+fn spelling_waits_for_the_page_to_stop_moving() {
+    let mut app = scrolling_app();
+    app.scroll = (0.0, 0.0);
+    app.settings.spellcheck = true;
+    let _ = app.update(Message::Canvas(CanvasEvent::Wheel {
+        dx: 0.0,
+        dy: 500.0,
+        stepped: true,
+    }));
+    let before = app.spell_generation;
+    let _ = app.update(Message::SpellTick);
+    assert_eq!(app.spell_generation, before, "no check while gliding");
+    assert!(spell_check_pending(), "it is put off, not dropped");
+    app.scroll_pending = (0.0, 0.0);
+    let _ = app.update(Message::SpellTick);
+    assert_ne!(app.spell_generation, before, "checked at rest");
+}
+
+#[test]
+fn the_app_takes_over_where_the_canvas_scrolled_to() {
+    let mut app = scrolling_app();
+    app.scroll = (0.0, 0.0);
+    let _ = app.update(Message::Canvas(CanvasEvent::Wheel {
+        dx: 0.0,
+        dy: 400.0,
+        stepped: true,
+    }));
+    let max = app.metrics().max_scroll(app.viewport_physical());
+    let mut now = app.last_frame.expect("timed from the notch");
+    for _ in 0..5 {
+        now += Duration::from_millis(16);
+        app.live_scroll.frame(now, max);
+    }
+    let shown = app.live_scroll.scroll().expect("published");
+    assert!(shown.1 > 0.0);
+    let _ = app.update(Message::Canvas(CanvasEvent::Scrolled));
+    assert_eq!(app.scroll, shown);
+    assert_ne!(
+        app.scroll_pending,
+        (0.0, 0.0),
+        "the rest of the glide goes on"
+    );
+}
+
+#[test]
+fn a_modifier_with_backspace_or_delete_removes_a_word() {
+    use keyboard::key::Named;
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let mut app = app();
+    app.canvas_focused = true;
+    app.doc_mut().move_caret(|ed| ed.move_doc_start(false));
+    let before = first_text(&app);
+    let _ = app.update(Message::PasteTextPlain(Some("one two three ".into())));
+    let press = |app: &mut App, key: Named| {
+        let _ = app.update(key_press(keyboard::Key::Named(key), None, word));
+    };
+
+    press(&mut app, Named::Backspace);
+    assert_eq!(first_text(&app), format!("one two {before}"));
+    app.doc_mut().move_caret(|ed| ed.move_doc_start(false));
+    press(&mut app, Named::Delete);
+    assert_eq!(first_text(&app), format!("two {before}"));
+    let _ = app.undo();
+    assert_eq!(
+        first_text(&app),
+        format!("one two {before}"),
+        "one undo step"
+    );
+
+    // While another control has the keyboard the document is left alone.
+    app.canvas_focused = false;
+    press(&mut app, Named::Delete);
+    press(&mut app, Named::Backspace);
+    assert_eq!(first_text(&app), format!("one two {before}"));
 }

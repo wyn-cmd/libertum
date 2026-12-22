@@ -76,6 +76,7 @@ pub(crate) fn build(
             .first()
             .and_then(|section| section.language2.as_deref()),
     );
+    set_ignored_words(&mut package, document.ignored_words());
     if !package.contains("settings.xml") {
         package.set_text("settings.xml", settings_xml());
     }
@@ -205,25 +206,54 @@ fn media_type(name: &str) -> &'static str {
 /// The name of the user-defined property that holds a document's second language.
 pub(crate) const LANGUAGE2_PROPERTY: &str = "LibertumLanguage2";
 
-/// Writes (or, with `None`, removes) the second language as a user-defined property in
-/// `meta.xml`: ODF's three language slots are Western, Asian and Complex, which cannot hold
-/// two languages of one script.
-fn set_language2(package: &mut Package, tag: Option<&str>) {
+/// The name of the user-defined property that holds words saved as accepted spelling in this
+/// document.
+pub(crate) const IGNORED_WORDS_PROPERTY: &str = "LibertumIgnoredWords";
+
+/// Writes (or, with `None`, removes) a user-defined property in `meta.xml`.
+fn set_user_property(package: &mut Package, prop_name: &str, value: Option<&str>) {
     let Some(mut text) = package.text("meta.xml") else {
         return;
     };
-    let open = format!("<meta:user-defined meta:name=\"{LANGUAGE2_PROPERTY}\">");
+    let open = format!("<meta:user-defined meta:name=\"{prop_name}\">");
     if let Some(at) = text.find(&open)
         && let Some(end) = text[at..].find("</meta:user-defined>")
     {
         text.replace_range(at..at + end + "</meta:user-defined>".len(), "");
     }
-    if let Some(tag) = tag
+    if let Some(value) = value
         && let Some(close) = text.find("</office:meta>")
     {
-        text.insert_str(close, &format!("{open}{tag}</meta:user-defined>"));
+        text.insert_str(
+            close,
+            &format!(
+                "{open}{}</meta:user-defined>",
+                crate::xml::escape_text(value)
+            ),
+        );
     }
     package.set_text("meta.xml", text);
+}
+
+/// Writes (or, with `None`, removes) the second language as a user-defined property in
+/// `meta.xml`. ODF's three language slots are Western, Asian and Complex, which cannot hold
+/// two languages of one script.
+fn set_language2(package: &mut Package, tag: Option<&str>) {
+    set_user_property(package, LANGUAGE2_PROPERTY, tag);
+}
+
+/// Writes (or, when empty, removes) the document's accepted spelling list in `meta.xml`.
+fn set_ignored_words(package: &mut Package, words: &std::collections::BTreeSet<String>) {
+    if words.is_empty() {
+        set_user_property(package, IGNORED_WORDS_PROPERTY, None);
+    } else {
+        let joined: String = words
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        set_user_property(package, IGNORED_WORDS_PROPERTY, Some(&joined));
+    }
 }
 
 fn meta_xml() -> String {

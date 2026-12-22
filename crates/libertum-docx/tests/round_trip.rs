@@ -2513,3 +2513,24 @@ fn turning_page_numbers_on_for_a_word_document_keeps_its_footer_text() {
         Some("Head")
     );
 }
+
+#[test]
+fn ignored_words_survive_a_docx_round_trip() {
+    let mut document =
+        Document::from_paragraphs(vec![Paragraph::new(BlockId(1), "Kael'thas lorecraft")]);
+    document.set_ignored_words(
+        ["Kael'thas", "lorecraft", "привітт"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    let saved = Docx::new(document).to_bytes().expect("save");
+    let back = Docx::parse(&saved).expect("reopen");
+    let words: Vec<&str> = back
+        .document()
+        .ignored_words()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(words, ["kael'thas", "lorecraft", "привітт"]);
+}

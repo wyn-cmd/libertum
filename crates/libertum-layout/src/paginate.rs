@@ -691,17 +691,6 @@ impl LayoutState {
         .1
     }
 
-    /// Left edge of column `col` in `section`, points from the left margin.
-    pub fn column_left(&self, section: usize, col: usize) -> f32 {
-        let s = self.section(section);
-        let (n, width, gutter) = column_layout(
-            self.geometry_for_section(section).content_width(),
-            s.columns,
-            s.column_gutter_pt,
-        );
-        col.min(n.saturating_sub(1)) as f32 * (width + gutter)
-    }
-
     /// Paginates from the start until at least `min_pages` pages exist (or the document ends).
     /// Used for "first page visible" on open.
     pub fn paginate_until(&mut self, min_pages: usize) -> PaginationStats {
@@ -1985,6 +1974,55 @@ impl LayoutState {
         })
     }
 
+    /// Inline image decorations on page `page`, without computing hyphens, borders, page
+    /// numbers, headers or footers.
+    pub fn image_decorations(&self, page: usize) -> Vec<Decoration> {
+        let Some(pg) = self.pages.get(page) else {
+            return Vec::new();
+        };
+        let geo = pg.geometry;
+        let mut out = Vec::new();
+        self.push_image_decorations(pg, geo, &mut out);
+        out
+    }
+
+    fn push_image_decorations(
+        &self,
+        pg: &PageLayout,
+        geo: PageGeometry,
+        out: &mut Vec<Decoration>,
+    ) {
+        for s in &pg.slices {
+            if self
+                .paragraphs
+                .get(s.para)
+                .is_none_or(|p| p.images.is_empty())
+            {
+                continue;
+            }
+            let Some(pl) = self.paragraph_layout(s.para) else {
+                continue;
+            };
+            let Some(first) = pl.lines.get(s.line_start) else {
+                continue;
+            };
+            for image in pl
+                .images
+                .iter()
+                .filter(|image| s.line_start <= image.line && image.line < s.line_end)
+            {
+                out.push(Decoration::Image {
+                    media: image.media.clone(),
+                    x: geo.margins.left + s.x + pl.x_offset + image.x,
+                    y: geo.margins.top + s.y + (image.y - first.top),
+                    width: image.width,
+                    height: image.height,
+                    role: image.role,
+                });
+            }
+        }
+    }
+
     /// Page furniture for page `page`: its page number (if its section shows them) and the
     /// page numbers and dot leaders of any table-of-contents entries on it.
     pub fn page_decorations(&self, page: usize) -> Vec<Decoration> {
@@ -2042,35 +2080,7 @@ impl LayoutState {
             }
         }
         // Inline images, at the inline box layout gave them.
-        for s in &pg.slices {
-            if self
-                .paragraphs
-                .get(s.para)
-                .is_none_or(|p| p.images.is_empty())
-            {
-                continue;
-            }
-            let Some(pl) = self.paragraph_layout(s.para) else {
-                continue;
-            };
-            let Some(first) = pl.lines.get(s.line_start) else {
-                continue;
-            };
-            for image in pl
-                .images
-                .iter()
-                .filter(|image| s.line_start <= image.line && image.line < s.line_end)
-            {
-                out.push(Decoration::Image {
-                    media: image.media.clone(),
-                    x: geo.margins.left + s.x + pl.x_offset + image.x,
-                    y: geo.margins.top + s.y + (image.y - first.top),
-                    width: image.width,
-                    height: image.height,
-                    role: image.role,
-                });
-            }
-        }
+        self.push_image_decorations(pg, geo, &mut out);
         // Ruby: each reading over the start of its base, on the line the base is on. The
         // readings of an upright table cell are on the sheet, like its text.
         for s in &pg.slices {

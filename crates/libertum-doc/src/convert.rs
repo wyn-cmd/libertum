@@ -1026,20 +1026,6 @@ struct Boxed {
     x_pt: f32,
 }
 
-#[allow(dead_code)]
-fn text_boxes(raw: &Raw, from: usize) -> Vec<String> {
-    let to = (from + raw.counts.header_textboxes as usize).min(raw.text.len());
-    if from >= to {
-        return Vec::new();
-    }
-    String::from_utf16_lossy(&raw.text[from..to])
-        .split('\r')
-        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

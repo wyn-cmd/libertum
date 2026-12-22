@@ -381,19 +381,6 @@ impl Table {
         None
     }
 
-    /// X offset of a cell's left edge from the table's left edge, points.
-    pub fn cell_x_pt(&self, row: usize, cell: usize) -> Option<f32> {
-        let start = self.column_of(row, cell)?;
-        Some(self.widths_pt.iter().take(start).sum())
-    }
-
-    /// Width of a cell, points (its span's columns).
-    pub fn cell_width_pt(&self, row: usize, cell: usize) -> Option<f32> {
-        let start = self.column_of(row, cell)?;
-        let span = usize::from(self.rows.get(row)?.cells.get(cell)?.col_span.max(1));
-        Some(self.widths_pt.iter().skip(start).take(span).sum())
-    }
-
     pub fn word_count(&self) -> usize {
         self.rows.iter().map(TableRow::word_count).sum()
     }

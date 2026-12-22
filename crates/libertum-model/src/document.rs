@@ -1,6 +1,6 @@
 //! The document tree, its block list and its typed errors (PLAN §4.1).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -620,6 +620,9 @@ pub struct Document {
     /// imported or pre-0.1.1 file); the app always sets `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     page_numbering: Option<PageNumbering>,
+    /// Lowercased words the writer chose to ignore (keep) in this document.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    ignored_words: BTreeSet<String>,
     /// When the document was last saved, if it ever was.
     saved_at: SavedAt,
 }
@@ -642,11 +645,19 @@ impl<'de> serde::Deserialize<'de> for Document {
             #[serde(default)]
             page_numbering: Option<PageNumbering>,
             #[serde(default)]
+            ignored_words: BTreeSet<String>,
+            #[serde(default)]
             saved_at: SavedAt,
         }
         let parts = Parts::deserialize(deserializer)?;
         let mut doc = Document::from_parts(parts.body, parts.next_id, parts.sections, parts.styles);
         doc.page_numbering = parts.page_numbering.map(PageNumbering::clamped);
+        doc.ignored_words = parts
+            .ignored_words
+            .into_iter()
+            .map(|w| w.trim().to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
         doc.saved_at = parts.saved_at;
         Ok(doc)
     }
@@ -689,6 +700,7 @@ impl Document {
             sections: vec![Section::default()],
             styles: StyleSheet::default(),
             page_numbering: None,
+            ignored_words: BTreeSet::new(),
             saved_at: SavedAt::default(),
         };
         let id = doc.alloc_id();
@@ -718,6 +730,24 @@ impl Document {
     ) -> Option<PageNumbering> {
         let old = self.page_numbering;
         self.page_numbering = numbering.map(PageNumbering::clamped);
+        self.revision.0 = self.revision.0.wrapping_add(1);
+        old
+    }
+
+    /// Lowercased words saved as accepted spelling in this document.
+    pub fn ignored_words(&self) -> &BTreeSet<String> {
+        &self.ignored_words
+    }
+
+    /// Replaces the document's accepted spelling list (normalised to trimmed lowercase)
+    /// and returns the old one.
+    pub fn set_ignored_words(&mut self, words: BTreeSet<String>) -> BTreeSet<String> {
+        let normalised = words
+            .into_iter()
+            .map(|w| w.trim().to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let old = std::mem::replace(&mut self.ignored_words, normalised);
         self.revision.0 = self.revision.0.wrapping_add(1);
         old
     }
@@ -828,6 +858,7 @@ impl Document {
             sections,
             styles,
             page_numbering: None,
+            ignored_words: BTreeSet::new(),
             saved_at: SavedAt::default(),
         };
         doc.reindex();
@@ -906,6 +937,7 @@ impl Document {
             sections: vec![Section::default()],
             styles: StyleSheet::default(),
             page_numbering: None,
+            ignored_words: BTreeSet::new(),
             saved_at: SavedAt::default(),
         };
         doc.recount_words();
@@ -1507,6 +1539,10 @@ impl Document {
                 let old = self.set_page_numbering(numbering);
                 Ok(Operation::SetPageNumbering { numbering: old })
             }
+            Operation::SetIgnoredWords { words } => {
+                let old = self.set_ignored_words(words);
+                Ok(Operation::SetIgnoredWords { words: old })
+            }
             Operation::SetCrossRefs { block, cross_refs } => {
                 let old = self.paragraph_mut(block)?.set_cross_refs(cross_refs);
                 Ok(Operation::SetCrossRefs {
@@ -1718,6 +1754,8 @@ impl ChangeSet {
             Operation::SetLinks { block, .. } => set.touch(*block),
             // Page numbers are drawn on every page, so every page's hash changes.
             Operation::SetPageNumbering { .. } => set.sections = true,
+            // Spelling underlines live outside the layout cache.
+            Operation::SetIgnoredWords { .. } => {}
             Operation::AddSection { .. } | Operation::RemoveSection { .. } => set.sections = true,
             Operation::SetSection { .. } => set.sections = true,
             Operation::SetStyle { id, .. } => set.styles.push(*id),

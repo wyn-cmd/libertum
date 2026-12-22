@@ -551,27 +551,38 @@ pub(crate) fn plan(
 /// value of its own without Word reading it as anything else.
 const LANGUAGE2_VAR: &str = "LibertumLanguage2";
 
-/// The second language written by [`set_language2`], from `settings.xml`.
-pub(crate) fn read_language2(package: &Package) -> Option<String> {
+/// The document variable that holds words saved as accepted spelling in this document.
+const IGNORED_WORDS_VAR: &str = "LibertumIgnoredWords";
+
+/// Reads a single `<w:docVar>` value from `settings.xml` (decoding XML entities).
+fn read_doc_var(package: &Package, var_name: &str) -> Option<String> {
     let name = package
         .related_part("settings", "word/settings.xml")
         .unwrap_or_else(|| "word/settings.xml".to_owned());
     let text = package.text(&name)?;
-    let at = text.find(&format!("w:name=\"{LANGUAGE2_VAR}\""))?;
-    let rest = &text[at..];
-    let end = rest.find("/>")?;
-    let value = rest[..end].split("w:val=\"").nth(1)?.split('"').next()?;
-    libertum_model::language_tag(value)
+    let root = xml::parse(&text, &name).ok()?;
+    let vars = root.child("docVars")?;
+    for var in vars.children_named("docVar") {
+        if var.attr("name") == Some(var_name) {
+            return var.attr("val").map(str::to_owned);
+        }
+    }
+    None
 }
 
-/// Writes (or, with `None`, removes) the second language as a document variable in
-/// `settings.xml`, creating the part when there is none.
-pub(crate) fn set_language2(package: &mut Package, tag: Option<&str>) {
+/// Writes (or, with `None`, removes) a `<w:docVar>` entry in `settings.xml`, creating the
+/// part when there is none.
+fn set_doc_var(package: &mut Package, var_name: &str, value: Option<&str>) {
     const NAME: &str = "word/settings.xml";
     let name = package
         .related_part("settings", NAME)
         .unwrap_or_else(|| NAME.to_owned());
-    let var = tag.map(|tag| format!("<w:docVar w:name=\"{LANGUAGE2_VAR}\" w:val=\"{tag}\"/>"));
+    let var = value.map(|v| {
+        format!(
+            "<w:docVar w:name=\"{var_name}\" w:val=\"{}\"/>",
+            crate::xml::escape_attr(v)
+        )
+    });
     let Some(mut text) = package.text(&name) else {
         let Some(var) = var else {
             return;
@@ -587,7 +598,7 @@ pub(crate) fn set_language2(package: &mut Package, tag: Option<&str>) {
         return;
     };
     // The one an earlier save left goes first.
-    if let Some(at) = text.find(&format!("<w:docVar w:name=\"{LANGUAGE2_VAR}\""))
+    if let Some(at) = text.find(&format!("<w:docVar w:name=\"{var_name}\""))
         && let Some(end) = text[at..].find("/>")
     {
         text.replace_range(at..at + end + 2, "");
@@ -613,6 +624,44 @@ pub(crate) fn set_language2(package: &mut Package, tag: Option<&str>) {
         }
     }
     package.set_text(&name, text);
+}
+
+/// The second language written by [`set_language2`], from `settings.xml`.
+pub(crate) fn read_language2(package: &Package) -> Option<String> {
+    let value = read_doc_var(package, LANGUAGE2_VAR)?;
+    libertum_model::language_tag(&value)
+}
+
+/// Writes (or, with `None`, removes) the second language as a document variable in
+/// `settings.xml`, creating the part when there is none.
+pub(crate) fn set_language2(package: &mut Package, tag: Option<&str>) {
+    set_doc_var(package, LANGUAGE2_VAR, tag);
+}
+
+/// Reads the words saved as accepted spelling for this document from `settings.xml`.
+pub(crate) fn read_ignored_words(package: &Package) -> std::collections::BTreeSet<String> {
+    let Some(value) = read_doc_var(package, IGNORED_WORDS_VAR) else {
+        return std::collections::BTreeSet::new();
+    };
+    value
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Writes (or, when empty, removes) the document's accepted spelling list in `settings.xml`.
+pub(crate) fn set_ignored_words(package: &mut Package, words: &std::collections::BTreeSet<String>) {
+    if words.is_empty() {
+        set_doc_var(package, IGNORED_WORDS_VAR, None);
+    } else {
+        let joined: String = words
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        set_doc_var(package, IGNORED_WORDS_VAR, Some(&joined));
+    }
 }
 
 /// Puts `<w:evenAndOddHeaders/>` into `settings.xml`, creating the part when there is none.

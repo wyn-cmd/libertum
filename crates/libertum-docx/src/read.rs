@@ -92,6 +92,10 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Parsed, DocxError> {
     for section in &mut document.sections {
         section.language2 = language2.clone();
     }
+    let ignored_words = crate::headers::read_ignored_words(&package);
+    if !ignored_words.is_empty() {
+        document.set_ignored_words(ignored_words);
+    }
     // A watermark in the headers belongs to the whole document.
     if let Some(watermark) = crate::watermark::read(&package, &body.extras) {
         for section in &mut document.sections {

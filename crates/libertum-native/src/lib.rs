@@ -37,8 +37,6 @@ pub const MIMETYPE: &str = "application/vnd.libertum.document";
 pub const FORMAT: &str = "libertum-document";
 /// The container version this build writes and the newest it reads.
 pub const VERSION: u32 = 1;
-/// File extension, without the dot.
-pub const EXTENSION: &str = "lbtd";
 /// What the writer lists in the manifest: the features this build actually carries.
 pub const FEATURES: [&str; 10] = [
     "pageless",
