@@ -122,9 +122,6 @@ use std::path::Path;
 
 use libertum_model::{BlockId, Document, HfKind, HfVariant};
 
-/// The RTF version this writer emits in its `\rtf1` header (RTF 1.9.1, Word 2007 and later).
-pub const RTF_VERSION: u32 = 1;
-
 /// Errors from reading or writing RTF. Parsing never panics, and no I/O path unwraps.
 #[derive(Debug, thiserror::Error)]
 pub enum RtfError {

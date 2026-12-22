@@ -3,213 +3,354 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Libertum, a free desktop word processor</title>
-  <meta name="description" content="Libertum is a free, lightweight document editor built for writers and AO3 authors on Windows, macOS, and Linux.">
+  <title>Libertum, a quiet, fast desktop word processor</title>
+  <meta name="description" content="Libertum is a free, lightweight document editor built for writers &amp; AO3 authors on Windows, macOS, &amp; Linux.">
+  <meta name="color-scheme" content="light dark">
   <link rel="icon" href="assets/logo.ico" sizes="any">
   <link rel="icon" type="image/png" href="assets/logo.png">
   <link rel="apple-touch-icon" href="assets/logo.png">
-  <link rel="stylesheet" href="styles.css?v=5">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=JetBrains+Mono:wght@500;600&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=6">
   <script>
     (function () {
-      var saved = localStorage.getItem("libertum-theme");
-      if (saved === "light" || saved === "dark" || saved === "midnight") {
-        document.documentElement.dataset.theme = saved;
-      }
+      try {
+        var saved = localStorage.getItem("libertum-theme");
+        if (saved === "light" || saved === "dark" || saved === "midnight") {
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch (e) {}
     })();
   </script>
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
   <header class="topbar">
     <div class="wrap topbar-inner">
       <a href="#" class="wordmark">
-        <img src="assets/logo.png" alt="" class="wordmark-logo" width="30" height="30">
+        <img src="assets/logo.png" alt="" class="wordmark-logo" width="28" height="28">
         <span>Libertum</span>
       </a>
-      <nav class="nav">
-        <a href="#writing">Writing</a>
+
+      <nav class="nav" aria-label="Primary">
+        <a href="#tour">Tour</a>
+        <a href="#modes">Modes</a>
         <a href="#formats">Formats</a>
         <a href="#download">Download</a>
         <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener">GitHub</a>
-        <button type="button" id="site-theme-toggle" class="theme-toggle" aria-label="Switch between light, dark and midnight themes" title="Switch between light, dark and midnight themes">
-          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      </nav>
+
+      <div class="site-mode-switch" role="group" aria-label="Site theme: light, dark, or midnight">
+        <button type="button" class="mode-pill" data-site-theme="light" aria-pressed="false" title="Light theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2"></path>
-            <path d="M12 20v2"></path>
-            <path d="m4.93 4.93 1.41 1.41"></path>
-            <path d="m17.66 17.66 1.41 1.41"></path>
-            <path d="M2 12h2"></path>
-            <path d="M20 12h2"></path>
-            <path d="m6.34 17.66-1.41 1.41"></path>
-            <path d="m19.07 4.93-1.41 1.41"></path>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
           </svg>
-          <svg class="icon-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3l2.4 5.6L20 9.2l-4.2 3.9L17 19l-5-3-5 3 1.2-5.9L4 9.2l5.6-.6L12 3Z"></path>
-          </svg>
-          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <span>Light</span>
+        </button>
+        <button type="button" class="mode-pill" data-site-theme="dark" aria-pressed="false" title="Dark theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
           </svg>
+          <span>Dark</span>
         </button>
-      </nav>
+        <button type="button" class="mode-pill" data-site-theme="midnight" aria-pressed="false" title="Midnight theme with dark pages">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            <path d="M19 3v4M21 5h-4"></path>
+          </svg>
+          <span>Midnight</span>
+        </button>
+      </div>
     </div>
   </header>
 
-  <main>
-    <section class="intro">
+  <main id="main">
+    <section class="hero">
       <div class="wrap">
-        <div class="intro-grid">
-          <h1>A quiet, fast word processor for long drafts and books.</h1>
-          <div class="intro-side">
-            <p>Libertum is a free, lightweight document editor built for writers, including AO3 writers with dedicated chapter, tag, and beta reader tools. Your drafts stay on your machine, with no account, no subscription, and no telemetry.</p>
-            <div class="actions">
-              <a href="#download" class="btn-primary">Download <span data-release-version>0.9.2</span></a>
-              <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener" class="link-subtle">Source on GitHub</a>
+        <div class="hero-header">
+          <h1>A quiet, fast word processor for long drafts &amp; books.</h1>
+          <div class="hero-aside">
+            <p>Libertum is a free, lightweight document editor built for writers, including AO3 authors with dedicated chapter, tag, &amp; beta reader tools. Your drafts stay on your machine, with no account, no subscription, &amp; no telemetry.</p>
+            <div class="hero-actions">
+              <a href="#download" class="btn-primary">
+                <span>Download <span class="tabular" data-release-version>0.9.5</span></span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 5v14M5 12l7 7 7-7"></path>
+                </svg>
+              </a>
+              <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener" class="btn-quiet">Source on GitHub</a>
             </div>
           </div>
         </div>
 
-        <div class="showcase">
-          <div class="showcase-bar">
-            <span>Libertum <span data-release-version>0.9.2</span> running on Linux</span>
-            <div class="theme-switch" role="group" aria-label="Switch screenshot theme">
-              <button type="button" id="btn-light" class="active">Light</button>
-              <button type="button" id="btn-dark">Dark</button>
-              <button type="button" id="btn-midnight">Midnight</button>
+        <figure class="stage">
+          <div class="stage-bar">
+            <div class="stage-caption">
+              <span class="stage-dot" aria-hidden="true"></span>
+              <span>Libertum <span class="tabular" data-release-version>0.9.5</span> on Linux</span>
+            </div>
+            <div class="hero-shot-switch" role="group" aria-label="Switch preview screenshot theme">
+              <button type="button" id="btn-light" data-hero-mode="light" class="active" aria-pressed="true">Light</button>
+              <button type="button" id="btn-dark" data-hero-mode="dark" aria-pressed="false">Dark</button>
+              <button type="button" id="btn-midnight" data-hero-mode="midnight" aria-pressed="false">Midnight</button>
             </div>
           </div>
-          <div class="shot-frame" data-zoom>
-            <img id="hero-shot" src="assets/main-light.png" alt="Libertum editor window showing the story &quot;The Lantern Map&quot; with headings, emphasis, a bulleted list, a table, and the Format inspector sidebar.">
-            <span class="shot-hint">Click to enlarge</span>
-          </div>
-        </div>
+          <button type="button" class="shot-frame stage-frame" data-zoom aria-label="Enlarge Libertum editor screenshot">
+            <img id="hero-shot" src="assets/main-light.png" width="1800" height="1020" alt="Libertum editor window showing the story &quot;The Lantern Map&quot; with headings, emphasis, a bulleted list, a table, &amp; the Format inspector sidebar.">
+            <span class="shot-hint" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 3 21 3 21 9"></polyline>
+                <polyline points="9 21 3 21 3 15"></polyline>
+                <line x1="21" y1="3" x2="14" y2="10"></line>
+                <line x1="3" y1="21" x2="10" y2="14"></line>
+              </svg>
+              Enlarge
+            </span>
+          </button>
+        </figure>
       </div>
     </section>
 
-    <section id="writing" class="band">
-      <div class="wrap feature-row">
-        <div class="feature-copy">
-          <h2>Start from a template or open your own files</h2>
-          <p>Create a blank document, a double-spaced submission manuscript, or a book with a title page and table of contents. You can also save any ODT, DOCX, or Libertum file as a reusable template.</p>
-          <p>When you want fewer distractions, press Ctrl+Shift+F (or Shift+Cmd+F on macOS) to enter Focus Mode. It hides the full toolbar, sidebar, and thumbnails, switches to a pageless column, and lowers memory use until you exit.</p>
-        </div>
-        <div class="shot-frame" data-zoom>
-          <img src="assets/home-light.png" data-shot="home" alt="Libertum start screen showing Blank, Manuscript, and Book templates alongside Library, Stitch, Open, and Create buttons." loading="lazy">
-          <span class="shot-hint">Click to enlarge</span>
-        </div>
-      </div>
-    </section>
-
-    <section class="band">
-      <div class="wrap feature-row reverse">
-        <div class="feature-copy">
-          <h2>Preview chapters in the AO3 beta reader</h2>
-          <p>If you publish serial fiction, the built-in beta reader renders each chapter in AO3 styling so you can check spacing, headings, and tables before posting. Highlight or correct text directly from a selection.</p>
-          <p>Chapter Summary, Chapter Notes, and Chapter End Notes live in their own styled boxes and copy straight into the matching AO3 fields without counting toward your chapter word count.</p>
-        </div>
-        <div class="shot-frame" data-zoom>
-          <img src="assets/ao3-beta-light.png" data-shot="ao3-beta" alt="Libertum AO3 beta reader previewing a formatted chapter in browser styling." loading="lazy">
-          <span class="shot-hint">Click to enlarge</span>
-        </div>
-      </div>
-    </section>
-
-    <section class="band">
-      <div class="wrap feature-row">
-        <div class="feature-copy">
-          <h2>Story timeline, notes, and offline spellcheck</h2>
-          <p>Keep plot points, character notes, footnotes, and endnotes in the sidebar right beside your draft. The Story tab lets you place beats on a timeline, cross them off, and jump back to where they belong.</p>
-          <p>Offline spellchecking ships with bundled dictionaries and works without sending a single word over the network.</p>
-        </div>
-        <div class="shot-frame" data-zoom>
-          <img src="assets/timeline-light.png" data-shot="timeline" alt="Libertum editor with the Notes inspector open to the Story Timeline tab showing ordered story points across chapters." loading="lazy">
-          <span class="shot-hint">Click to enlarge</span>
-        </div>
-      </div>
-    </section>
-
-    <section class="band">
+    <section id="tour" class="section">
       <div class="wrap">
-        <div class="feature-copy compare-intro">
-          <h2>Midnight mode and dark pages</h2>
-          <p>Dark theme darkens the window around your writing but leaves the page white, as it will print. Turn on Dark under Page theme in Settings and the page itself goes dark for late-night drafting. Only the view changes, so your document keeps its own colours and so does every export.</p>
+        <div class="section-head">
+          <h2>Inside the editor</h2>
+          <p>Every view below is a real capture from Libertum &amp; updates with your selected Light, Dark, or Midnight theme.</p>
         </div>
-        <div class="compare-grid">
-          <figure>
-            <div class="shot-frame" data-zoom>
-              <img src="assets/main-dark.png" alt="Libertum in the dark theme with the page left white." loading="lazy">
-              <span class="shot-hint">Click to enlarge</span>
+
+        <div class="tour-shell">
+          <div class="tour-tabs" role="tablist" aria-label="Libertum workspace views">
+            <button type="button" class="tour-tab" role="tab" id="tab-timeline" aria-selected="true" aria-controls="panel-timeline" data-tour-tab="timeline">
+              <span class="tour-tab-title">Story timeline &amp; notes</span>
+              <span class="tour-tab-sub">Plot beats, characters, footnotes, &amp; offline spellcheck</span>
+            </button>
+            <button type="button" class="tour-tab" role="tab" id="tab-ao3" aria-selected="false" aria-controls="panel-ao3" data-tour-tab="ao3-beta" tabindex="-1">
+              <span class="tour-tab-title">AO3 beta reader</span>
+              <span class="tour-tab-sub">Browser styling with chapter summary &amp; notes</span>
+            </button>
+            <button type="button" class="tour-tab" role="tab" id="tab-home" aria-selected="false" aria-controls="panel-home" data-tour-tab="home" tabindex="-1">
+              <span class="tour-tab-title">Templates &amp; start</span>
+              <span class="tour-tab-sub">Blank, Manuscript, Book, or reusable custom files</span>
+            </button>
+          </div>
+
+          <div class="tour-stage">
+            <div id="panel-timeline" class="tour-panel active" role="tabpanel" aria-labelledby="tab-timeline">
+              <button type="button" class="shot-frame" data-zoom aria-label="Enlarge Libertum Story Timeline screenshot">
+                <img src="assets/timeline-light.png" data-shot="timeline" width="1800" height="1020" alt="Libertum editor with the Notes inspector open to the Story Timeline tab showing ordered story points across chapters." loading="lazy">
+                <span class="shot-hint" aria-hidden="true">Enlarge</span>
+              </button>
+              <div class="tour-detail">
+                <h3>Story timeline, notes, &amp; offline spellcheck</h3>
+                <p>Keep plot points, character notes, footnotes, &amp; endnotes in the sidebar right beside your draft. The Story tab lets you place beats on a timeline, cross them off, &amp; jump back to where they belong.</p>
+                <p class="tour-note">Offline spellchecking ships with bundled dictionaries &amp; works without sending a single word over the network.</p>
+              </div>
             </div>
-            <figcaption>Dark theme, page as the document has it</figcaption>
-          </figure>
-          <figure>
-            <div class="shot-frame" data-zoom>
-              <img src="assets/main-midnight.png" alt="Libertum in midnight mode, dark theme with the Dark page option on, so the page is dark too." loading="lazy">
-              <span class="shot-hint">Click to enlarge</span>
+
+            <div id="panel-ao3" class="tour-panel" role="tabpanel" aria-labelledby="tab-ao3" hidden>
+              <button type="button" class="shot-frame" data-zoom aria-label="Enlarge Libertum AO3 beta reader screenshot">
+                <img src="assets/ao3-beta-light.png" data-shot="ao3-beta" width="1800" height="1020" alt="Libertum AO3 beta reader previewing a formatted chapter in browser styling." loading="lazy">
+                <span class="shot-hint" aria-hidden="true">Enlarge</span>
+              </button>
+              <div class="tour-detail">
+                <h3>Preview chapters in the AO3 beta reader</h3>
+                <p>If you publish serial fiction, the built-in beta reader renders each chapter in AO3 styling so you can check spacing, headings, &amp; tables before posting. Highlight or correct text directly from a selection.</p>
+                <p class="tour-note">Chapter Summary, Chapter Notes, &amp; Chapter End Notes live in their own styled boxes &amp; copy straight into the matching AO3 fields without counting toward your chapter word count.</p>
+              </div>
             </div>
-            <figcaption>Midnight, dark theme with Dark pages on</figcaption>
-          </figure>
+
+            <div id="panel-home" class="tour-panel" role="tabpanel" aria-labelledby="tab-home" hidden>
+              <button type="button" class="shot-frame" data-zoom aria-label="Enlarge Libertum start screen screenshot">
+                <img src="assets/home-light.png" data-shot="home" width="1800" height="1020" alt="Libertum start screen showing Blank, Manuscript, &amp; Book templates alongside Library, Stitch, Open, &amp; Create buttons." loading="lazy">
+                <span class="shot-hint" aria-hidden="true">Enlarge</span>
+              </button>
+              <div class="tour-detail">
+                <h3>Start from a template or open your own files</h3>
+                <p>Create a blank document, a double-spaced submission manuscript, or a book with a title page &amp; table of contents. You can also save any ODT, DOCX, or Libertum file as a reusable template.</p>
+                <p class="tour-note">Press <kbd>Ctrl+Shift+F</kbd> (<kbd>Shift+Cmd+F</kbd> on macOS) to enter Focus Mode. It hides the full toolbar, sidebar, &amp; thumbnails, switches to a pageless column, &amp; lowers memory use until you exit.</p>
+              </div>
+            </div>
+          </div>
         </div>
+
+        <dl class="pillars">
+          <div class="pillar">
+            <dt>Local-first by design</dt>
+            <dd>Drafts stay on your drive with autosave, crash recovery, &amp; version history. No account, no subscription, &amp; no telemetry.</dd>
+          </div>
+          <div class="pillar">
+            <dt>Flexible page views</dt>
+            <dd>Switch between print pages, pageless scrolling, two-up booklet spreads, &amp; vertical text with ruby annotations.</dd>
+          </div>
+          <div class="pillar">
+            <dt>Focus Mode built in</dt>
+            <dd>Strip back toolbars, sidebars, &amp; thumbnails into a single column with <kbd>Ctrl+Shift+F</kbd> &amp; lower memory use while drafting.</dd>
+          </div>
+          <div class="pillar">
+            <dt>Rich book elements</dt>
+            <dd>Tables that split across pages with repeating headers, hyperlinks, text boxes, footnotes, endnotes, &amp; live-previewed QR codes.</dd>
+          </div>
+        </dl>
       </div>
     </section>
 
-    <section id="formats" class="band">
-      <div class="wrap two-col">
+    <section id="modes" class="section section-alt">
+      <div class="wrap">
+        <div class="modes-head">
+          <div>
+            <h2>Midnight mode &amp; dark pages</h2>
+            <p>Dark theme darkens the window around your writing but leaves the page white, as it will print. Turn on <strong>Dark</strong> under Page theme in Settings &amp; the page itself goes dark for late-night drafting. Only the view changes, so your document keeps its own colours &amp; so does every export.</p>
+          </div>
+          <div class="compare-actions">
+            <button type="button" class="compare-preset" data-compare-set="100">Show Dark</button>
+            <button type="button" class="compare-preset" data-compare-set="50">Split 50/50</button>
+            <button type="button" class="compare-preset" data-compare-set="0">Show Midnight</button>
+          </div>
+        </div>
+
+        <div class="compare" id="compare">
+          <img class="compare-img compare-base" src="assets/main-midnight.png" width="1800" height="1020" alt="Libertum in midnight mode, dark theme with the Dark page option on, so the page is dark too." loading="lazy">
+          <div class="compare-overlay" id="compare-overlay">
+            <img class="compare-img" src="assets/main-dark.png" width="1800" height="1020" alt="Libertum in the dark theme with the page left white." loading="lazy">
+          </div>
+          <div class="compare-divider" id="compare-divider" aria-hidden="true">
+            <span class="compare-knob">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="9 18 3 12 9 6"></polyline>
+                <polyline points="15 6 21 12 15 18"></polyline>
+              </svg>
+            </span>
+          </div>
+          <span class="compare-badge compare-badge-left" aria-hidden="true">Dark theme · white page</span>
+          <span class="compare-badge compare-badge-right" aria-hidden="true">Midnight · dark page on</span>
+          <input type="range" id="compare-range" class="compare-range" min="0" max="100" value="50" aria-label="Compare Dark theme with white page on the left &amp; Midnight mode with dark page on the right">
+        </div>
+        <p class="compare-hint">Drag the divider or use arrow keys to compare Dark theme with Midnight mode.</p>
+      </div>
+    </section>
+
+    <section id="formats" class="section">
+      <div class="wrap formats-grid">
         <div>
           <h2>File formats you already use</h2>
-          <p>Libertum opens and saves standard document formats without locking your drafts into a proprietary cloud service.</p>
+          <p class="section-lead">Libertum opens &amp; saves standard document formats without locking your drafts into a proprietary cloud service.</p>
           <ul class="format-list">
-            <li><span class="format-ext">.lbtd</span><span class="format-desc">Native Libertum format</span></li>
-            <li><span class="format-ext">.docx / .odt / .rtf</span><span class="format-desc">Open and save</span></li>
-            <li><span class="format-ext">.doc</span><span class="format-desc">Word 97-2003 import</span></li>
-            <li><span class="format-ext">.md / .html</span><span class="format-desc">Markdown and HTML</span></li>
-            <li><span class="format-ext">.pdf / .epub</span><span class="format-desc">Print and e-book export</span></li>
+            <li>
+              <span class="format-ext">.lbtd</span>
+              <span class="format-desc">Native Libertum format</span>
+            </li>
+            <li>
+              <span class="format-ext">.docx / .odt / .rtf</span>
+              <span class="format-desc">Open &amp; save</span>
+            </li>
+            <li>
+              <span class="format-ext">.doc</span>
+              <span class="format-desc">Word 97-2003 import</span>
+            </li>
+            <li>
+              <span class="format-ext">.md / .html</span>
+              <span class="format-desc">Markdown &amp; HTML</span>
+            </li>
+            <li>
+              <span class="format-ext">.pdf / .epub</span>
+              <span class="format-desc">Print &amp; e-book export</span>
+            </li>
           </ul>
         </div>
-        <div>
+
+        <div class="engine-copy">
           <h2>Built to stay fast on long books</h2>
-          <p>Pages are laid out and rasterised incrementally in Rust, so typing in a 500-page manuscript only rebuilds the paragraphs you touched.</p>
-          <p>Switch between print pages, pageless scrolling, two-up booklet spreads, and vertical text with ruby annotations. You can also insert tables, hyperlinks, text boxes, and live-previewed QR codes.</p>
-          <p>Libertum is free to use and open source, with the full code available on GitHub.</p>
+          <p>Pages are laid out &amp; rasterised incrementally in Rust, so typing in a 500-page manuscript only rebuilds the paragraphs you touched.</p>
+          <p>Switch between print pages, pageless scrolling, two-up booklet spreads, &amp; vertical text with ruby annotations. You can also insert tables, hyperlinks, text boxes, &amp; live-previewed QR codes.</p>
+          <p>Libertum is free to use &amp; open source, with the full code available on GitHub.</p>
+          <dl class="engine-facts">
+            <div>
+              <dt>Layout engine</dt>
+              <dd>Incremental Rust pagination</dd>
+            </div>
+            <div>
+              <dt>Spellcheck</dt>
+              <dd>Offline bundled dictionaries</dd>
+            </div>
+            <div>
+              <dt>Platforms</dt>
+              <dd>Windows, macOS, Linux</dd>
+            </div>
+            <div>
+              <dt>Price</dt>
+              <dd>Free &amp; open source</dd>
+            </div>
+          </dl>
         </div>
       </div>
     </section>
 
-    <section id="download" class="band">
+    <section id="download" class="section section-alt">
       <div class="wrap">
         <div class="download-head">
-          <h2>Download Libertum <span data-release-version>0.9.2</span></h2>
-          <p>Click a card or pick a package format below to download directly from GitHub Releases. Checksums are in <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener" class="link-subtle">SHA256SUMS</a>.</p>
+          <h2>Download Libertum <span class="tabular" data-release-version>0.9.5</span></h2>
+          <p>Pick a platform or package format below to download directly from GitHub Releases. Checksums are published in <a href="https://github.com/wyn-cmd/libertum/releases/latest" target="_blank" rel="noopener" class="inline-link">SHA256SUMS</a>.</p>
         </div>
+
         <div class="platforms">
-          <a class="platform platform-link" data-asset="Libertum-Setup.exe" href="https://github.com/wyn-cmd/libertum/releases/latest/download/Libertum-Setup.exe">
-            <div>
-              <h3>Windows</h3>
-              <p>64-bit installer (Libertum-Setup.exe) for Windows 10 and 11.</p>
+          <a class="platform platform-link" data-os="windows" data-asset="Libertum-Setup.exe" href="https://github.com/wyn-cmd/libertum/releases/latest/download/Libertum-Setup.exe">
+            <div class="platform-top">
+              <div class="platform-title">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M3 5.5 10.5 4.4v7.1H3V5.5Zm8.5-1.25L21 2.9v8.6h-9.5V4.25ZM3 12.5h7.5v7.1L3 18.5v-6Zm8.5 0H21v8.6l-9.5-1.35V12.5Z"></path>
+                </svg>
+                <h3>Windows</h3>
+              </div>
+              <p>64-bit installer (<code>Libertum-Setup.exe</code>) for Windows 10 &amp; 11.</p>
             </div>
-            <span class="platform-cta">Download .exe <span class="arrow" aria-hidden="true">-&gt;</span></span>
+            <span class="platform-cta">
+              Download .exe
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14M13 5l7 7-7 7"></path>
+              </svg>
+            </span>
           </a>
-          <div class="platform platform-clickable" data-default-download="macos-arm64.dmg">
-            <div>
-              <h3>macOS</h3>
-              <p>DMG bundles for Apple Silicon and Intel Macs.</p>
+
+          <div class="platform platform-clickable" data-os="macos" data-default-download="macos-arm64.dmg">
+            <div class="platform-top">
+              <div class="platform-title">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="12" rx="2"></rect>
+                  <path d="M2 20h20"></path>
+                </svg>
+                <h3>macOS</h3>
+              </div>
+              <p>DMG bundles for Apple Silicon &amp; Intel Macs.</p>
             </div>
             <div class="pkg-links">
-              <a class="pkg-btn primary" data-asset-match="macos-arm64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.2/Libertum-0.9.2-macos-arm64.dmg">Apple Silicon (.dmg)</a>
-              <a class="pkg-btn" data-asset-match="macos-x64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.2/Libertum-0.9.2-macos-x64.dmg">Intel (.dmg)</a>
+              <a class="pkg-btn primary" data-asset-match="macos-arm64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.5/Libertum-0.9.5-macos-arm64.dmg">Apple Silicon (.dmg)</a>
+              <a class="pkg-btn" data-asset-match="macos-x64.dmg" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.5/Libertum-0.9.5-macos-x64.dmg">Intel (.dmg)</a>
             </div>
           </div>
-          <div class="platform platform-clickable" data-default-download=".AppImage">
-            <div>
-              <h3>Linux</h3>
-              <p>Packages in AppImage, deb, and rpm formats for x86_64.</p>
+
+          <div class="platform platform-clickable" data-os="linux" data-default-download=".AppImage">
+            <div class="platform-top">
+              <div class="platform-title">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="4 17 10 11 4 5"></polyline>
+                  <line x1="12" y1="19" x2="20" y2="19"></line>
+                </svg>
+                <h3>Linux</h3>
+              </div>
+              <p>Packages in AppImage, deb, &amp; rpm formats for x86_64.</p>
             </div>
             <div class="pkg-links">
-              <a class="pkg-btn primary" data-asset-match=".AppImage" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.2/Libertum-0.9.2-x86_64.AppImage">.AppImage</a>
-              <a class="pkg-btn" data-asset-match="_amd64.deb" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.2/libertum_0.9.2_amd64.deb">.deb</a>
-              <a class="pkg-btn" data-asset-match=".x86_64.rpm" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.2/libertum-0.9.2-1.x86_64.rpm">.rpm</a>
+              <a class="pkg-btn primary" data-asset-match=".AppImage" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.5/Libertum-0.9.5-x86_64.AppImage">.AppImage</a>
+              <a class="pkg-btn" data-asset-match="_amd64.deb" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.5/libertum_0.9.5_amd64.deb">.deb</a>
+              <a class="pkg-btn" data-asset-match=".x86_64.rpm" href="https://github.com/wyn-cmd/libertum/releases/download/v0.9.5/libertum-0.9.5-1.x86_64.rpm">.rpm</a>
             </div>
           </div>
         </div>
-        <p class="fine-print">Release builds are currently unsigned. Windows SmartScreen may warn on first run, and on macOS you can right-click the app and choose Open.</p>
+
+        <p class="fine-print">Release builds are currently unsigned. Windows SmartScreen may warn on first run, &amp; on macOS you can right-click the app &amp; choose Open.</p>
       </div>
     </section>
   </main>
@@ -218,129 +359,26 @@
     <div class="wrap footer-inner">
       <span class="footer-brand">
         <img src="assets/logo.png" alt="" class="footer-logo" width="20" height="20">
-        <span>Libertum, a free lightweight document editor for writers</span>
+        <span>Libertum, a free, lightweight document editor for writers</span>
       </span>
-      <div class="footer-links">
+      <nav class="footer-links" aria-label="Project links">
         <a href="https://github.com/wyn-cmd/libertum" target="_blank" rel="noopener">Source</a>
         <a href="https://github.com/wyn-cmd/libertum/releases" target="_blank" rel="noopener">Releases</a>
         <a href="https://github.com/wyn-cmd/libertum/issues" target="_blank" rel="noopener">Issues</a>
-      </div>
+      </nav>
     </div>
   </footer>
 
-  <div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Enlarged screenshot preview" aria-hidden="true">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close enlarged view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="18" y1="6" x2="6" y2="18"></line>
+        <line x1="6" y1="6" x2="18" y2="18"></line>
+      </svg>
+    </button>
     <img id="lightbox-img" src="" alt="">
   </div>
 
-  <script>
-    const heroShot = document.getElementById("hero-shot");
-    const MODES = ["light", "dark", "midnight"];
-    const heroButtons = {
-      light: document.getElementById("btn-light"),
-      dark: document.getElementById("btn-dark"),
-      midnight: document.getElementById("btn-midnight"),
-    };
-
-    // The hero screenshot, with its own Light / Dark / Midnight switch.
-    function setHeroShot(mode) {
-      const src = "assets/main-" + mode + ".png";
-      MODES.forEach((m) => heroButtons[m].classList.toggle("active", m === mode));
-      if (heroShot.getAttribute("src") === src) return;
-      heroShot.classList.add("fading");
-      setTimeout(() => {
-        heroShot.src = src;
-        heroShot.classList.remove("fading");
-      }, 130);
-    }
-
-    // Every other screenshot has a real capture per mode in assets/<name>-light|dark|midnight.png.
-    function setPageShots(mode) {
-      document.querySelectorAll("img[data-shot]").forEach((img) => {
-        img.src = "assets/" + img.dataset.shot + "-" + mode + ".png";
-      });
-    }
-
-    function currentMode() {
-      const explicit = document.documentElement.dataset.theme;
-      if (MODES.includes(explicit)) return explicit;
-      return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    }
-
-    Object.entries(heroButtons).forEach(([mode, button]) => {
-      button.addEventListener("click", () => setHeroShot(mode));
-    });
-
-    const initial = currentMode();
-    if (initial !== "light") {
-      heroShot.src = "assets/main-" + initial + ".png";
-      MODES.forEach((m) => heroButtons[m].classList.toggle("active", m === initial));
-    }
-    setPageShots(initial);
-
-    // One click moves light -> dark -> midnight -> light.
-    document.getElementById("site-theme-toggle").addEventListener("click", () => {
-      const next = MODES[(MODES.indexOf(currentMode()) + 1) % MODES.length];
-      document.documentElement.dataset.theme = next;
-      localStorage.setItem("libertum-theme", next);
-      setPageShots(next);
-      setHeroShot(next);
-    });
-
-    const lightbox = document.getElementById("lightbox");
-    const lightboxImg = document.getElementById("lightbox-img");
-
-    document.querySelectorAll("[data-zoom]").forEach((frame) => {
-      frame.addEventListener("click", () => {
-        const img = frame.querySelector("img");
-        if (!img) return;
-        lightboxImg.src = img.src;
-        lightboxImg.alt = img.alt;
-        lightbox.classList.add("open");
-        lightbox.setAttribute("aria-hidden", "false");
-      });
-    });
-
-    function closeLightbox() {
-      lightbox.classList.remove("open");
-      lightbox.setAttribute("aria-hidden", "true");
-    }
-
-    lightbox.addEventListener("click", closeLightbox);
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeLightbox();
-    });
-
-    // Make multi-package download cards clickable anywhere on the card
-    document.querySelectorAll(".platform-clickable").forEach((card) => {
-      card.addEventListener("click", (e) => {
-        if (e.target.closest("a")) return;
-        const primary = card.querySelector(".pkg-btn.primary");
-        if (primary && primary.href) {
-          window.location.href = primary.href;
-        }
-      });
-    });
-
-    // Keep direct download links synced to the latest GitHub release assets
-    fetch("https://api.github.com/repos/wyn-cmd/libertum/releases/latest")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((rel) => {
-        if (!rel || !Array.isArray(rel.assets) || rel.assets.length === 0) return;
-        const ver = (rel.tag_name || "").replace(/^v/, "");
-        if (ver) {
-          document.querySelectorAll("[data-release-version]").forEach((el) => {
-            el.textContent = ver;
-          });
-        }
-        document.querySelectorAll("[data-asset-match]").forEach((link) => {
-          const suffix = link.getAttribute("data-asset-match");
-          const found = rel.assets.find((a) => a.name && a.name.endsWith(suffix));
-          if (found && found.browser_download_url) {
-            link.href = found.browser_download_url;
-          }
-        });
-      })
-      .catch(() => {});
-  </script>
+  <script src="app.js?v=6" defer></script>
 </body>
 </html>

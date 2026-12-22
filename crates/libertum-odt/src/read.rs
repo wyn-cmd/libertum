@@ -67,17 +67,40 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Parsed, OdtError> {
         sections
     };
     let language2 = package.text("meta.xml").and_then(|meta| {
-        let open = format!(
-            "<meta:user-defined meta:name=\"{}\">",
-            crate::write::LANGUAGE2_PROPERTY
-        );
-        let at = meta.find(&open)? + open.len();
-        let end = meta[at..].find("</meta:user-defined>")?;
-        libertum_model::language_tag(&meta[at..at + end])
+        let root = crate::xml::parse(&meta, "meta.xml").ok()?;
+        let office_meta = root.child("meta")?;
+        for prop in office_meta.children_named("user-defined") {
+            if prop.attr("name") == Some(crate::write::LANGUAGE2_PROPERTY) {
+                return libertum_model::language_tag(&prop.text());
+            }
+        }
+        None
     });
     for section in &mut document.sections {
         section.language = styles.language.clone();
         section.language2 = language2.clone();
+    }
+    let ignored_words = package
+        .text("meta.xml")
+        .and_then(|meta| {
+            let root = crate::xml::parse(&meta, "meta.xml").ok()?;
+            let office_meta = root.child("meta")?;
+            for prop in office_meta.children_named("user-defined") {
+                if prop.attr("name") == Some(crate::write::IGNORED_WORDS_PROPERTY) {
+                    return Some(
+                        prop.text()
+                            .split_whitespace()
+                            .map(str::to_lowercase)
+                            .filter(|w| !w.is_empty())
+                            .collect::<std::collections::BTreeSet<String>>(),
+                    );
+                }
+            }
+            None
+        })
+        .unwrap_or_default();
+    if !ignored_words.is_empty() {
+        document.set_ignored_words(ignored_words);
     }
     Ok(Parsed {
         document,

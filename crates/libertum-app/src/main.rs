@@ -27,6 +27,7 @@ mod macros;
 mod mcp;
 mod mcp_format;
 mod mcp_runner;
+mod motion;
 mod pagetheme;
 mod palm;
 mod perf;

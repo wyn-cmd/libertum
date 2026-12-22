@@ -187,7 +187,7 @@ def main():
     para.addElement(PageCount())
     footer.addElement(para)
     standard.addElement(footer)
-    # An empty first-page footer: the page number is not drawn on page one.
+    # An empty first-page footer keeps the page number off page one.
     standard.addElement(
         Element(qname=(STYLENS, "footer-first")), check_grammar=False
     )
@@ -195,7 +195,7 @@ def main():
 
     doc.masterstyles.addElement(MasterPage(name="Second", pagelayoutname="pm2"))
 
-    # List style: bullets.
+    # Bullet list style.
     bullets = ListStyle(name="LBullet")
     for level in range(1, 4):
         bullet = ListLevelStyleBullet(

@@ -560,6 +560,8 @@ pub struct CanvasProps {
     pub scale_factor: f32,
     /// Scroll offset in physical pixels.
     pub scroll: (f32, f32),
+    /// The motion shared with the app. Its position wins over `scroll` once the app published it.
+    pub live: Arc<crate::motion::LiveScroll>,
     pub source: PageSource,
     /// The document's page colour (straight RGBA); `None` is white paper. Drawn under each
     /// page so a page that is still rendering already shows its colour.
@@ -930,6 +932,8 @@ pub enum CanvasEvent {
     /// which the app glides to; a trackpad's fine deltas (and a drag past the edge) are
     /// applied as they come, because the system already smooths them.
     Wheel { dx: f32, dy: f32, stepped: bool },
+    /// The canvas carried the scroll on by itself, so it is time to look at where the page is now.
+    Scrolled,
     /// Scrollbar drag: absolute offsets in physical pixels (`None` leaves an axis alone).
     ScrollTo { x: Option<f32>, y: Option<f32> },
     /// The widget's size in logical pixels changed.
@@ -1101,10 +1105,8 @@ impl<Message> DocCanvas<'_, Message> {
 
     fn clamped_scroll(&self, m: &Metrics, viewport: Size) -> (f32, f32) {
         let (mx, my) = m.max_scroll(viewport);
-        (
-            self.props.scroll.0.clamp(0.0, mx),
-            self.props.scroll.1.clamp(0.0, my),
-        )
+        let (x, y) = self.props.live.scroll().unwrap_or(self.props.scroll);
+        (x.clamp(0.0, mx), y.clamp(0.0, my))
     }
 
     /// Maps a point inside the widget (logical pixels) to a page and page point (points).
@@ -1315,6 +1317,24 @@ where
             shell.publish((self.on_event)(CanvasEvent::Viewport(bounds.size())));
         }
 
+        // A wheel glide, a trackpad gesture or a fling: move the page here, frame by frame. The app
+        // is told only when it has something to do (other pages to render, or the end).
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            use crate::motion::FrameStep;
+            let m = self.metrics(bounds);
+            let viewport = Size::new(bounds.width * m.sf, bounds.height * m.sf);
+            let step = self.props.live.frame(*now, m.max_scroll(viewport));
+            if step != FrameStep::Still {
+                let pages = |y: f32| m.visible_pages(y, viewport.height);
+                if step == FrameStep::Sync
+                    || pages(self.clamped_scroll(&m, viewport).1) != pages(self.props.scroll.1)
+                {
+                    shell.publish((self.on_event)(CanvasEvent::Scrolled));
+                }
+                shell.request_redraw();
+            }
+        }
+
         if self.props.animate && matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
             shell.request_redraw();
         }
@@ -1352,7 +1372,22 @@ where
                 state.command = m.command();
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
+                let moved_here = |dx: f32, dy: f32, stepped: bool| {
+                    let m = self.metrics(bounds);
+                    let viewport = Size::new(bounds.width * m.sf, bounds.height * m.sf);
+                    self.props.live.wheel(
+                        (dx * m.sf, dy * m.sf),
+                        stepped,
+                        std::time::Instant::now(),
+                        m.max_scroll(viewport),
+                    )
+                };
                 if wheel_is_empty(delta) {
+                    if moved_here(0.0, 0.0, false) {
+                        shell.request_redraw();
+                        shell.capture_event();
+                        return;
+                    }
                     // Wayland's axis-stop: the fingers lifted. The app starts any fling at
                     // once instead of waiting to be sure the touch has paused.
                     shell.publish((self.on_event)(CanvasEvent::Wheel {
@@ -1390,7 +1425,11 @@ where
                 if state.shift && dx == 0.0 {
                     (dx, dy) = (dy, 0.0);
                 }
-                shell.publish((self.on_event)(CanvasEvent::Wheel { dx, dy, stepped }));
+                if moved_here(dx, dy, stepped) {
+                    shell.request_redraw();
+                } else {
+                    shell.publish((self.on_event)(CanvasEvent::Wheel { dx, dy, stepped }));
+                }
                 shell.capture_event();
             }
             Event::Mouse(mouse::Event::Pinch { delta }) if cursor.is_over(bounds) => {
@@ -1600,6 +1639,7 @@ where
         state.last_drawn_scroll.set((sx, sy));
         perf::frame(scrolling);
 
+        let strips_ready = self.props.source.frame_started();
         let mut blank = false;
         let mut stale = false;
         renderer.with_layer(bounds, |renderer| {
@@ -1947,6 +1987,7 @@ where
                 );
             }
         });
+        self.props.source.frame_drawn(strips_ready);
         perf::draw_done(started.elapsed(), blank, stale);
         perf::event("draw", started.elapsed().as_secs_f64() * 1000.0, || {
             format!(
@@ -2100,6 +2141,7 @@ mod tests {
             page_count: view.page_total(),
             scale_factor: 1.0,
             scroll: (0.0, 0.0),
+            live: Arc::default(),
             source: view.source.clone(),
             paper: None,
             caret,

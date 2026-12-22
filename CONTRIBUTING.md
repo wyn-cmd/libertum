@@ -27,8 +27,6 @@ cargo test --workspace
 cargo test -p libertum-render --features gpu          # GPU tests skip themselves if no adapter
 cargo check --workspace --all-features --target aarch64-apple-darwin   # macOS compile check
 cargo run --release -p libertum-app                   # binary is named `libertum`
-cargo run --release -p libertum-render --example spike_a              # CPU layout/render benchmark
-cargo run --release -p libertum-render --features gpu --example spike_d   # GPU vs CPU comparison
 cargo bench -p libertum-editor --bench editing        # keystroke and undo benches (criterion)
 cargo bench -p libertum-layout --bench pagination     # full and incremental pagination benches
 cargo run --release -p libertum-editor --example find_bench           # Find on a 1,000-page document

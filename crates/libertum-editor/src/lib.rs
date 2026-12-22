@@ -642,6 +642,9 @@ impl Editor {
         Ok(b.dirty)
     }
 
+    /// Ctrl+Backspace removes the selection, or back to the start of the word, along with any
+    /// space between it and the caret. At the start of a
+    /// paragraph it does what Backspace does.
     pub fn delete_word_backward(&mut self) -> Result<ChangeSet, EditorError> {
         if self.has_selection() {
             return self.delete_selection_transaction(Instant::now());
@@ -651,7 +654,11 @@ impl Editor {
         let Some(text) = self.paragraph_text(caret.block) else {
             return Ok(ChangeSet::default());
         };
-        let start = prev_word_boundary(text, caret.offset);
+        let mut start = prev_word_boundary(text, caret.offset);
+        if text[start..caret.offset].chars().all(char::is_whitespace) {
+            // After a space: the word before it goes too.
+            start = prev_word_boundary(text, start);
+        }
         if start == caret.offset {
             return self.delete_backward();
         }
@@ -672,6 +679,8 @@ impl Editor {
         Ok(b.dirty)
     }
 
+    /// Ctrl+Delete removes the selection, or the rest of the word and the space after it. At the end of a paragraph it
+    /// does what Delete does.
     pub fn delete_word_forward(&mut self) -> Result<ChangeSet, EditorError> {
         if self.has_selection() {
             return self.delete_selection_transaction(Instant::now());
@@ -681,7 +690,9 @@ impl Editor {
         let Some(text) = self.paragraph_text(caret.block) else {
             return Ok(ChangeSet::default());
         };
-        let end = next_word_boundary(text, caret.offset);
+        let mut end = next_word_boundary(text, caret.offset);
+        // The space after the word goes with it, so the next word closes up to the caret.
+        end += text[end..].len() - text[end..].trim_start().len();
         if end == caret.offset {
             return self.delete_forward();
         }
@@ -820,12 +831,14 @@ impl Editor {
         }
     }
 
-    /// Ctrl/Cmd+Enter: splits the paragraph at the caret (replacing any selection) and starts
-    /// the second half on a new page.
-    pub fn insert_page_break(&mut self) -> Result<ChangeSet, EditorError> {
-        self.guard_caret()?;
-        let mut b = EditBuilder::default();
-        let caret = self.delete_selection_into(&mut b)?;
+    /// Splits the paragraph at the caret (replacing any selection) and changes the second half's
+    /// paragraph settings with `change`. Returns the second half.
+    fn split_at_caret(
+        &mut self,
+        b: &mut EditBuilder,
+        change: impl FnOnce(&mut ParaProps),
+    ) -> Result<BlockId, EditorError> {
+        let caret = self.delete_selection_into(b)?;
         let new_id = self.doc.alloc_id();
         b.apply(
             &mut self.doc,
@@ -836,17 +849,19 @@ impl Editor {
                 props: None,
             },
         )?;
-        let props = self.doc.para_props(new_id).unwrap_or_default();
-        b.apply(
-            &mut self.doc,
-            Operation::SetParaProps {
-                block: new_id,
-                props: ParaProps {
-                    page_break_before: true,
-                    ..props
-                },
-            },
-        )?;
+        let mut props = self.doc.para_props(new_id).unwrap_or_default();
+        change(&mut props);
+        let block = new_id;
+        b.apply(&mut self.doc, Operation::SetParaProps { block, props })?;
+        Ok(new_id)
+    }
+
+    /// Ctrl/Cmd+Enter splits the paragraph at the caret (replacing any selection) and starts
+    /// the second half on a new page.
+    pub fn insert_page_break(&mut self) -> Result<ChangeSet, EditorError> {
+        self.guard_caret()?;
+        let mut b = EditBuilder::default();
+        let new_id = self.split_at_caret(&mut b, |props| props.page_break_before = true)?;
         self.commit(&mut b, EditKind::Other, Instant::now())?;
         self.selection = Selection::caret(DocPosition {
             block: new_id,
@@ -873,28 +888,7 @@ impl Editor {
             .cloned()
             .unwrap_or_default();
         let mut b = EditBuilder::default();
-        let caret = self.delete_selection_into(&mut b)?;
-        let new_id = self.doc.alloc_id();
-        b.apply(
-            &mut self.doc,
-            Operation::SplitBlock {
-                block: caret.block,
-                offset: caret.offset,
-                new_id,
-                props: None,
-            },
-        )?;
-        let props = self.doc.para_props(new_id).unwrap_or_default();
-        b.apply(
-            &mut self.doc,
-            Operation::SetParaProps {
-                block: new_id,
-                props: ParaProps {
-                    section_start: true,
-                    ..props
-                },
-            },
-        )?;
+        let new_id = self.split_at_caret(&mut b, |props| props.section_start = true)?;
         b.apply(
             &mut self.doc,
             Operation::AddSection {
@@ -1020,24 +1014,6 @@ impl Editor {
             return Ok(ChangeSet::default());
         }
         note.set_text(text);
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
-    }
-
-    /// Removes the caret paragraph's first footnote.
-    pub fn remove_footnote(&mut self) -> Result<ChangeSet, EditorError> {
-        let block = self.selection.head.block;
-        let Some(paragraph) = self.doc.paragraph(block) else {
-            return Ok(ChangeSet::default());
-        };
-        let mut notes = paragraph.notes().to_vec();
-        let before = notes.len();
-        notes.retain(|note| note.kind != NoteKind::Footnote);
-        if notes.len() == before {
-            return Ok(ChangeSet::default());
-        }
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
         self.commit(&mut b, EditKind::Other, Instant::now())?;
@@ -1574,6 +1550,20 @@ impl Editor {
     /// Sets paper, orientation and margins for the whole document as one undoable step. The
     /// app draws every page from section 0's setup, so applying it to every section keeps the
     /// document consistent (and round-trippable once the format crates land).
+    /// Remembers `word` as an accepted spelling for this document, as one undoable step.
+    pub fn ignore_word(&mut self, word: &str) -> Result<ChangeSet, EditorError> {
+        let lower = word.trim().to_lowercase();
+        if lower.is_empty() || self.doc.ignored_words().contains(&lower) {
+            return Ok(ChangeSet::default());
+        }
+        let mut words = self.doc.ignored_words().clone();
+        words.insert(lower);
+        let mut b = EditBuilder::default();
+        b.apply(&mut self.doc, Operation::SetIgnoredWords { words })?;
+        self.commit(&mut b, EditKind::Other, Instant::now())?;
+        Ok(b.dirty)
+    }
+
     /// Replaces the whole-document page numbering as one undo step.
     pub fn set_page_numbering(
         &mut self,

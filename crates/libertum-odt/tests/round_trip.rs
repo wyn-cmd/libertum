@@ -1789,3 +1789,27 @@ fn mirrored_page_numbers_round_trip_through_a_left_page_block() {
     assert_eq!(back.document().sections[0].page_numbers, Some(pos));
     assert!(back.warnings().is_empty(), "{:?}", back.warnings());
 }
+
+#[test]
+fn ignored_words_survive_an_odt_round_trip() {
+    let mut document = Document::from_blocks(vec![Block::Paragraph(Paragraph::new(
+        BlockId(1),
+        "Kael'thas lorecraft",
+    ))]);
+    document.set_ignored_words(
+        ["Kael'thas", "lorecraft", "привітт"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    let bytes = Odt::new(document).to_bytes().expect("save");
+    let back = Odt::parse(&bytes).expect("reopen");
+    let words: Vec<&str> = back
+        .document()
+        .ignored_words()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(words, ["kael'thas", "lorecraft", "привітт"]);
+    assert!(back.warnings().is_empty(), "{:?}", back.warnings());
+}

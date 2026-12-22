@@ -36,6 +36,7 @@ use crate::inspector::headers::HeadingEntry;
 use crate::inspector::notes::{NoteEntry, NotesPane, NotesTab};
 use crate::language::DocLanguage;
 use crate::mcp;
+use crate::motion::{LiveScroll, Motion};
 use crate::perf;
 use crate::recovery;
 use crate::settings::{
@@ -983,6 +984,8 @@ pub enum Message {
     Screenshot(window::Screenshot),
     /// The autosave timer fired.
     AutosaveTick,
+    /// Deferred thumbnail refresh after a typing pause when spellcheck is off.
+    ThumbTick,
     /// The recovery snapshot was written (or failed to be).
     Autosaved {
         doc_id: u64,
@@ -1357,17 +1360,107 @@ const AUTOSAVE_DEFOCUS_COOLDOWN_LARGE: Duration = Duration::from_secs(30);
 const LARGE_DOC_BATTERY_AUTOSAVE_MIN_SECS: u64 = 120;
 const BLINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A stream of ticks every [`BLINK_INTERVAL`] from a sleeping thread. iced's
-/// `time::every` needs the tokio or smol executor, which the app does not use. The thread
-/// ends at its next tick once the subscription (and so the receiver) is dropped.
+/// When the caret blink timer should wake next. One thread sleeps on `wake` until a blink
+/// transition is actually due, and parks indefinitely once [`BLINK_TIMEOUT`] passes after
+/// the last keystroke, click or edit.
+struct BlinkTimer {
+    deadline: std::sync::Mutex<Option<Instant>>,
+    activity: std::sync::Mutex<Instant>,
+    wake: std::sync::Condvar,
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+fn blink_timer() -> &'static BlinkTimer {
+    static TIMER: std::sync::OnceLock<BlinkTimer> = std::sync::OnceLock::new();
+    TIMER.get_or_init(|| BlinkTimer {
+        deadline: std::sync::Mutex::new(None),
+        activity: std::sync::Mutex::new(Instant::now()),
+        wake: std::sync::Condvar::new(),
+        epoch: std::sync::atomic::AtomicU64::new(0),
+    })
+}
+
+fn note_caret_activity(now: Instant) {
+    let timer = blink_timer();
+    {
+        let mut activity = timer
+            .activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *activity = now;
+    }
+    let due = now + BLINK_INTERVAL;
+    let mut deadline = timer
+        .deadline
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let was_idle = deadline.is_none();
+    if deadline.is_none_or(|existing| due < existing) {
+        *deadline = Some(due);
+    }
+    drop(deadline);
+    if was_idle {
+        timer.wake.notify_all();
+    }
+}
+
+/// A stream of caret blink ticks from a single condvar-backed thread. While typing, it
+/// sleeps past the quiet window instead of waking the UI every half second to keep the caret
+/// solid, and parks with zero wake-ups once [`BLINK_TIMEOUT`] expires.
 fn blink_ticks() -> UnboundedReceiver<Instant> {
+    use std::sync::atomic::Ordering;
+    let timer = blink_timer();
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    let epoch = timer.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    timer.wake.notify_all();
     let spawned = std::thread::Builder::new()
         .name("libertum-blink".into())
         .spawn(move || {
             loop {
-                std::thread::sleep(BLINK_INTERVAL);
-                if tx.unbounded_send(Instant::now()).is_err() {
+                let mut deadline = timer
+                    .deadline
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = loop {
+                    if timer.epoch.load(Ordering::SeqCst) != epoch {
+                        return;
+                    }
+                    match *deadline {
+                        None => {
+                            deadline = timer
+                                .wake
+                                .wait(deadline)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                        Some(due) => {
+                            let now = Instant::now();
+                            if now >= due {
+                                let last_activity = *timer
+                                    .activity
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let since = now.saturating_duration_since(last_activity);
+                                if since >= BLINK_TIMEOUT {
+                                    *deadline = None;
+                                    continue;
+                                }
+                                if since < BLINK_INTERVAL {
+                                    *deadline = Some(last_activity + BLINK_INTERVAL);
+                                    continue;
+                                }
+                                *deadline = Some(now + BLINK_INTERVAL);
+                                break now;
+                            }
+                            deadline = timer
+                                .wake
+                                .wait_timeout(deadline, due - now)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .0;
+                        }
+                    }
+                };
+                drop(deadline);
+                if tx.unbounded_send(now).is_err() {
                     return;
                 }
             }
@@ -1376,6 +1469,18 @@ fn blink_ticks() -> UnboundedReceiver<Instant> {
         // The caret simply stays solid.
         tracing::warn!(%error, "could not start the caret blink timer");
     }
+    rx
+}
+
+/// One tick, 550 ms after typing deferred a thumbnail refresh while spellcheck is off.
+fn thumb_ticks() -> UnboundedReceiver<()> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    let _ = std::thread::Builder::new()
+        .name("libertum-thumb-tick".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(550));
+            let _ = tx.unbounded_send(());
+        });
     rx
 }
 
@@ -1683,6 +1788,15 @@ struct SpellRectCache {
     flat: std::sync::Arc<[libertum_layout::SelectionRect]>,
 }
 
+/// Per-paragraph spellcheck cache shared with the background spell worker so typing in one
+/// paragraph never re-runs the dictionary over untouched paragraphs on screen.
+#[derive(Default)]
+struct SpellParaCache {
+    /// Hash of `(languages, personal, ignored)`. Changing any clears the map.
+    key: u64,
+    entries: std::collections::HashMap<BlockId, (u64, Vec<spell::Span>)>,
+}
+
 pub struct App {
     /// A downloaded update, installed as Libertum quits.
     staged_update: Option<crate::install::Staged>,
@@ -1737,14 +1851,14 @@ pub struct App {
     /// Cached underline rectangles, keyed per error against page hashes so untouched pages
     /// avoid recomputing `range_rects` on every keystroke.
     spell_rect_cache: std::sync::Mutex<Option<SpellRectCache>>,
+    /// Per-paragraph spellcheck cache shared with the worker thread.
+    spell_para_cache: std::sync::Arc<std::sync::Mutex<SpellParaCache>>,
     /// Bumped for every check; a slower, older result must not replace a newer one.
     spell_generation: u64,
     /// Fingerprint of what the last check covered, so a tick with nothing new does no work.
     spell_signature: Option<u64>,
     /// The personal word list, lowercased.
     spell_personal: HashSet<String>,
-    /// Words ignored for this document only.
-    spell_ignored_document: HashSet<String>,
     /// Single occurrences ignored for this session.
     spell_ignored_once: HashSet<(BlockId, usize, usize, String)>,
     /// Where the personal list lives; `None` in tests that do not use a file.
@@ -1765,6 +1879,16 @@ pub struct App {
     thumb_cache: std::collections::HashMap<usize, (u64, iced::widget::image::Handle)>,
     /// Offset and visible height of the thumbnails column, logical pixels.
     thumb_scroll: (f32, f32),
+    /// A cached thumbnail refresh was deferred mid-typing and needs a follow-up tick when
+    /// spellcheck is off.
+    thumb_refresh_pending: bool,
+    /// Deferred inspector refresh flags (flushed when the Format or Document pane is shown).
+    format_dirty: bool,
+    document_dirty: bool,
+    /// Tracks nested `App::update` calls and whether the top-level message was a no-op so
+    /// `iced_winit` skips rebuilding the UI and presenting a redundant frame.
+    update_depth: u32,
+    skip_this_update: bool,
     /// Window scale factor (device pixels per logical pixel).
     scale_factor: f32,
     scale_factor_known: bool,
@@ -1918,6 +2042,11 @@ pub struct App {
     /// unevenly the pad's events arrive.
     trackpad_pending: (f32, f32),
     last_frame: Option<Instant>,
+    /// The same motion, shared with the canvas, which carries it on frame by frame without a
+    /// message (and so without rebuilding the toolbar and sidebar). See `motion.rs`.
+    live_scroll: std::sync::Arc<LiveScroll>,
+    /// The power source the frame cap was last worked out for.
+    on_battery: bool,
     /// Consecutive Escape presses and when the last one arrived: three in a row go home.
     escape_presses: (u8, Instant),
     /// Documents chosen for stitching, in order.
@@ -2011,10 +2140,10 @@ impl App {
             work_tags_for: (None, None),
             spell_errors_epoch: 0,
             spell_rect_cache: std::sync::Mutex::new(None),
+            spell_para_cache: std::sync::Arc::new(std::sync::Mutex::new(SpellParaCache::default())),
             spell_generation: 0,
             spell_signature: None,
             spell_personal,
-            spell_ignored_document: HashSet::new(),
             spell_ignored_once: HashSet::new(),
             spell_path,
             scroll: (0.0, 0.0),
@@ -2068,6 +2197,11 @@ impl App {
             thumb_cache: std::collections::HashMap::new(),
             find_generation: 0,
             thumb_scroll: (0.0, 0.0),
+            thumb_refresh_pending: false,
+            format_dirty: false,
+            document_dirty: false,
+            update_depth: 0,
+            skip_this_update: false,
             recovery_dir: recovery::data_dir().unwrap_or_else(std::env::temp_dir),
             disk_stamp: None,
             saved_view: None,
@@ -2097,6 +2231,8 @@ impl App {
             trackpad_at: None,
             trackpad_pending: (0.0, 0.0),
             last_frame: None,
+            live_scroll: std::sync::Arc::default(),
+            on_battery: crate::power::on_battery(),
             escape_presses: (0, Instant::now()),
             stitch_sources: Vec::new(),
             fps: crate::fps::FrameCounter::default(),
@@ -2667,7 +2803,17 @@ impl App {
         self.reveal_caret_pending = false;
         let mut new = template.build_with(self.state.units, &self.settings.new_document);
         self.stamp_default_language(&mut new.document);
-        let (mut doc, events) = DocView::open_with(new.document, new.options);
+        let (doc, events) = DocView::open_with(new.document, new.options);
+        self.show_new_document(doc, events, None)
+    }
+
+    /// Shows a document that was just made and has no file yet, with the caret at its end.
+    fn show_new_document(
+        &mut self,
+        mut doc: DocView,
+        events: UnboundedReceiver<DocEvent>,
+        context: Option<FileContext>,
+    ) -> Task<Message> {
         doc.move_caret(|ed| ed.move_doc_end(false));
         self.state.fonts = installed_fonts(&doc);
         self.state.word_count = doc.word_count();
@@ -2676,7 +2822,7 @@ impl App {
         self.reset_focus();
         self.doc = Some(doc);
         self.file = None;
-        self.file_context = None;
+        self.file_context = context;
         self.set_checklist(libertum_model::Checklist::default());
         self.set_characters(libertum_model::Characters::default());
         self.set_audio(libertum_model::Soundtrack::default());
@@ -2713,36 +2859,15 @@ impl App {
         let view = context.view();
         let mut document = document;
         self.stamp_default_language(&mut document);
-        let (mut doc, events) = match template.format {
+        let (doc, events) = match template.format {
             TemplateFormat::Native if view.as_ref().is_some_and(|view| view.pageless) => {
                 DocView::open_pageless(document)
             }
             _ => DocView::open(document),
         };
-        doc.move_caret(|ed| ed.move_doc_end(false));
-        self.state.fonts = installed_fonts(&doc);
-        self.state.word_count = doc.word_count();
-        self.state.page_count = doc.page_total();
-        self.state.current_page = 1;
-        self.reset_focus();
-        self.doc = Some(doc);
-        self.file = None;
         // Keep the template's package so a save in the same format keeps the parts the
         // model does not hold (headers, unknown parts).
-        self.file_context = Some(context);
-        self.dirty = false;
-        self.autosave_pending = None;
-        self.autosave_done = None;
-        self.last_autosave_at = None;
-        self.modal = None;
-        self.after_save = None;
-        self.scroll = (0.0, 0.0);
-        self.canvas_focused = true;
-        self.ime_preedit = None;
-        self.refresh_document();
-        self.refresh_view();
-        self.refresh_format();
-        Task::run(events, Message::Doc)
+        self.show_new_document(doc, events, Some(context))
     }
 
     /// Copies a document into the template folder and returns its index.
@@ -2884,25 +3009,31 @@ impl App {
         };
         let (first, last) = thumb_range(self.thumb_scroll.0, height, total);
         let width_px = (THUMB_W * self.scale_factor).round() as u32;
-        // Skip re-rasterising an already-cached thumbnail mid-typing: `SpellTick` refreshes it
-        // once typing pauses, avoiding a synchronous full-page CPU render on every keystroke.
-        let defer_cached = self.settings.spellcheck
-            && Instant::now().saturating_duration_since(self.caret_activity)
-                < Duration::from_millis(500);
+        // Skip re-rasterising an already-cached thumbnail mid-typing regardless of whether
+        // spellcheck is enabled: `SpellTick` (when spellcheck is on) or `ThumbTick` (when off)
+        // refreshes it once typing pauses.
+        let defer_cached = Instant::now().saturating_duration_since(self.caret_activity)
+            < Duration::from_millis(500);
+        let mut deferred_any = false;
         for page in first..last {
             let Some(hash) = doc.page_content_hash(page) else {
                 continue;
             };
-            if let Some((cached, _)) = self.thumb_cache.get(&page)
-                && (*cached == hash || defer_cached)
-            {
-                continue;
+            if let Some((cached, _)) = self.thumb_cache.get(&page) {
+                if *cached == hash {
+                    continue;
+                }
+                if defer_cached {
+                    deferred_any = true;
+                    continue;
+                }
             }
             if let Some((w, h, pixels)) = doc.render_thumbnail(page, width_px) {
                 let handle = iced::widget::image::Handle::from_rgba(w, h, pixels);
                 self.thumb_cache.insert(page, (hash, handle));
             }
         }
+        self.thumb_refresh_pending = deferred_any && !self.settings.spellcheck;
         if self.thumb_cache.len() > THUMB_CACHE_PAGES {
             let keep = first.saturating_sub(THUMB_CACHE_PAGES / 2)..last + THUMB_CACHE_PAGES / 2;
             self.thumb_cache
@@ -3808,6 +3939,8 @@ impl App {
             return;
         }
         if self.settings.frame_cap == FrameCap::Auto
+            // Held to 60 on battery: nothing to learn, and Auto's step is kept for mains power.
+            && !self.on_battery
             && let Some(rate) = self.cap_sampler.frame(now)
             && self
                 .auto_cap
@@ -3836,18 +3969,19 @@ impl App {
     /// Gives the window its frame cap: the chosen one, or Auto's current step (capped at 60 fps
     /// on battery so 120/144 Hz laptops do not burn power on routine scrolling).
     fn apply_frame_cap(&self) {
-        let cap = match self.settings.frame_cap {
+        iced_winit::frame_cap::set_max_fps(self.effective_cap());
+    }
+
+    /// The frame cap in force, either a fixed setting as it is, or Auto's current step, which is held
+    /// to 60 fps while running on battery.
+    fn effective_cap(&self) -> Option<u32> {
+        match self.settings.frame_cap {
             FrameCap::Auto => {
                 let auto = self.auto_cap.cap(iced_winit::frame_cap::display_fps());
-                Some(if crate::power::on_battery() {
-                    auto.min(60)
-                } else {
-                    auto
-                })
+                Some(if self.on_battery { auto.min(60) } else { auto })
             }
             cap => cap.max_fps(),
-        };
-        iced_winit::frame_cap::set_max_fps(cap);
+        }
     }
 
     /// The most frames per second the window can deliver now, when known: what the frame cap
@@ -3855,11 +3989,7 @@ impl App {
     /// itself with no cap.
     fn frame_limit(&self) -> Option<f32> {
         let display = iced_winit::frame_cap::display_fps();
-        let cap = match self.settings.frame_cap {
-            FrameCap::Auto => Some(self.auto_cap.cap(display)),
-            cap => cap.max_fps(),
-        };
-        match cap {
+        match self.effective_cap() {
             Some(cap) => Some(crate::quality::deliverable_fps(cap, display)),
             None => display,
         }
@@ -3911,6 +4041,11 @@ impl App {
         if self.state.current_page != prev_page {
             let large_doc = self.is_large_doc();
             perf::timed("refresh.note_spell", || note_spell_edit_for(large_doc));
+            // Refresh the audio snapshot when crossing pages while playing so a player
+            // scrolling back into view immediately shows the current timestamp.
+            if self.music.snap.playing {
+                self.music.snap = self.music.player.snapshot();
+            }
         }
         if self.viewport.is_none() {
             return;
@@ -3947,68 +4082,17 @@ impl App {
         let sf = self.scale_factor;
         match event {
             CanvasEvent::Wheel { dx, dy, stepped } => {
-                if stepped {
-                    // A wheel notch: add it to the distance still to travel and glide there.
-                    // Notches add up, so spinning faster scrolls faster, and the total is
-                    // always exactly what the wheel asked for.
-                    if self.scroll_pending == (0.0, 0.0) {
-                        self.last_frame = Some(Instant::now());
-                    }
-                    self.fling = (0.0, 0.0);
-                    self.trackpad_pending = (0.0, 0.0);
-                    // A notch the other way cancels what is left instead of fighting it.
-                    let add = |pending: f32, delta: f32| {
-                        if pending != 0.0 && delta != 0.0 && pending.signum() != delta.signum() {
-                            delta
-                        } else {
-                            pending + delta
-                        }
-                    };
-                    self.scroll_pending = (
-                        add(self.scroll_pending.0, dx * sf),
-                        add(self.scroll_pending.1, dy * sf),
-                    );
-                    self.trim_pending_to_edges();
-                } else {
-                    // A trackpad (or a drag past the edge): follow it exactly, and note how
-                    // fast the finger is moving so the page can carry on when it lifts.
-                    let now = Instant::now();
-                    if dx == 0.0 && dy == 0.0 {
-                        // The fingers lifted (an empty wheel event follows a gesture). If
-                        // one was moving a moment ago, carry on now rather than after the
-                        // idle wait, which showed as a stop and a jump.
-                        let recent = self.trackpad_at.is_some_and(|at| {
-                            now.saturating_duration_since(at).as_secs_f32() < FLING_SAMPLE_WINDOW
-                        });
-                        scroll_trace(
-                            now,
-                            &format!("lift recent={recent} fling_y={:.0}", self.fling.1),
-                        );
-                        if recent && self.fling != (0.0, 0.0) {
-                            self.trackpad_at =
-                                now.checked_sub(std::time::Duration::from_secs_f32(FLING_IDLE));
-                        }
-                        return Task::none();
-                    }
-                    scroll_trace(
-                        now,
-                        &format!("event dx={dx:.1} dy={dy:.1} fling_y={:.0}", self.fling.1),
-                    );
-                    // The frame clock was not running if no gesture was in progress: time
-                    // the first frame from this event.
-                    let clock_was_off = !self.trackpad_active(now);
-                    self.scroll_pending = (0.0, 0.0);
-                    let (px, py) = (dx * sf, dy * sf);
-                    // Queued, not applied: the next frame moves the page by everything that
-                    // arrived since the last one.
-                    self.trackpad_pending.0 += px;
-                    self.trackpad_pending.1 += py;
-                    self.track_fling(now, (px, py));
-                    if clock_was_off || self.last_frame.is_none() {
-                        self.last_frame = Some(now);
-                    }
+                let now = Instant::now();
+                self.with_motion(|motion, max| {
+                    motion.wheel((dx * sf, dy * sf), stepped, now, max);
+                });
+                if !stepped && dx == 0.0 && dy == 0.0 {
+                    return Task::none();
                 }
             }
+            // The canvas moved the page itself: `pull_scroll` has already taken it over, and
+            // the refresh below asks for the pages now in view.
+            CanvasEvent::Scrolled => {}
             CanvasEvent::ScrollTo { x, y } => {
                 self.scroll_pending = (0.0, 0.0);
                 self.trackpad_pending = (0.0, 0.0);
@@ -4083,7 +4167,7 @@ impl App {
                 };
                 if moved {
                     self.ensure_caret_visible();
-                    self.refresh_section();
+                    self.refresh_section_if_visible();
                 }
             }
             CanvasEvent::ContextMenu {
@@ -4103,7 +4187,7 @@ impl App {
                     && doc.set_caret_from_pointer(page, x_pt, y_pt, false)
                 {
                     self.ensure_caret_visible();
-                    self.refresh_section();
+                    self.refresh_section_if_visible();
                 }
                 if self.beta.is_some() {
                     self.state.open_menu = None;
@@ -4114,7 +4198,7 @@ impl App {
                     });
                     return Task::none();
                 }
-                self.refresh_format();
+                self.refresh_format_now();
                 // The picture under the pointer, not just the first one in the paragraph.
                 let picture = self
                     .doc
@@ -4203,6 +4287,28 @@ impl App {
         // Text in an upright table cell is horizontal even on a vertical page.
         let vertical = doc.is_vertical() && !doc.caret_in_upright_cell();
         use keyboard::key::Named;
+
+        // Ctrl+Backspace and Ctrl+Delete remove a word (Option on a Mac). Only while the page has
+        // the keyboard, like the plain keys below.
+        let by_word = if cfg!(target_os = "macos") {
+            modifiers.alt() && !command
+        } else {
+            modifiers.control() && !modifiers.alt()
+        };
+        if by_word && self.canvas_focused {
+            let result = match key.as_ref() {
+                keyboard::Key::Named(Named::Backspace) => {
+                    Some(doc.edit(|ed| ed.delete_word_backward()))
+                }
+                keyboard::Key::Named(Named::Delete) => {
+                    Some(doc.edit(|ed| ed.delete_word_forward()))
+                }
+                _ => None,
+            };
+            if let Some(result) = result {
+                return self.finish_edit(result);
+            }
+        }
 
         if command {
             if let keyboard::Key::Character(c) = key.as_ref() {
@@ -4444,13 +4550,13 @@ impl App {
         self.ime_preedit = None;
         self.ensure_caret_visible();
         self.refresh_view();
-        self.refresh_document();
+        self.refresh_document_if_visible();
     }
 
     fn after_move(&mut self) -> Task<Message> {
         self.ensure_caret_visible();
         self.refresh_view();
-        self.refresh_section();
+        self.refresh_section_if_visible();
         Task::none()
     }
 
@@ -4667,10 +4773,12 @@ impl App {
 
     fn set_scale_factor(&mut self, sf: f32) {
         if !(sf.is_finite() && sf > 0.0) {
+            self.skip_this_update = true;
             return;
         }
         self.scale_factor_known = true;
         if (sf - self.scale_factor).abs() < f32::EPSILON {
+            self.skip_this_update = true;
             return;
         }
         // The viewport is stored in logical pixels, so only the physical size changes.
@@ -4745,7 +4853,7 @@ impl App {
             doc.editor().caret().hash(&mut hasher);
             languages.hash(&mut hasher);
             self.spell_personal.len().hash(&mut hasher);
-            self.spell_ignored_document.len().hash(&mut hasher);
+            doc.document().ignored_words().len().hash(&mut hasher);
             hasher.finish()
         };
         if self.spell_signature == Some(signature) {
@@ -4768,7 +4876,20 @@ impl App {
             "spell check started"
         );
         let personal = self.spell_personal.clone();
-        let ignored = self.spell_ignored_document.clone();
+        let ignored: HashSet<String> = doc.document().ignored_words().iter().cloned().collect();
+        let para_cache = std::sync::Arc::clone(&self.spell_para_cache);
+        let cache_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            languages.hash(&mut hasher);
+            let mut p: Vec<&str> = personal.iter().map(String::as_str).collect();
+            p.sort_unstable();
+            p.hash(&mut hasher);
+            let mut ig: Vec<&str> = ignored.iter().map(String::as_str).collect();
+            ig.sort_unstable();
+            ig.hash(&mut hasher);
+            hasher.finish()
+        };
         // Its own short-lived thread, not the shared task pool: a long autosave or export on
         // the pool must not hold the underlines back.
         let (tx, rx) = iced::futures::channel::oneshot::channel();
@@ -4776,9 +4897,63 @@ impl App {
             .name("libertum-spell-check".into())
             .spawn(move || {
                 crate::power::lower_current_thread(crate::power::Level::Background);
-                let _ = tx.send(spell::check_paragraphs_any(
-                    &targets, &languages, &personal, &ignored,
-                ));
+                use std::hash::{Hash, Hasher};
+                let hash_text = |text: &str| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    text.hash(&mut h);
+                    h.finish()
+                };
+                let mut misses: Vec<(BlockId, String)> = Vec::new();
+                let mut hits: Vec<(BlockId, u64, Vec<spell::Span>)> = Vec::new();
+                let mut hashes: Vec<(BlockId, u64)> = Vec::with_capacity(targets.len());
+                {
+                    let mut cache = para_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.key != cache_key {
+                        cache.key = cache_key;
+                        cache.entries.clear();
+                    }
+                    for (block, text) in targets {
+                        let th = hash_text(&text);
+                        hashes.push((block, th));
+                        if let Some((cached_hash, spans)) = cache.entries.get(&block)
+                            && *cached_hash == th
+                        {
+                            hits.push((block, th, spans.clone()));
+                        } else {
+                            misses.push((block, text));
+                        }
+                    }
+                }
+                let result = if misses.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    spell::check_paragraphs_any(&misses, &languages, &personal, &ignored)
+                };
+                let final_result = result.map(|miss_spans| {
+                    let mut by_block: std::collections::HashMap<BlockId, Vec<spell::Span>> =
+                        misses.iter().map(|(b, _)| (*b, Vec::new())).collect();
+                    let mut combined: Vec<spell::Span> =
+                        hits.into_iter().flat_map(|(_, _, s)| s).collect();
+                    for span in miss_spans {
+                        if let Some(entry) = by_block.get_mut(&span.block) {
+                            entry.push(span.clone());
+                        }
+                        combined.push(span);
+                    }
+                    let mut cache = para_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.key == cache_key {
+                        if cache.entries.len() > 2_000 {
+                            cache.entries.clear();
+                        }
+                        for (block, th) in hashes {
+                            if let Some(spans) = by_block.remove(&block) {
+                                cache.entries.insert(block, (th, spans));
+                            }
+                        }
+                    }
+                    combined
+                });
+                let _ = tx.send(final_result);
             });
         if let Err(error) = spawned {
             tracing::warn!(%error, "could not start the spell check");
@@ -4913,13 +5088,8 @@ impl App {
         let (block, offset) = doc.hit_test(page, x_pt, y_pt)?;
         let text = doc.document().paragraph(block)?.text().to_owned();
         let (start, end, word) = spell::word_at(&text, offset)?;
-        let errors = spell::check_any(
-            &text,
-            &languages,
-            &self.spell_personal,
-            &self.spell_ignored_document,
-        )
-        .ok()?;
+        let ignored: HashSet<String> = doc.document().ignored_words().iter().cloned().collect();
+        let errors = spell::check_any(&text, &languages, &self.spell_personal, &ignored).ok()?;
         let (start, end, word) = errors
             .into_iter()
             .find(|(s, e, w)| *s == start && *e == end && w == &word)?;
@@ -5250,143 +5420,65 @@ impl App {
     /// fixed fraction of what is left per unit of time, so the motion starts at once, eases
     /// out, and ends exactly on the requested distance whatever the frame rate.
     fn coast(&mut self, now: Instant) {
-        let dt = self
-            .last_frame
-            .map_or(0.0, |last| {
-                now.saturating_duration_since(last).as_secs_f32()
-            })
-            .clamp(0.0, 0.05);
-        self.last_frame = Some(now);
-        if self.trackpad_pending != (0.0, 0.0) {
-            self.scroll.0 += self.trackpad_pending.0;
-            self.scroll.1 += self.trackpad_pending.1;
-            self.trackpad_pending = (0.0, 0.0);
-            self.clamp_scroll();
-        }
-        self.fling_step(now, dt);
-        if dt == 0.0 || self.scroll_pending == (0.0, 0.0) {
-            return;
-        }
-        let fraction = 1.0 - (-SCROLL_GLIDE_RATE * dt).exp();
-        let step = |pending: f32| {
-            // The last physical pixel is taken in one go rather than approached forever.
-            if pending.abs() <= 1.0 {
-                pending
-            } else {
-                pending * fraction
-            }
-        };
-        let (sx, sy) = (step(self.scroll_pending.0), step(self.scroll_pending.1));
-        self.scroll.0 += sx;
-        self.scroll.1 += sy;
-        self.scroll_pending = (self.scroll_pending.0 - sx, self.scroll_pending.1 - sy);
-        self.trim_pending_to_edges();
-        self.clamp_scroll();
+        self.with_motion(|motion, max| {
+            motion.step(now, max);
+        });
     }
 
-    /// A trackpad gesture is in progress: movement is queued for the next frame, or an event
-    /// arrived within [`TRACKPAD_ACTIVE`]. The frame clock runs only while this holds (or a
-    /// glide is under way), so a still window asks the GPU for nothing.
+    /// Whether the page is still moving, or a trackpad gesture is in progress.
     fn trackpad_active(&self, now: Instant) -> bool {
-        self.trackpad_pending != (0.0, 0.0)
-            || self
-                .trackpad_at
-                .is_some_and(|at| now.saturating_duration_since(at).as_secs_f32() < TRACKPAD_ACTIVE)
+        self.motion().trackpad_active(now)
     }
 
-    /// Updates the finger's velocity from one trackpad event that moved the view by `moved`
-    /// physical pixels. Events close together are averaged (recent motion counts most); one
-    /// after a pause starts afresh, and so ends any fling that was carrying the page.
+    /// The scroll position and everything that is still carrying it on.
+    fn motion(&self) -> Motion {
+        Motion {
+            scroll: self.scroll,
+            pending: self.scroll_pending,
+            fling: self.fling,
+            gliding: self.fling_gliding,
+            trackpad_at: self.trackpad_at,
+            queued: self.trackpad_pending,
+            last_frame: self.last_frame,
+        }
+    }
+
+    fn set_motion(&mut self, motion: Motion) {
+        self.scroll = motion.scroll;
+        self.scroll_pending = motion.pending;
+        self.fling = motion.fling;
+        self.fling_gliding = motion.gliding;
+        self.trackpad_at = motion.trackpad_at;
+        self.trackpad_pending = motion.queued;
+        self.last_frame = motion.last_frame;
+    }
+
+    /// Runs `change` on the scroll motion, with the furthest the document scrolls.
+    fn with_motion(&mut self, change: impl FnOnce(&mut Motion, (f32, f32))) {
+        let max = self.metrics().max_scroll(self.viewport_physical());
+        let mut motion = self.motion();
+        change(&mut motion, max);
+        self.set_motion(motion);
+    }
+
+    #[cfg(test)]
     fn track_fling(&mut self, now: Instant, moved: (f32, f32)) {
-        let gap = self
-            .trackpad_at
-            .map(|at| now.saturating_duration_since(at).as_secs_f32());
-        self.trackpad_at = Some(now);
-        self.fling_gliding = false;
-        match gap {
-            Some(gap) if gap < FLING_SAMPLE_WINDOW => {
-                let gap = gap.max(0.004);
-                let blend = |old: f32, moved: f32| {
-                    let speed = (moved / gap).clamp(-FLING_MAX_SPEED, FLING_MAX_SPEED);
-                    old * (1.0 - FLING_RECENT_WEIGHT) + speed * FLING_RECENT_WEIGHT
-                };
-                self.fling = (blend(self.fling.0, moved.0), blend(self.fling.1, moved.1));
-            }
-            _ => self.fling = (0.0, 0.0),
-        }
+        self.with_motion(|motion, _| motion.track_fling(now, moved));
     }
 
-    /// Carries the page on after the trackpad's events stop: the velocity measured while the
-    /// fingers moved decays exponentially, so the page glides a little and slows to rest.
+    #[cfg(test)]
     fn fling_step(&mut self, now: Instant, dt: f32) {
-        if self.fling == (0.0, 0.0) {
-            self.fling_gliding = false;
-            return;
-        }
-        let idle = self
-            .trackpad_at
-            .is_none_or(|at| now.saturating_duration_since(at).as_secs_f32() >= FLING_IDLE);
-        if !idle {
-            // Still being driven by the fingers: nothing to add yet.
-            return;
-        }
-        let speed = self.fling.0.hypot(self.fling.1);
-        // Whether the finger meant a flick is judged once, at launch.
-        if !self.fling_gliding && speed < FLING_MIN_SPEED {
-            self.fling = (0.0, 0.0);
-            return;
-        }
-        self.fling_gliding = true;
-        // Nearly still: end quietly. At this speed a frame moves well under a pixel, so
-        // nothing visible is cut short.
-        if speed < FLING_STOP_SPEED {
-            self.fling = (0.0, 0.0);
-            self.fling_gliding = false;
-            return;
-        }
-        // The slower the page, the harder it brakes, so the tail eases to rest in a fraction
-        // of a second instead of crawling on, or stopping from a speed you can still see.
-        let slow = 1.0 - (speed / FLING_TAIL_SPEED).min(1.0);
-        let rate = FLING_DECAY_RATE + FLING_TAIL_BRAKE * slow * slow;
-        // Distance over this frame is the integral of an exponential decay, so the glide does
-        // not depend on the frame rate.
-        let decay = (-rate * dt).exp();
-        let travel = (1.0 - decay) / rate;
-        scroll_trace(
-            now,
-            &format!(
-                "glide dt={:.1}ms speed={speed:.0} moved={:.1}",
-                dt * 1000.0,
-                self.fling.1 * travel
-            ),
-        );
-        self.scroll.0 += self.fling.0 * travel;
-        self.scroll.1 += self.fling.1 * travel;
-        self.fling = (self.fling.0 * decay, self.fling.1 * decay);
-        let (max_x, max_y) = self.metrics().max_scroll(self.viewport_physical());
-        if self.scroll.0 <= 0.0 || self.scroll.0 >= max_x {
-            self.fling.0 = 0.0;
-        }
-        if self.scroll.1 <= 0.0 || self.scroll.1 >= max_y {
-            self.fling.1 = 0.0;
-        }
-        self.clamp_scroll();
+        self.with_motion(|motion, max| motion.fling_step(now, dt, max));
     }
 
-    /// Drops the part of the pending distance that lies past the document's edges, so the
-    /// glide stops at the edge instead of running frames against it.
-    fn trim_pending_to_edges(&mut self) {
-        let (max_x, max_y) = self.metrics().max_scroll(self.viewport_physical());
-        let trim = |at: f32, pending: f32, max: f32| (at + pending).clamp(0.0, max.max(0.0)) - at;
-        self.scroll_pending = (
-            trim(self.scroll.0, self.scroll_pending.0, max_x),
-            trim(self.scroll.1, self.scroll_pending.1, max_y),
-        );
-        if self.scroll_pending.0.abs() < 0.01 {
-            self.scroll_pending.0 = 0.0;
-        }
-        if self.scroll_pending.1.abs() < 0.01 {
-            self.scroll_pending.1 = 0.0;
+    /// Takes over what the canvas scrolled by itself since the last message, and gives the
+    /// frames it drew to the frame-rate samplers.
+    fn pull_scroll(&mut self) {
+        if let Some((motion, frames)) = self.live_scroll.take() {
+            self.set_motion(motion);
+            for frame in frames {
+                self.sample_quality(frame);
+            }
         }
     }
 
@@ -5945,7 +6037,9 @@ impl App {
         writer.set_characters(characters.clone());
         // A player that was deleted takes its audio out of the file with it.
         let mut audio = self.music.list.clone();
-        audio.retain_urls(&self.player_urls());
+        if !audio.is_empty() {
+            audio.retain_urls(&self.player_urls());
+        }
         writer.set_audio(audio.clone());
         // A native save also records how the document was being read.
         writer.set_view(ViewState {
@@ -6301,10 +6395,7 @@ impl App {
             window::close_requests().map(|_| Message::CloseRequested),
         ];
         let autoscrolling = self.autoscroll.as_ref().is_some_and(AutoScroll::active);
-        let coasting = self.scroll_pending != (0.0, 0.0)
-            || self.fling != (0.0, 0.0)
-            || self.trackpad_active(Instant::now());
-        if autoscrolling || coasting || self.bench.is_some() || self.state.sidebar_animating() {
+        if autoscrolling || self.bench.is_some() || self.state.sidebar_animating() {
             subs.push(window::frames().map(Message::Frame));
         }
         if self.blinking(Instant::now()) {
@@ -6321,14 +6412,22 @@ impl App {
         if self.doc.is_some() && self.settings.spellcheck {
             subs.push(Subscription::run(spell_ticks).map(|_| Message::SpellTick));
         }
+        if self.thumb_refresh_pending && !self.settings.spellcheck && self.state.thumbnails {
+            subs.push(Subscription::run(thumb_ticks).map(|_| Message::ThumbTick));
+        }
         let music_visible = self.window_focused && !(self.state.focus && self.beta.is_none());
-        if music_visible
-            && (self.music.snap.playing
-                || self
-                    .music
-                    .watch_until
-                    .is_some_and(|until| Instant::now() < until))
-        {
+        let watch_active = self
+            .music
+            .watch_until
+            .is_some_and(|until| Instant::now() < until);
+        let active_clip_visible = self.music.snap.playing
+            && self.doc.as_ref().is_some_and(|doc| {
+                let clip = self.music.snap.clip;
+                doc.players_on(self.pages_near_view())
+                    .iter()
+                    .any(|spot| Some(clip_id(&spot.url)) == clip)
+            });
+        if music_visible && (watch_active || active_clip_visible) {
             subs.push(Subscription::run(music_ticks).map(|_| Message::MusicTick));
         }
         if self.checklist.waiting {
@@ -6362,16 +6461,82 @@ impl App {
     }
 
     fn on_blink_tick(&mut self, now: Instant) {
+        let was = self.caret_on;
         if !self.blinking(now)
             || now.saturating_duration_since(self.caret_activity) < BLINK_INTERVAL
         {
             self.caret_on = true;
+            if was {
+                self.skip_this_update = true;
+            }
             return;
         }
         self.caret_on = !self.caret_on;
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let is_outer = self.update_depth == 0;
+        self.update_depth += 1;
+        // Strips the last frame already showed need no second frame.
+        let already_drawn = matches!(message, Message::Doc(DocEvent::PageReady))
+            && self
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.source.ready_strips_are_drawn());
+        let revision = |app: &Self| app.doc.as_ref().map(|d| (d.id(), d.document().revision()));
+        let before = revision(self);
+        if is_outer {
+            self.skip_this_update = false;
+            self.pull_scroll();
+            self.follow_power_source();
+        }
+        let task = self.update_outer(message);
+        self.update_depth = self.update_depth.saturating_sub(1);
+        if is_outer {
+            self.live_scroll.publish(self.motion());
+            iced_winit::pointer::set_broadcast_moves(self.state.sidebar_dragging);
+            if already_drawn {
+                self.skip_this_update = true;
+            } else if !self.skip_this_update
+                && before.is_some()
+                && revision(self) != before
+                && self.visible_strips_pending()
+            {
+                // An edit: the new text is a few milliseconds away on the render worker. Wait
+                // for it instead of drawing the old text now and the whole window again then.
+                iced_winit::frame_cap::hold_redraw();
+            }
+        }
+        if is_outer && self.skip_this_update {
+            iced_winit::frame_cap::skip_redraw();
+        }
+        task
+    }
+
+    /// Whether a page in view has strips the render worker has not finished.
+    fn visible_strips_pending(&self) -> bool {
+        let Some(doc) = self.doc.as_ref().filter(|_| self.viewport.is_some()) else {
+            return false;
+        };
+        let m = self.metrics();
+        m.visible_pages(self.scroll.1, self.viewport_physical().height)
+            .any(|page| doc.source.is_pending(page, m.scale))
+    }
+
+    /// Works the frame cap out again when the machine is plugged in or unplugged. Auto is held
+    /// to 60 fps on battery only.
+    fn follow_power_source(&mut self) {
+        let on_battery = crate::power::on_battery();
+        if on_battery != self.on_battery {
+            self.on_battery = on_battery;
+            self.apply_frame_cap();
+            // The limit just changed: samples in progress mix two limits.
+            self.quality.pause();
+            self.cap_sampler.pause();
+        }
+    }
+
+    fn update_outer(&mut self, message: Message) -> Task<Message> {
         if self.beta.is_some() {
             match &message {
                 // Leaving the document (or the window) leaves the reader first, so nothing
@@ -6432,6 +6597,7 @@ impl App {
             // Typing, clicking or editing shows the caret and restarts the blink window.
             self.caret_activity = started;
             self.caret_on = true;
+            note_caret_activity(started);
         }
         // Messages that can move the selection or change the text it covers refresh the
         // inspector's character formatting afterwards.
@@ -6457,7 +6623,7 @@ impl App {
         }
         let task = self.update_inner(message);
         if selection_may_change {
-            self.refresh_format();
+            self.refresh_format_if_visible();
         }
         let elapsed = started.elapsed();
         perf::update_done(elapsed);
@@ -6492,6 +6658,7 @@ impl App {
                 | Message::Canvas(
                     CanvasEvent::Wheel { .. }
                         | CanvasEvent::ScrollTo { .. }
+                        | CanvasEvent::Scrolled
                         | CanvasEvent::Viewport(_)
                         | CanvasEvent::Zoom { .. }
                 )
@@ -6557,7 +6724,14 @@ impl App {
             self.context_menu = None;
         }
         match message {
-            Message::ToggleMenu(menu) => self.state.toggle_menu(menu),
+            Message::ToggleMenu(menu) => {
+                if menu == Menu::Insert
+                    && let Some(doc) = &self.doc
+                {
+                    self.state.in_table = doc.editor().in_table();
+                }
+                self.state.toggle_menu(menu);
+            }
             // A click on the backdrop behind a menu (or its own close button) closes the
             // toolbar menu and the right-click menu alike.
             Message::CloseMenu => {
@@ -6610,6 +6784,12 @@ impl App {
                 if self.state.inspector == Inspector::Bookmarks && self.state.sidebar_visible {
                     self.bookmarks = self.bookmarks();
                     self.pane_stamps[2] = stamp;
+                }
+                if self.format_dirty {
+                    self.refresh_format();
+                }
+                if self.document_dirty {
+                    self.refresh_document();
                 }
                 self.bookmark_draft = None;
                 self.persist_sidebar();
@@ -7533,6 +7713,7 @@ impl App {
                     && Instant::now().saturating_duration_since(self.caret_activity) < quiet
                 {
                     self.autosave_deferred = true;
+                    self.skip_this_update = true;
                     return Task::none();
                 }
                 self.autosave_deferred = false;
@@ -7551,10 +7732,27 @@ impl App {
                         let path = self.file.clone();
                         let dir = self.recovery_dir.clone();
                         self.autosave_pending = Some(revision);
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        let spawned = std::thread::Builder::new()
+                            .name("libertum-autosave-write".into())
+                            .spawn(move || {
+                                crate::power::lower_current_thread(crate::power::Level::Background);
+                                let _ = tx.send(
+                                    recovery::write(&dir, document, path.as_deref())
+                                        .map_err(|error| error.to_string()),
+                                );
+                            });
+                        if let Err(error) = spawned {
+                            self.autosave_pending = None;
+                            tracing::warn!(%error, "could not start the autosave worker");
+                            self.skip_this_update = true;
+                            return Task::none();
+                        }
+                        self.skip_this_update = true;
                         return Task::perform(
                             async move {
-                                recovery::write(&dir, document, path.as_deref())
-                                    .map_err(|error| error.to_string())
+                                rx.await
+                                    .unwrap_or_else(|_| Err("the autosave stopped".to_owned()))
                             },
                             move |result| Message::Autosaved {
                                 doc_id,
@@ -7563,6 +7761,16 @@ impl App {
                             },
                         );
                     }
+                }
+                self.skip_this_update = true;
+            }
+            Message::ThumbTick => {
+                let before = self.thumb_cache.len();
+                self.thumb_refresh_pending = false;
+                self.refresh_thumbnails();
+                if self.thumb_cache.len() == before && !self.thumb_refresh_pending {
+                    // Refresh only changed existing entries if we actually ran; conservatively
+                    // allow a redraw when thumbnails are visible and spellcheck is off.
                 }
             }
             Message::Autosaved {
@@ -7583,6 +7791,7 @@ impl App {
                         }
                     }
                 }
+                self.skip_this_update = true;
             }
             Message::Shortcut(Shortcut::Settings) => {
                 self.state.open_menu = None;
@@ -8076,11 +8285,24 @@ impl App {
             }
             Message::Doc(event) => return self.on_doc_event(event),
             Message::SpellTick => {
+                // Still scrolling: the words in view are about to change. Look once it stops.
+                if self.motion().moving(Instant::now())
+                    || self.autoscroll.as_ref().is_some_and(AutoScroll::active)
+                {
+                    note_spell_edit_for(self.is_large_doc());
+                    self.skip_this_update = true;
+                    return Task::none();
+                }
                 // The view has been still for a moment: the time to look after the pinned pages
                 // and any thumbnails deferred while typing.
+                let epoch_before = self.spell_errors_epoch;
                 self.update_pins();
                 self.refresh_thumbnails();
-                return self.check_spelling_if_changed();
+                let task = self.check_spelling_if_changed();
+                if self.spell_errors_epoch == epoch_before && !self.state.thumbnails {
+                    self.skip_this_update = true;
+                }
+                return task;
             }
             Message::TypeHookTick => {
                 if Instant::now() < self.type_hook_from {
@@ -8147,6 +8369,7 @@ impl App {
                                 })
                                 .collect();
                             let fresh = wanted.len();
+                            let prev_errors = std::mem::take(&mut self.spell_errors);
                             self.spell_errors =
                                 wanted.into_iter().filter(|e| still_there(e)).collect();
                             if self.spell_errors.len() < fresh {
@@ -8154,7 +8377,11 @@ impl App {
                                 self.spell_signature = None;
                                 retry_spell_later();
                             }
-                            self.spell_errors_epoch = self.spell_errors_epoch.wrapping_add(1);
+                            if self.spell_errors == prev_errors {
+                                self.skip_this_update = true;
+                            } else {
+                                self.spell_errors_epoch = self.spell_errors_epoch.wrapping_add(1);
+                            }
                         }
                         Err(error) => {
                             tracing::warn!(%error, "spell check failed");
@@ -8162,8 +8389,11 @@ impl App {
                             // already covered, but no result arrived.
                             self.spell_signature = None;
                             retry_spell_later();
+                            self.skip_this_update = true;
                         }
                     }
+                } else {
+                    self.skip_this_update = true;
                 }
             }
             Message::SpellReplace { span, replacement } => {
@@ -8201,10 +8431,14 @@ impl App {
                 self.spell_errors_epoch = self.spell_errors_epoch.wrapping_add(1);
             }
             Message::SpellIgnoreDocument(word) => {
-                self.spell_ignored_document.insert(word.to_lowercase());
-                self.spell_errors
-                    .retain(|error| !error.word.eq_ignore_ascii_case(&word));
-                self.spell_errors_epoch = self.spell_errors_epoch.wrapping_add(1);
+                let lower = word.trim().to_lowercase();
+                if let Some(doc) = self.doc.as_mut() {
+                    let result = doc.edit(|editor| editor.ignore_word(&lower));
+                    self.spell_errors
+                        .retain(|error| error.word.to_lowercase() != lower);
+                    self.spell_errors_epoch = self.spell_errors_epoch.wrapping_add(1);
+                    return self.finish_edit(result);
+                }
             }
             Message::SpellAddWord(word) => {
                 let lower = word.to_lowercase();
@@ -8215,7 +8449,7 @@ impl App {
                     tracing::warn!(%error, "could not add the word to the personal dictionary");
                 }
                 self.spell_errors
-                    .retain(|error| !error.word.eq_ignore_ascii_case(&word));
+                    .retain(|error| error.word.to_lowercase() != lower);
                 self.spell_errors_epoch = self.spell_errors_epoch.wrapping_add(1);
             }
             Message::Keyboard(event) => return self.on_keyboard(event),
@@ -8291,6 +8525,7 @@ impl App {
             }
             Message::BlinkTick(now) => self.on_blink_tick(now),
             Message::WindowFocus(focused) => {
+                let changed = self.window_focused != focused;
                 self.window_focused = focused;
                 // Out of focus the window idles at one frame a second.
                 // (Not in the scripted autoscroll and benchmark runs, which are measured unattended.)
@@ -8302,13 +8537,17 @@ impl App {
                     // the desktop's theme while Libertum was behind other windows.
                     let detect = Self::detect_fallback_theme();
                     self.caret_on = true;
-                    self.caret_activity = Instant::now();
+                    let now = Instant::now();
+                    self.caret_activity = now;
+                    note_caret_activity(now);
                     return detect;
                 }
                 if focused {
                     // Back in front: a solid caret that blinks for the usual few seconds.
                     self.caret_on = true;
-                    self.caret_activity = Instant::now();
+                    let now = Instant::now();
+                    self.caret_activity = now;
+                    note_caret_activity(now);
                 } else if self.dirty {
                     // Leaving the window is when work is most at risk: snapshot it now
                     // (rate-limited on large docs to prevent rapid Alt-Tab thrashing).
@@ -8319,6 +8558,11 @@ impl App {
                     if !cooldown {
                         return self.update(Message::AutosaveTick);
                     }
+                    if !changed {
+                        self.skip_this_update = true;
+                    }
+                } else if !changed {
+                    self.skip_this_update = true;
                 }
             }
             Message::Frame(now) => {
@@ -8889,10 +9133,27 @@ impl App {
                 height,
             } => return self.on_player_click(url, title, x, y, width, height),
             Message::MusicLoaded(url, result) => return self.on_music_loaded(url, result),
-            Message::MusicTick => self.music.snap = self.music.player.snapshot(),
+            Message::MusicTick => {
+                let fresh = self.music.player.snapshot();
+                let same_sec = fresh.position.as_secs() == self.music.snap.position.as_secs()
+                    && fresh.duration.map(|d| d.as_secs())
+                        == self.music.snap.duration.map(|d| d.as_secs());
+                if same_sec
+                    && fresh.playing == self.music.snap.playing
+                    && fresh.clip == self.music.snap.clip
+                    && fresh.error == self.music.snap.error
+                {
+                    self.skip_this_update = true;
+                }
+                self.music.snap = fresh;
+            }
             Message::ChecklistTick => {
                 // The quiet period is over: score now, past the shortcuts that wait for it.
+                let before = self.checklist.rows.clone();
                 self.refresh_checklist(true);
+                if self.checklist.rows == before {
+                    self.skip_this_update = true;
+                }
             }
             Message::GoToNote(block, index) => {
                 if let Some(doc) = self.doc.as_mut() {
@@ -9061,9 +9322,9 @@ impl App {
             }
         }
         self.reanchor(old, old_vp);
-        self.refresh_document();
+        self.refresh_document_if_visible();
         self.refresh_view();
-        self.refresh_format();
+        self.refresh_format_if_visible();
         if !on {
             // The sidebar lists did not follow the document while it was hidden.
             self.refresh_checklist(true);
@@ -9086,6 +9347,12 @@ impl App {
         self.state.toggle_sidebar();
         // A sidebar that was hidden did not follow the document: catch up on showing it.
         self.refresh_checklist(true);
+        if self.format_dirty {
+            self.refresh_format();
+        }
+        if self.document_dirty {
+            self.refresh_document();
+        }
         self.persist_sidebar();
     }
 
@@ -9649,7 +9916,34 @@ impl App {
         }
     }
 
+    fn format_pane_visible(&self) -> bool {
+        self.state.sidebar_visible
+            && self.state.inspector == Inspector::Format
+            && !self.state.focus
+            && self.beta.is_none()
+    }
+
+    fn document_pane_visible(&self) -> bool {
+        self.state.sidebar_visible
+            && self.state.inspector == Inspector::Document
+            && !self.state.focus
+            && self.beta.is_none()
+    }
+
+    fn refresh_format_if_visible(&mut self) {
+        if !self.format_pane_visible() {
+            self.format_dirty = true;
+            return;
+        }
+        self.refresh_format_now();
+    }
+
     fn refresh_format(&mut self) {
+        self.refresh_format_now();
+    }
+
+    fn refresh_format_now(&mut self) {
+        self.format_dirty = false;
         let Some(doc) = &self.doc else {
             return;
         };
@@ -10048,7 +10342,28 @@ impl App {
 
     /// Reads the document's page setup and document-wide switches back into the inspector, so
     /// the controls show the document rather than a copy of their last click.
+    fn refresh_document_if_visible(&mut self) {
+        if let Some(doc) = &self.doc {
+            // Keep the toolbar's pageless checkmark current even when the inspector is hidden.
+            self.state.pageless = if self.state.focus {
+                self.state.focus_restore_pageless
+            } else {
+                doc.pageless
+            };
+        }
+        if !self.document_pane_visible() && !self.format_pane_visible() {
+            self.document_dirty = true;
+            return;
+        }
+        self.refresh_document_now();
+    }
+
     fn refresh_document(&mut self) {
+        self.refresh_document_now();
+    }
+
+    fn refresh_document_now(&mut self) {
+        self.document_dirty = false;
         let Some(doc) = &self.doc else {
             return;
         };
@@ -10091,6 +10406,14 @@ impl App {
             let _ = write!(&mut d.page_colour_hex, "#{r:02X}{g:02X}{b:02X}");
         } else {
             d.page_colour_hex.clear();
+        }
+        self.refresh_section();
+    }
+
+    fn refresh_section_if_visible(&mut self) {
+        if !self.document_pane_visible() && !self.format_pane_visible() {
+            self.document_dirty = true;
+            return;
         }
         self.refresh_section();
     }
@@ -10227,6 +10550,7 @@ impl App {
                 page_count: doc.page_total(),
                 scale_factor: self.scale_factor,
                 scroll: self.scroll,
+                live: self.live_scroll.clone(),
                 source: doc.source.clone(),
                 paper: crate::pagetheme::paper(
                     if self.beta.is_some() {
@@ -10333,21 +10657,22 @@ impl App {
             search: &self.characters.search,
             expanded: &self.characters.expanded,
         };
-        if let Some(sidebar) = inspector::view(
-            &self.state,
-            headings,
-            &self.collapsed_headings,
-            NotesPane {
-                tab: self.checklist.tab,
-                entries: notes,
-                checklist,
-                characters,
-            },
-            bookmarks,
-            draft,
-            t,
-        ) && self.beta.is_none()
+        if self.beta.is_none()
             && !focus
+            && let Some(sidebar) = inspector::view(
+                &self.state,
+                headings,
+                &self.collapsed_headings,
+                NotesPane {
+                    tab: self.checklist.tab,
+                    entries: notes,
+                    checklist,
+                    characters,
+                },
+                bookmarks,
+                draft,
+                t,
+            )
         {
             main = main.push(sidebar);
         }
@@ -13177,48 +13502,6 @@ fn save_filters(current: Format) -> Vec<(&'static str, &'static str)> {
     out
 }
 
-/// How quickly a wheel glide closes the distance left, per second: about 86% of it in the
-/// first 100 ms and all but a pixel of a notch within a quarter of a second. Fast enough to
-/// feel direct, slow enough that the eye can follow the text.
-const SCROLL_GLIDE_RATE: f32 = 20.0;
-
-/// Trackpad inertia. Events closer together than the window are one gesture; the page is
-/// carried on once none has arrived for the idle time; the velocity decays by this rate per
-/// second (about a sixth of a second to halve; the page travels speed / rate in all); and it
-/// ends below the minimum speed. The cap stops one noisy event from launching the page; it was 12,000 px/s and is now 24,000, so a hard flick travels twice as far.
-const FLING_SAMPLE_WINDOW: f32 = 0.1;
-/// The frame clock keeps running this long (seconds) after the last trackpad event, so a
-/// gesture is drawn on every vsync; after it the window goes back to redrawing only on change.
-const TRACKPAD_ACTIVE: f32 = 0.1;
-const FLING_IDLE: f32 = 0.04;
-const FLING_DECAY_RATE: f32 = 4.0;
-/// How much the newest event counts in the velocity (the rest is what came before). High, so
-/// a finger that slows down or stops is read as slow, not as the fast motion before it.
-const FLING_RECENT_WEIGHT: f32 = 0.8;
-/// Below this the finger was moving too slowly to mean a flick, so the page just stops.
-const FLING_MIN_SPEED: f32 = 300.0;
-/// The glide ends below this speed (under a pixel per frame), and below `FLING_TAIL_SPEED`
-/// it brakes progressively harder, up to `FLING_TAIL_BRAKE` more per second, so it eases out
-/// instead of stopping from a speed the eye can see.
-const FLING_STOP_SPEED: f32 = 10.0;
-const FLING_TAIL_SPEED: f32 = 500.0;
-const FLING_TAIL_BRAKE: f32 = 8.0;
-const FLING_MAX_SPEED: f32 = 24_000.0;
-
-/// `LIBERTUM_SCROLLTRACE=1`: print every trackpad event and glide frame with a timestamp, to
-/// see whether a stuttering fling comes from late input or from uneven frames.
-fn scroll_trace(at: Instant, what: &str) {
-    use std::sync::OnceLock;
-    static ON: OnceLock<(bool, Instant)> = OnceLock::new();
-    let (on, start) = *ON.get_or_init(|| (std::env::var_os("LIBERTUM_SCROLLTRACE").is_some(), at));
-    if on {
-        eprintln!(
-            "[scroll {:>8.1}ms] {what}",
-            at.saturating_duration_since(start).as_secs_f32() * 1000.0
-        );
-    }
-}
-
 /// Page thumbnails: image width, the box a page is fitted into (an A4 page's proportions),
 /// one row's height with its number, the column's width, and how many rendered thumbnails
 /// are kept (about 70 KB each at 100% display scale).
@@ -13371,23 +13654,11 @@ fn write_export(
     Ok(path)
 }
 
-/// Where the pointer last was, in window logical pixels, packed as two `f32`s. It is written on
-/// every move without sending a message (a message would redraw the window), and read when a
-/// widget that is not told where it was clicked, such as the checklist's rows, needs to open
-/// a menu there.
-static CURSOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn note_cursor(position: iced::Point) {
-    let packed = u64::from(position.x.to_bits()) << 32 | u64::from(position.y.to_bits());
-    CURSOR.store(packed, std::sync::atomic::Ordering::Relaxed);
-}
-
+/// Where the pointer last was, in window logical pixels. The event loop keeps it without sending
+/// a message (a message would redraw the window). It is read when a widget that is not told where
+/// it was clicked, such as the checklist's rows, needs to open a menu there.
 fn cursor_position() -> (f32, f32) {
-    let packed = CURSOR.load(std::sync::atomic::Ordering::Relaxed);
-    (
-        f32::from_bits((packed >> 32) as u32),
-        f32::from_bits(packed as u32),
-    )
+    iced_winit::pointer::position()
 }
 
 /// The pointer while the sidebar's edge is held: where it is, and when it is let go.
@@ -13409,10 +13680,6 @@ fn sidebar_drag_event(
 
 fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
     match event {
-        Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-            note_cursor(position);
-            None
-        }
         Event::Keyboard(key) => {
             crate::palm::note_key(&key);
             // `on_keyboard` and `shortcuts::from_event` only act on `KeyPressed`; forwarding

@@ -74,6 +74,49 @@ pub mod frame_cap {
         MAX_FPS.store(fps.unwrap_or(0), Ordering::Relaxed);
     }
 
+    /// Number of top-level `update` calls in the current batch that reported no visible change.
+    static SKIPPED_UPDATES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Whether an `update` in the current batch asked for its frame to be held back.
+    static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// The longest a held frame waits.
+    const HOLD_FOR: Duration = Duration::from_millis(10);
+
+    pub(crate) fn begin_update() {
+        SKIPPED_UPDATES.store(0, Ordering::Relaxed);
+        HOLD.store(false, Ordering::Relaxed);
+    }
+
+    /// Like [`skip_redraw`], but something did change and the rest of it follows in a moment:
+    /// the frame is drawn with the next message that wants one, or after 10 ms at the latest.
+    pub fn hold_redraw() {
+        HOLD.store(true, Ordering::Relaxed);
+        skip_redraw();
+    }
+
+    /// How long the current batch's frame may wait, if it is held.
+    pub(crate) fn hold() -> Option<Duration> {
+        HOLD.load(Ordering::Relaxed).then_some(HOLD_FOR)
+    }
+
+    /// How often pointer movement is worth handling: once per frame.
+    pub(crate) fn pointer_interval() -> Duration {
+        const LONGEST: Duration = Duration::from_millis(15);
+        min_interval().map_or(Duration::from_millis(7), |interval| interval.min(LONGEST))
+    }
+
+    /// Marks the current top-level `update` call as having changed nothing visible.
+    /// `AboutToWait` skips rebuilding the UI and requesting a redraw when every message in the
+    /// batch opts in and no actions were produced.
+    pub fn skip_redraw() {
+        let _ = SKIPPED_UPDATES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn should_skip_redraw(batch_len: usize) -> bool {
+        batch_len > 0 && SKIPPED_UPDATES.load(Ordering::Relaxed) >= batch_len
+    }
+
     /// The shortest time to leave between two frames, or `None` without a ceiling.
     ///
     /// It is 90% of the nominal interval: a frame is presented when the display's vsync lets
@@ -87,6 +130,43 @@ pub mod frame_cap {
             0 => None,
             fps => Some(Duration::from_secs_f64(0.9 / f64::from(fps))),
         }
+    }
+}
+
+/// Where the pointer is, kept without a message per movement (Libertum patch).
+///
+/// Subscriptions do not hear of pointer movement unless [`set_broadcast_moves`] asks for it: each
+/// one woke the executor and the subscription's worker for nothing. Widgets still see it, at most
+/// once per frame.
+pub mod pointer {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// Two `f32`s in logical pixels, packed.
+    static POSITION: AtomicU64 = AtomicU64::new(0);
+    static BROADCAST: AtomicBool = AtomicBool::new(false);
+
+    /// The pointer's last position in the window, in logical pixels.
+    pub fn position() -> (f32, f32) {
+        let packed = POSITION.load(Ordering::Relaxed);
+        (
+            f32::from_bits((packed >> 32) as u32),
+            f32::from_bits(packed as u32),
+        )
+    }
+
+    /// Records the pointer's position. The event loop does this; it is public for tests.
+    pub fn set_position(x: f32, y: f32) {
+        let packed = u64::from(x.to_bits()) << 32 | u64::from(y.to_bits());
+        POSITION.store(packed, Ordering::Relaxed);
+    }
+
+    /// Sends pointer movement to subscriptions too, while something is dragged.
+    pub fn set_broadcast_moves(on: bool) {
+        BROADCAST.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn broadcast_moves() -> bool {
+        BROADCAST.load(Ordering::Relaxed)
     }
 }
 
@@ -577,6 +657,8 @@ async fn run_instance<P>(
 
     let mut ui_caches = FxHashMap::default();
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
+    let mut uis_need_rebuild = false;
+    let mut last_pointer_move: Option<Instant> = None;
     let mut clipboard = Clipboard::unconnected();
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
@@ -714,7 +796,7 @@ async fn run_instance<P>(
                 }
 
                 let is_first = window_manager.is_empty();
-                let window = window_manager.insert(
+                let mut window = window_manager.insert(
                     id,
                     window,
                     &program,
@@ -738,6 +820,16 @@ async fn run_instance<P>(
                 });
 
                 let logical_size = window.state.logical_size();
+
+                if uis_need_rebuild {
+                    user_interfaces = ManuallyDrop::new(build_user_interfaces(
+                        &program,
+                        &mut window_manager,
+                        std::mem::take(&mut ui_caches),
+                    ));
+                    uis_need_rebuild = false;
+                    window = window_manager.get_mut(id).unwrap();
+                }
 
                 let _ = user_interfaces.insert(
                     id,
@@ -803,6 +895,15 @@ async fn run_instance<P>(
                         }
                     }
                     event::Event::UserEvent(action) => {
+                        if uis_need_rebuild {
+                            user_interfaces =
+                                ManuallyDrop::new(build_user_interfaces(
+                                    &program,
+                                    &mut window_manager,
+                                    std::mem::take(&mut ui_caches),
+                                ));
+                            uis_need_rebuild = false;
+                        }
                         run_action(
                             action,
                             &program,
@@ -860,6 +961,23 @@ async fn run_instance<P>(
                                 Control::ChangeFlow(ControlFlow::WaitUntil(due)),
                             );
                             continue;
+                        }
+
+                        // This frame covers whatever was waiting; widgets ask again below.
+                        window.redraw_at = None;
+
+                        // Ensure user interfaces exist before redrawing (a prior no-op update
+                        // may have deferred rebuilding them).
+                        if uis_need_rebuild {
+                            user_interfaces =
+                                ManuallyDrop::new(build_user_interfaces(
+                                    &program,
+                                    &mut window_manager,
+                                    std::mem::take(&mut ui_caches),
+                                ));
+                            uis_need_rebuild = false;
+                            // Re-fetch `window` after borrowing `window_manager` mutably.
+                            window = window_manager.get_mut(id).unwrap();
                         }
 
                         // Window was resized between redraws
@@ -1233,7 +1351,46 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        // Pointer movement alone is handled once per frame, with the newest
+                        // position (Libertum patch). Any other event flushes it at once, in order.
+                        if messages.is_empty()
+                            && let Some((last_id, _)) = events.last()
+                            && events.iter().all(|(id, event)| {
+                                id == last_id
+                                    && matches!(
+                                        event,
+                                        core::Event::Mouse(mouse::Event::CursorMoved { .. })
+                                    )
+                            })
+                        {
+                            drop(events.drain(..events.len() - 1));
+                            let now = Instant::now();
+                            let due = last_pointer_move
+                                .map(|last| last + frame_cap::pointer_interval())
+                                .filter(|due| now < *due);
+                            if let Some(due) = due {
+                                let due = window_manager
+                                    .redraw_at()
+                                    .map_or(due, |redraw_at| redraw_at.min(due));
+                                let _ = control_sender.start_send(Control::ChangeFlow(
+                                    ControlFlow::WaitUntil(due),
+                                ));
+                                continue;
+                            }
+                            last_pointer_move = Some(now);
+                        }
+
                         let mut uis_stale = false;
+
+                        if uis_need_rebuild && !events.is_empty() {
+                            user_interfaces =
+                                ManuallyDrop::new(build_user_interfaces(
+                                    &program,
+                                    &mut window_manager,
+                                    std::mem::take(&mut ui_caches),
+                                ));
+                            uis_need_rebuild = false;
+                        }
 
                         for (id, window) in window_manager.iter_mut() {
                             let interact_span = debug::interact(id);
@@ -1290,6 +1447,15 @@ async fn run_instance<P>(
                                 .into_iter()
                                 .zip(statuses.into_iter())
                             {
+                                if let core::Event::Mouse(mouse::Event::CursorMoved {
+                                    position,
+                                }) = &event
+                                {
+                                    pointer::set_position(position.x, position.y);
+                                    if !pointer::broadcast_moves() {
+                                        continue;
+                                    }
+                                }
                                 runtime.broadcast(
                                     subscription::Event::Interaction {
                                         window: id,
@@ -1314,44 +1480,71 @@ async fn run_instance<P>(
 
                         if !messages.is_empty() || uis_stale {
                             let cached_interfaces: FxHashMap<_, _> =
-                                ManuallyDrop::into_inner(user_interfaces)
-                                    .into_iter()
-                                    .map(|(id, ui)| (id, ui.into_cache()))
-                                    .collect();
+                                if uis_need_rebuild {
+                                    std::mem::take(&mut ui_caches)
+                                } else {
+                                    ManuallyDrop::into_inner(user_interfaces)
+                                        .into_iter()
+                                        .map(|(id, ui)| (id, ui.into_cache()))
+                                        .collect()
+                                };
+                            user_interfaces =
+                                ManuallyDrop::new(FxHashMap::default());
 
+                            let batch_len = messages.len();
+                            frame_cap::begin_update();
                             let actions = update(
                                 &mut program,
                                 &mut runtime,
                                 &mut messages,
                             );
 
-                            user_interfaces =
-                                ManuallyDrop::new(build_user_interfaces(
-                                    &program,
-                                    &mut window_manager,
-                                    cached_interfaces,
-                                ));
+                            let skip = !uis_stale
+                                && actions.is_empty()
+                                && messages.is_empty()
+                                && frame_cap::should_skip_redraw(batch_len);
 
-                            for action in actions {
-                                run_action(
-                                    action,
-                                    &program,
-                                    &mut runtime,
-                                    &mut compositor,
-                                    &mut events,
-                                    &mut messages,
-                                    &mut clipboard,
-                                    &mut control_sender,
-                                    &mut user_interfaces,
-                                    &mut window_manager,
-                                    &mut ui_caches,
-                                    &mut is_window_opening,
-                                    &mut system_theme,
-                                );
-                            }
+                            if skip {
+                                ui_caches = cached_interfaces;
+                                uis_need_rebuild = true;
 
-                            for (_id, window) in window_manager.iter_mut() {
-                                window.raw.request_redraw();
+                                if let Some(wait) = frame_cap::hold() {
+                                    let due = Instant::now() + wait;
+                                    for (_id, window) in window_manager.iter_mut() {
+                                        window.redraw_at =
+                                            Some(window.redraw_at.map_or(due, |at| at.min(due)));
+                                    }
+                                }
+                            } else {
+                                user_interfaces =
+                                    ManuallyDrop::new(build_user_interfaces(
+                                        &program,
+                                        &mut window_manager,
+                                        cached_interfaces,
+                                    ));
+                                uis_need_rebuild = false;
+
+                                for action in actions {
+                                    run_action(
+                                        action,
+                                        &program,
+                                        &mut runtime,
+                                        &mut compositor,
+                                        &mut events,
+                                        &mut messages,
+                                        &mut clipboard,
+                                        &mut control_sender,
+                                        &mut user_interfaces,
+                                        &mut window_manager,
+                                        &mut ui_caches,
+                                        &mut is_window_opening,
+                                        &mut system_theme,
+                                    );
+                                }
+
+                                for (_id, window) in window_manager.iter_mut() {
+                                    window.raw.request_redraw();
+                                }
                             }
                         }
 

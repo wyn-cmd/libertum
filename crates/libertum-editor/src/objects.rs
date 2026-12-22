@@ -668,19 +668,10 @@ impl Editor {
                 continue;
             };
             let old = paragraph.cross_refs().to_vec();
-            // The new ranges, front to back, as the replaced texts shift what follows.
+            let ranges: Vec<_> = old.iter().map(|r| r.range.clone()).collect();
             let mut new_refs = old.clone();
-            let mut shift = 0isize;
-            for (index, r) in old.iter().enumerate() {
-                let start = (r.range.start as isize + shift) as usize;
-                let len = match changes.iter().find(|(i, _)| *i == index) {
-                    Some((_, text)) => {
-                        shift += text.len() as isize - r.range.len() as isize;
-                        text.len()
-                    }
-                    None => r.range.len(),
-                };
-                new_refs[index].range = start..start + len;
+            for (r, range) in new_refs.iter_mut().zip(shifted_ranges(&ranges, &changes)) {
+                r.range = range;
             }
             // Deleting a reference's text drops the reference, and undoing the deletion only
             // brings the text back. Setting the list to itself first makes the undo's last
@@ -692,38 +683,7 @@ impl Editor {
                     cross_refs: old.clone(),
                 },
             )?;
-            // Replace the texts back to front, so earlier offsets stay valid.
-            for (index, text) in changes.iter().rev() {
-                let range = old[*index].range.clone();
-                // The new text keeps the formatting of the old text's first character.
-                let format = paragraph_format_at(self.doc.paragraph(block), range.start);
-                b.apply(
-                    &mut self.doc,
-                    Operation::DeleteRange {
-                        block,
-                        range: range.clone(),
-                    },
-                )?;
-                if !text.is_empty() {
-                    let runs = format
-                        .map(|format| {
-                            vec![Run {
-                                range: 0..text.len(),
-                                format,
-                            }]
-                        })
-                        .unwrap_or_default();
-                    b.apply(
-                        &mut self.doc,
-                        Operation::InsertText {
-                            block,
-                            offset: range.start,
-                            text: text.clone(),
-                            format: Some(runs),
-                        },
-                    )?;
-                }
-            }
+            self.replace_field_texts(&mut b, block, &ranges, &changes)?;
             b.apply(
                 &mut self.doc,
                 Operation::SetCrossRefs {
@@ -1256,19 +1216,10 @@ impl Editor {
                 continue;
             };
             let old = paragraph.date_fields().to_vec();
-            // The new ranges, front to back, as the replaced texts shift what follows.
+            let ranges: Vec<_> = old.iter().map(|f| f.range.clone()).collect();
             let mut new_fields = old.clone();
-            let mut shift = 0isize;
-            for (index, field) in old.iter().enumerate() {
-                let start = (field.range.start as isize + shift) as usize;
-                let len = match changes.iter().find(|(i, _)| *i == index) {
-                    Some((_, text)) => {
-                        shift += text.len() as isize - field.range.len() as isize;
-                        text.len()
-                    }
-                    None => field.range.len(),
-                };
-                new_fields[index].range = start..start + len;
+            for (field, range) in new_fields.iter_mut().zip(shifted_ranges(&ranges, &changes)) {
+                field.range = range;
             }
             // Setting the list to itself first makes the undo's last step restore the old
             // fields over the restored text (the same trick cross-references use).
@@ -1279,36 +1230,7 @@ impl Editor {
                     date_fields: old.clone(),
                 },
             )?;
-            for (index, text) in changes.iter().rev() {
-                let range = old[*index].range.clone();
-                let format = paragraph_format_at(self.doc.paragraph(block), range.start);
-                b.apply(
-                    &mut self.doc,
-                    Operation::DeleteRange {
-                        block,
-                        range: range.clone(),
-                    },
-                )?;
-                if !text.is_empty() {
-                    let runs = format
-                        .map(|format| {
-                            vec![Run {
-                                range: 0..text.len(),
-                                format,
-                            }]
-                        })
-                        .unwrap_or_default();
-                    b.apply(
-                        &mut self.doc,
-                        Operation::InsertText {
-                            block,
-                            offset: range.start,
-                            text: text.clone(),
-                            format: Some(runs),
-                        },
-                    )?;
-                }
-            }
+            self.replace_field_texts(&mut b, block, &ranges, &changes)?;
             b.apply(
                 &mut self.doc,
                 Operation::SetDateTimeFields {
@@ -1324,4 +1246,65 @@ impl Editor {
         };
         Ok(b.dirty)
     }
+
+    /// Puts the new text of each changed field (by index into `ranges`) in place of the old.
+    fn replace_field_texts(
+        &mut self,
+        b: &mut EditBuilder,
+        block: BlockId,
+        ranges: &[std::ops::Range<usize>],
+        changes: &[(usize, String)],
+    ) -> Result<(), EditorError> {
+        // Back to front, so earlier offsets stay valid.
+        for (index, text) in changes.iter().rev() {
+            let range = ranges[*index].clone();
+            // The new text keeps the formatting of the old text's first character.
+            let format = paragraph_format_at(self.doc.paragraph(block), range.start);
+            let offset = range.start;
+            b.apply(&mut self.doc, Operation::DeleteRange { block, range })?;
+            if !text.is_empty() {
+                let runs = format
+                    .map(|format| {
+                        vec![Run {
+                            range: 0..text.len(),
+                            format,
+                        }]
+                    })
+                    .unwrap_or_default();
+                b.apply(
+                    &mut self.doc,
+                    Operation::InsertText {
+                        block,
+                        offset,
+                        text: text.clone(),
+                        format: Some(runs),
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where each of `ranges` (front to back) is once the texts in `changes` replaced theirs.
+fn shifted_ranges(
+    ranges: &[std::ops::Range<usize>],
+    changes: &[(usize, String)],
+) -> Vec<std::ops::Range<usize>> {
+    let mut shift = 0isize;
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(index, range)| {
+            let start = (range.start as isize + shift) as usize;
+            let len = match changes.iter().find(|(i, _)| *i == index) {
+                Some((_, text)) => {
+                    shift += text.len() as isize - range.len() as isize;
+                    text.len()
+                }
+                None => range.len(),
+            };
+            start..start + len
+        })
+        .collect()
 }

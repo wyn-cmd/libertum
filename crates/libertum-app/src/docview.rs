@@ -421,6 +421,9 @@ struct PageMapInner {
     /// First page whose geometry can have changed in the latest generation. A text edit deep
     /// in a document leaves every earlier page alone, so the canvas copies that prefix.
     changed_from: usize,
+    /// Exclusive upper bound when re-pagination converged on an existing break (`None` means
+    /// through the end of the document).
+    changed_to: Option<usize>,
 }
 
 /// What the UI knows about pagination, without touching the layout lock.
@@ -448,6 +451,12 @@ impl PageMap {
         lock(&self.0).changed_from
     }
 
+    /// Exclusive upper bound of pages that can have changed in the current generation, if
+    /// re-pagination converged.
+    pub fn changed_to(&self) -> Option<usize> {
+        lock(&self.0).changed_to
+    }
+
     /// Recomputes every known page hash from the layout and republishes completeness.
     pub fn refresh(&self, state: &LayoutState) {
         let mut m = lock(&self.0);
@@ -457,6 +466,7 @@ impl PageMap {
         m.complete = state.is_complete();
         m.generation = m.generation.wrapping_add(1);
         m.changed_from = 0;
+        m.changed_to = None;
     }
 
     /// Recomputes hashes from `from` onward after an edit that cannot change earlier pages.
@@ -494,6 +504,7 @@ impl PageMap {
         m.complete = state.is_complete();
         m.generation = m.generation.wrapping_add(1);
         m.changed_from = from;
+        m.changed_to = to;
     }
 
     /// Publishes the end of pagination. Only pages whose content depends on the final page
@@ -985,6 +996,10 @@ struct Pins {
 struct RenderQueue {
     inner: Mutex<Queue>,
     wake: Condvar,
+    /// How many times the worker has announced finished strips ([`DocEvent::PageReady`]).
+    ready: std::sync::atomic::AtomicU64,
+    /// `ready` as it was when the last frame was drawn.
+    drawn: std::sync::atomic::AtomicU64,
 }
 
 // ---------------------------------------------------------------- DocView
@@ -1022,6 +1037,28 @@ pub struct PageBands {
 }
 
 impl PageSource {
+    /// Call before reading strips for a frame, and give the result to [`Self::frame_drawn`].
+    pub fn frame_started(&self) -> u64 {
+        self.queue.ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn frame_drawn(&self, started: u64) {
+        self.queue
+            .drawn
+            .store(started, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the last frame was drawn after every strip announced so far was in the cache.
+    pub fn ready_strips_are_drawn(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.queue.drawn.load(Acquire) >= self.queue.ready.load(Acquire)
+    }
+
+    /// Whether a laid-out page still has strips to render at `scale`.
+    pub fn is_pending(&self, page: usize, scale: f32) -> bool {
+        self.pages.hash(page).is_some() && !self.has_exact(page, scale)
+    }
+
     /// The strips to draw for `page` at `scale`.
     pub fn bands(&self, page: usize, scale: f32) -> PageBands {
         let mut out = PageBands::default();
@@ -1419,6 +1456,29 @@ pub struct DocView {
     /// page map publishes a new layout state (see [`PageMap::generation`]). Without this the
     /// whole document's geometry was rebuilt several times per scroll event.
     page_views: Mutex<Option<PageViews>>,
+    /// Cached music player overlays so scrolling within the same pages or blinking the caret
+    /// never locks the layout or scans decorations.
+    players_cache: Mutex<Option<PlayersCache>>,
+    /// Whether a music player has been in the document since it was opened. While it is false
+    /// nothing looks for players. It is kept up by [`Self::sync`] as paragraphs change, and stays
+    /// true once set because finding out that the last player went would mean reading every paragraph.
+    has_players: bool,
+}
+
+/// Whether `paragraph` holds a music player.
+fn holds_player(paragraph: &libertum_model::Paragraph) -> bool {
+    paragraph.images().iter().any(|image| {
+        image
+            .link()
+            .is_some_and(|link| link.kind == libertum_model::MediaKind::Audio)
+    })
+}
+
+struct PlayersCache {
+    generation: u64,
+    revision: u64,
+    pages: std::ops::Range<usize>,
+    spots: Vec<PlayerSpot>,
 }
 
 struct PageViews {
@@ -1543,6 +1603,7 @@ impl DocView {
             .map(|p| p.text().chars().count())
             .sum();
         let word_count = document.word_count();
+        let has_players = document.paragraphs().any(holds_player);
         let estimated_pages = estimated_pages_for(chars, &geometry);
         let options = resolve_layout_options(options, estimated_pages);
 
@@ -1626,6 +1687,8 @@ impl DocView {
                 style_epoch: 0,
                 thumbs: libertum_render::PageRenderer::new(0),
                 page_views: Mutex::new(None),
+                players_cache: Mutex::new(None),
+                has_players,
             },
             rx,
         )
@@ -1677,6 +1740,7 @@ impl DocView {
         let generation = self.source.pages.generation();
         let known = self.source.pages.known_pages();
         let changed_from = self.source.pages.changed_from();
+        let changed_to = self.source.pages.changed_to();
         let mut slot = self
             .page_views
             .lock()
@@ -1689,17 +1753,17 @@ impl DocView {
             // or used heights. Reuse the exact same `Arc`s so `MetricsCache`'s `Arc::ptr_eq`
             // stays hot and skips rebuilding `Metrics` in O(pages) on every keystroke.
             if known == views.known {
-                let start =
+                let (start, end) =
                     if views.generation.wrapping_add(1) == generation && changed_from <= known {
-                        changed_from
+                        (changed_from, changed_to.unwrap_or(known).min(known))
                     } else {
-                        0
+                        (0, known)
                     };
                 let layout = self
                     .layout
                     .read()
                     .unwrap_or_else(|error| error.into_inner());
-                let unchanged = (start..known).all(|page| {
+                let unchanged = (start..end).all(|page| {
                     layout.physical_page_geometry(page) == views.geometries[page]
                         && layout.page_used_height(page).to_bits() == views.used[page].to_bits()
                 });
@@ -1975,7 +2039,13 @@ impl DocView {
         let language = doc.sections.first().and_then(|s| s.language.as_deref());
         let language2 = doc.sections.first().and_then(|s| s.language2.as_deref());
         let vertical = !self.pageless && doc.sections.first().is_some_and(|s| s.vertical);
+        // Every new or changed paragraph gets a snapshot, so a player that is inserted, pasted or
+        // brought back by an undo is seen here.
+        let has_players = std::cell::Cell::new(self.has_players);
         let snap = |p: &libertum_model::Paragraph| {
+            if !has_players.get() && holds_player(p) {
+                has_players.set(true);
+            }
             let mut s = ParagraphSnapshot::from_model(p, &doc.styles, language);
             s.add_language(language2);
             s.set_vertical(vertical);
@@ -2255,6 +2325,7 @@ impl DocView {
                 }
             });
         }
+        self.has_players = has_players.get();
         if relayout {
             self.restart_paginator();
         }
@@ -2343,7 +2414,7 @@ impl DocView {
     pub fn image_rects(&self, page: usize) -> Vec<(f32, f32, f32, f32)> {
         let layout = self.layout.read().unwrap_or_else(|e| e.into_inner());
         layout
-            .page_decorations(page)
+            .image_decorations(page)
             .into_iter()
             .filter_map(|decoration| match decoration {
                 libertum_layout::Decoration::Image {
@@ -2414,7 +2485,7 @@ impl DocView {
             let layout = self.layout.read().unwrap_or_else(|e| e.into_inner());
             let (x_pt, y_pt) = sheet_to_layout(&layout, page, x_pt, y_pt);
             layout
-                .page_decorations(page)
+                .image_decorations(page)
                 .into_iter()
                 .find_map(|decoration| match decoration {
                     libertum_layout::Decoration::Image {
@@ -2444,14 +2515,27 @@ impl DocView {
     /// The music players on `pages`, in page points on the sheet. A player is a picture one
     /// text line wide and [`PLAYER_ASPECT`] times as wide as high whose paragraph holds an audio link.
     pub fn players_on(&self, pages: std::ops::Range<usize>) -> Vec<PlayerSpot> {
+        if !self.has_players {
+            return Vec::new();
+        }
+        let generation = self.source.pages.generation();
+        let revision = self.editor.document().revision();
+        if let Some(cached) = lock(&self.players_cache).as_ref()
+            && cached.generation == generation
+            && cached.revision == revision
+            && cached.pages == pages
+        {
+            return cached.spots.clone();
+        }
         /// A picture that is shaped like a player: its page, rectangle and image hash.
         type Candidate = (usize, (f32, f32, f32, f32), u64);
         let candidates: Vec<Candidate> = {
             let layout = self.layout.read().unwrap_or_else(|e| e.into_inner());
             pages
+                .clone()
                 .flat_map(|page| {
                     layout
-                        .page_decorations(page)
+                        .image_decorations(page)
                         .into_iter()
                         .filter_map(|decoration| match decoration {
                             libertum_layout::Decoration::Image {
@@ -2474,7 +2558,7 @@ impl DocView {
                 })
                 .collect()
         };
-        candidates
+        let spots: Vec<PlayerSpot> = candidates
             .into_iter()
             .filter_map(|(page, (x, y, width, height), hash)| {
                 let (block, _) = self.hit_test(page, x + width / 2.0, y + height / 2.0)?;
@@ -2496,7 +2580,14 @@ impl DocView {
                     title: image.alt.clone(),
                 })
             })
-            .collect()
+            .collect();
+        *lock(&self.players_cache) = Some(PlayersCache {
+            generation,
+            revision,
+            pages,
+            spots: spots.clone(),
+        });
+        spots
     }
 
     /// The player under a page point, if any.
@@ -3114,9 +3205,21 @@ fn spawn_render_worker(
                         format!("{rendered} page(s)")
                     });
                 }
-                if (rendered > 0 || plan_changed) && tx.unbounded_send(DocEvent::PageReady).is_err()
-                {
-                    return;
+                if rendered > 0 || plan_changed {
+                    let is_visible = {
+                        let q = lock(&queue.inner);
+                        q.visible.is_empty() || q.visible.contains(&page)
+                    };
+                    if is_visible {
+                        // After the strips are in the cache: a frame that reads this count shows
+                        // them.
+                        queue
+                            .ready
+                            .fetch_add(1, std::sync::atomic::Ordering::Release);
+                        if tx.unbounded_send(DocEvent::PageReady).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         });
@@ -3979,6 +4082,50 @@ mod tests {
             Some("https://a.example/t.mp3".into())
         );
         assert!(view.player_at(0, 1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn a_document_without_music_is_never_searched_for_players() {
+        use libertum_model::{BlockId, Document, Media, MediaKind, MediaLink, Paragraph};
+        let (mut view, _events) = DocView::open(Document::from_paragraphs(vec![Paragraph::new(
+            BlockId(1),
+            "Only words",
+        )]));
+        let _ = view.edit(|ed| ed.insert_text(" and more"));
+        assert!(view.players_on(0..1).is_empty());
+        assert!(!view.has_players);
+        assert!(lock(&view.players_cache).is_none(), "nothing was looked up");
+
+        // Inserting a player turns the search on; undo and redo keep it right.
+        let media =
+            std::sync::Arc::new(Media::new(libertum_model::test_png_header(88, 8)).expect("png"));
+        let link = MediaLink {
+            url: "https://a.example/t.mp3".into(),
+            kind: MediaKind::Audio,
+        };
+        let _ = view.edit(|ed| ed.insert_player(media, 440.0, 440.0 / PLAYER_ASPECT, &link, "T"));
+        assert!(view.has_players);
+        assert_eq!(view.players_on(0..1).len(), 1);
+        assert!(view.undo().expect("undo"));
+        assert!(view.players_on(0..1).is_empty());
+        assert!(view.redo().expect("redo"));
+        assert_eq!(view.players_on(0..1).len(), 1);
+    }
+
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    fn time_player_search() {
+        let (mut view, _events) = DocView::open_demo();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for on in [true, false] {
+            view.has_players = on;
+            let start = std::time::Instant::now();
+            for _ in 0..2000 {
+                *lock(&view.players_cache) = None;
+                std::hint::black_box(view.players_on(0..3));
+            }
+            println!("has_players={on}: {:?} each", start.elapsed() / 2000);
+        }
     }
 
     /// Select All then Bold touches every paragraph: the layout is swapped in at once, the

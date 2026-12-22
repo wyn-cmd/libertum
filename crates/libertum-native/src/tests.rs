@@ -451,6 +451,34 @@ fn a_second_language_survives_a_round_trip() {
 }
 
 #[test]
+fn ignored_words_survive_a_round_trip_and_default_empty() {
+    let mut document = Document::from_paragraphs(vec![Paragraph::new(BlockId(1), "Hi")]);
+    let plain = Native::new(document.clone()).to_bytes().expect("save");
+    assert!(
+        Native::parse(&plain)
+            .expect("read")
+            .document()
+            .ignored_words()
+            .is_empty()
+    );
+    document.set_ignored_words(
+        ["Kael'thas", "lorecraft", "привітт"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    let bytes = Native::new(document).to_bytes().expect("save");
+    let read = Native::parse(&bytes).expect("read");
+    let words: Vec<&str> = read
+        .document()
+        .ignored_words()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(words, ["kael'thas", "lorecraft", "привітт"]);
+}
+
+#[test]
 fn saved_characters_survive_a_round_trip_and_are_left_out_when_there_are_none() {
     let mut cast = libertum_model::Characters::default();
     cast.set_fandoms(["Tides".to_owned()]);

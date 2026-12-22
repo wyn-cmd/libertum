@@ -53,11 +53,9 @@ pub fn view<'a>(
         let yours = user_templates_section(selected_user, user_templates, t);
         if !recents.is_empty() {
             let recents_col = recent_list(recents, t);
-            if size.width >= 1100.0 {
+            if size.width >= 860.0 {
                 let left = column![cards, yours].spacing(32);
-                row![left, space().width(Length::Fill), recents_col]
-                    .spacing(48)
-                    .into()
+                row![left, recents_col].spacing(48).into()
             } else {
                 column![cards, yours, recents_col].spacing(28).into()
             }
@@ -299,7 +297,7 @@ fn recent_list<'a>(recents: &[std::path::PathBuf], t: Tokens) -> Element<'a, Mes
     });
     column![
         text(s::HOME_RECENT).size(13).font(bold()).color(t.text),
-        container(rows).width(Length::Fixed(360.0)),
+        container(rows).width(Length::Fill).max_width(360.0),
     ]
     .spacing(8)
     .into()
