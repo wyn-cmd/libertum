@@ -1442,7 +1442,9 @@ fn blink_ticks() -> UnboundedReceiver<Instant> {
                                 let since = now.saturating_duration_since(last_activity);
                                 if since >= BLINK_TIMEOUT {
                                     *deadline = None;
-                                    continue;
+                                    // One last tick, so a caret that had just blinked off
+                                    // comes back before the timer parks.
+                                    break now;
                                 }
                                 if since < BLINK_INTERVAL {
                                     *deadline = Some(last_activity + BLINK_INTERVAL);

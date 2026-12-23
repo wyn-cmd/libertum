@@ -149,7 +149,8 @@ impl Motion {
 
     /// Advances the page to `now`, inside `0..=max`.
     pub fn step(&mut self, now: Instant, max: (f32, f32)) {
-        let dt = self
+        let skew_behind = self.last_frame.is_some_and(|last| last > now);
+        let mut dt = self
             .last_frame
             .map_or(0.0, |last| {
                 now.saturating_duration_since(last).as_secs_f32()
@@ -163,8 +164,18 @@ impl Motion {
             self.clamp(max);
         }
         self.fling_step(now, dt, max);
-        if dt == 0.0 || self.pending == (0.0, 0.0) {
+        if self.pending == (0.0, 0.0) {
             return;
+        }
+        // A refresh-slot timestamp can sit a few milliseconds behind the `Instant::now()`
+        // stamped when the wheel notch arrived. Take a small first step instead of stalling
+        // the whole frame.
+        if dt == 0.0 {
+            if skew_behind {
+                dt = 1.0 / 120.0;
+            } else {
+                return;
+            }
         }
         let fraction = 1.0 - (-SCROLL_GLIDE_RATE * dt).exp();
         let step = |pending: f32| {
@@ -342,6 +353,28 @@ impl LiveScroll {
         shared.published.then_some(shared.motion.scroll)
     }
 
+    /// Moves the page directly during a scrollbar drag without rebuilding the whole UI on
+    /// every pointer move. Returns `None` if no position has been published yet, otherwise
+    /// `Some(due)` telling whether [`SYNC_EVERY`] has elapsed since the last sync.
+    pub fn drag_to(&self, scroll: (f32, f32), now: Instant) -> Option<bool> {
+        let mut shared = self.lock();
+        if !shared.published {
+            return None;
+        }
+        shared.motion.scroll = scroll;
+        shared.motion.pending = (0.0, 0.0);
+        shared.motion.queued = (0.0, 0.0);
+        shared.motion.fling = (0.0, 0.0);
+        shared.motion.gliding = false;
+        shared.motion.trackpad_at = None;
+        shared.motion.last_frame = None;
+        shared.moved = true;
+        let due = shared
+            .synced
+            .is_none_or(|at| now.saturating_duration_since(at) >= SYNC_EVERY);
+        Some(due)
+    }
+
     /// A wheel event while the page already moves. Returns false when it is at rest: the app then
     /// has to hear of it (it closes menus, and a benchmark run refuses it).
     pub fn wheel(&self, delta: (f32, f32), stepped: bool, now: Instant, max: (f32, f32)) -> bool {
@@ -437,5 +470,32 @@ mod tests {
         assert!(!live.wheel((0.0, 30.0), false, now, MAX), "at rest");
         assert_eq!(live.frame(now, MAX), FrameStep::Still);
         assert!(live.take().is_none());
+    }
+
+    #[test]
+    fn wheel_notch_moves_even_when_frame_slot_is_behind_event_time() {
+        let start = Instant::now();
+        let mut motion = Motion::default();
+        motion.wheel((0.0, 200.0), true, start + ms(5), MAX);
+        motion.step(start, MAX);
+        assert!(
+            motion.scroll.1 > 0.0,
+            "first wheel frame should advance instead of stalling on dt == 0"
+        );
+    }
+
+    #[test]
+    fn scrollbar_drag_updates_live_scroll_and_clears_inertia() {
+        let start = Instant::now();
+        let mut motion = Motion::default();
+        motion.wheel((0.0, 300.0), true, start, MAX);
+        let live = LiveScroll::default();
+        live.publish(motion);
+        assert_eq!(live.drag_to((0.0, 1200.0), start), Some(false));
+        assert_eq!(live.scroll(), Some((0.0, 1200.0)));
+        let (taken, _) = live.take().expect("drag moved scroll");
+        assert_eq!(taken.scroll, (0.0, 1200.0));
+        assert_eq!(taken.pending, (0.0, 0.0));
+        assert_eq!(taken.fling, (0.0, 0.0));
     }
 }
