@@ -10,7 +10,6 @@ libertum-model = { workspace = true }
 libertum-formats-common = { workspace = true }
 html5ever = { workspace = true }
 zip = { workspace = true }
-quick-xml = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

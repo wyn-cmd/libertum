@@ -40,7 +40,7 @@ mod window;
 /// dropping input. The ceiling can only lower the rate: with vsync the display's refresh rate
 /// still applies.
 pub mod frame_cap {
-    use crate::core::time::Duration;
+    use crate::core::time::{Duration, Instant};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Frames per second; 0 means no ceiling.
@@ -117,12 +117,173 @@ pub mod frame_cap {
         batch_len > 0 && SKIPPED_UPDATES.load(Ordering::Relaxed) >= batch_len
     }
 
-    /// The shortest time to leave between two frames, or `None` without a ceiling.
+    /// The time from one frame slot to the next, or `None` when nothing holds frames back.
     ///
-    /// It is 90% of the nominal interval: a frame is presented when the display's vsync lets
-    /// it, so it lands a little before or after the nominal time, and a strict comparison
-    /// would drop every second frame on a display whose rate equals the cap.
-    pub fn min_interval() -> Option<Duration> {
+    /// A cap within 5% of the refresh rate divided by a whole number is timed as exactly that
+    /// many refreshes, so every frame stays up equally long. At the refresh rate itself vsync
+    /// already paces the window, and a timer on top could only make a frame miss its refresh.
+    pub fn slot_interval() -> Option<Duration> {
+        if BACKGROUND.load(Ordering::Relaxed) {
+            return Some(Duration::from_millis(900));
+        }
+        match MAX_FPS.load(Ordering::Relaxed) {
+            0 => None,
+            fps => slot_for(fps, display_fps()),
+        }
+    }
+
+    /// [`slot_interval`] for a cap of `cap` on a display refreshing at `display` Hz.
+    pub fn slot_for(cap: u32, display: Option<f32>) -> Option<Duration> {
+        let cap = f64::from(cap.max(1));
+        let Some(hz) = display.map(f64::from).filter(|hz| *hz > 1.0) else {
+            return Some(Duration::from_secs_f64(1.0 / cap));
+        };
+        if cap >= hz * 0.95 {
+            return None;
+        }
+        let refreshes = (hz / cap).round();
+        let even = (hz / refreshes - cap).abs() <= cap * 0.05;
+        Some(Duration::from_secs_f64(if even {
+            refreshes / hz
+        } else {
+            1.0 / cap
+        }))
+    }
+
+    /// The time from one refresh of the display to the next, if its rate is known.
+    pub(crate) fn refresh_period() -> Option<Duration> {
+        display_fps()
+            .filter(|hz| *hz > 1.0)
+            .map(|hz| Duration::from_secs_f64(1.0 / f64::from(hz)))
+    }
+
+    /// The shortest wait after a frame that was left out: one refresh, as vsync would have made it.
+    pub(crate) fn skipped_interval() -> Duration {
+        refresh_period().unwrap_or(Duration::from_micros(16_667))
+    }
+
+    /// Whether `interval` is a whole number of refreshes, and a rate for things that move.
+    pub(crate) fn is_even(interval: Duration, period: Duration) -> bool {
+        let refreshes = interval.as_secs_f64() / period.as_secs_f64();
+        interval < Duration::from_millis(100) && (refreshes - refreshes.round()).abs() <= 0.01
+    }
+
+    /// Moves `due` to the nearest refresh of the display, given when one of them was.
+    ///
+    /// The window's own timer drifts against the display. Whenever the two came close, frames
+    /// fell now before and now after a refresh and stayed up for one refresh or three instead of
+    /// two, which looks like stutter. `due` is returned as it is when the interval is not a whole
+    /// number of refreshes, or when the known refresh is too long ago to count on from.
+    pub fn on_refresh(
+        due: Instant,
+        interval: Duration,
+        refresh: Instant,
+        period: Duration,
+    ) -> Instant {
+        const TRUSTED_FOR: Duration = Duration::from_secs(1);
+        let since = due.saturating_duration_since(refresh);
+        if !is_even(interval, period) || since > TRUSTED_FOR {
+            return due;
+        }
+        refresh + period.mul_f64((since.as_secs_f64() / period.as_secs_f64()).round())
+    }
+
+    /// Where in the display's refresh cycle frames are drawn (Libertum patch).
+    ///
+    /// A compositor picks frames up at some point of each refresh. A frame handed over close to
+    /// that point is shown now one refresh earlier, now one later. Where the point lies differs
+    /// between compositors and none tells, so this watches when frames are shown and moves to
+    /// another quarter of the cycle when too many stay up for the wrong time.
+    #[derive(Debug, Clone)]
+    pub struct Phase {
+        /// When the last frame was shown.
+        shown: Option<Instant>,
+        /// The quarter of the refresh frames are drawn at.
+        quarter: usize,
+        /// Frames judged at this quarter, and how many of them were uneven.
+        judged: u32,
+        uneven: u32,
+        /// The share of uneven frames each quarter had, once tried.
+        tried: [Option<f32>; 4],
+    }
+
+    impl Default for Phase {
+        fn default() -> Self {
+            Self {
+                shown: None,
+                quarter: 2,
+                judged: 0,
+                uneven: 0,
+                tried: [None; 4],
+            }
+        }
+    }
+
+    impl Phase {
+        /// How many frames are judged at a time.
+        const FRAMES: u32 = 40;
+        /// The share of uneven frames that is put up with. One late frame makes two uneven ones.
+        const TOLERATED: f32 = 0.1;
+
+        /// A frame was shown at `at`; frames are `interval` apart, refreshes `period`.
+        pub fn shown(&mut self, at: Instant, interval: Duration, period: Duration) {
+            let Some(last) = self.shown.replace(at) else {
+                return;
+            };
+            let gap = at.saturating_duration_since(last);
+            // Longer: nothing was drawn for a while, which says nothing about the pace.
+            if gap > interval.mul_f64(2.5) {
+                return;
+            }
+            self.judged += 1;
+            if gap.abs_diff(interval) > period / 2 {
+                self.uneven += 1;
+            }
+            if self.judged < Self::FRAMES {
+                return;
+            }
+
+            let share = self.uneven as f32 / self.judged as f32;
+            self.judged = 0;
+            self.uneven = 0;
+            if share <= Self::TOLERATED {
+                self.tried = [None; 4];
+                return;
+            }
+            let settled = self.tried.iter().all(Option::is_some);
+            self.tried[self.quarter] = Some(share);
+            if settled {
+                // No quarter is good: stay with the least bad one rather than keep moving.
+                return;
+            }
+            // The opposite point of the cycle first, then the two between.
+            self.quarter = [2, 0, 3, 1]
+                .into_iter()
+                .find(|quarter| self.tried[*quarter].is_none())
+                .unwrap_or_else(|| {
+                    let share = |quarter: &usize| self.tried[*quarter].unwrap_or(1.0);
+                    (0..4)
+                        .min_by(|a, b| share(a).total_cmp(&share(b)))
+                        .unwrap_or_default()
+                });
+        }
+
+        /// The nearest moment to `due` at which frames are drawn, or `due` itself when the
+        /// display's refreshes are not known.
+        pub fn align(&self, due: Instant, interval: Duration, period: Duration) -> Instant {
+            self.shown.map_or(due, |shown| {
+                on_refresh(
+                    due,
+                    interval,
+                    shown + period.mul_f64(self.quarter as f64 / 4.0),
+                    period,
+                )
+            })
+        }
+    }
+
+    /// How often work that follows the frame rate is worth doing, or `None` without a ceiling.
+    fn min_interval() -> Option<Duration> {
         if BACKGROUND.load(Ordering::Relaxed) {
             return Some(Duration::from_millis(900));
         }
@@ -135,8 +296,9 @@ pub mod frame_cap {
 
 /// Where the pointer is, kept without a message per movement (Libertum patch).
 ///
-/// Subscriptions do not hear of pointer movement unless [`set_broadcast_moves`] asks for it: each
-/// one woke the executor and the subscription's worker for nothing. Widgets still see it, at most
+/// Subscriptions do not hear of pointer movement or the wheel unless [`set_broadcast_moves`] asks
+/// for it, nor of drawn frames after [`set_broadcast_frames`] turned them off: each event woke a
+/// worker thread for every subscription, for nothing. Widgets still see them all, movement at most
 /// once per frame.
 pub mod pointer {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -144,6 +306,7 @@ pub mod pointer {
     /// Two `f32`s in logical pixels, packed.
     static POSITION: AtomicU64 = AtomicU64::new(0);
     static BROADCAST: AtomicBool = AtomicBool::new(false);
+    static BROADCAST_FRAMES: AtomicBool = AtomicBool::new(true);
 
     /// The pointer's last position in the window, in logical pixels.
     pub fn position() -> (f32, f32) {
@@ -160,7 +323,16 @@ pub mod pointer {
         POSITION.store(packed, Ordering::Relaxed);
     }
 
-    /// Sends pointer movement to subscriptions too, while something is dragged.
+    /// Whether subscriptions hear of each drawn frame. `window::frames` needs it.
+    pub fn set_broadcast_frames(on: bool) {
+        BROADCAST_FRAMES.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn broadcast_frames() -> bool {
+        BROADCAST_FRAMES.load(Ordering::Relaxed)
+    }
+
+    /// Sends pointer movement and the wheel to subscriptions too, while something is dragged.
     pub fn set_broadcast_moves(on: bool) {
         BROADCAST.store(on, Ordering::Relaxed);
     }
@@ -951,16 +1123,63 @@ async fn run_instance<P>(
                         // Frame cap: too soon after the last frame, so wait until it is due.
                         // A resize is never held back.
                         if window.surface_version == window.state.surface_version()
-                            && let Some(interval) = frame_cap::min_interval()
-                            && let Some(last) = window.last_present
-                            && Instant::now() < last + interval
+                            && let Some(interval) = frame_cap::slot_interval().or_else(|| {
+                                window.frame_skipped.then(frame_cap::skipped_interval)
+                            })
                         {
-                            let due = last + interval;
-                            window.redraw_at = Some(due);
-                            let _ = control_sender.start_send(
-                                Control::ChangeFlow(ControlFlow::WaitUntil(due)),
+                            // Slots follow one another, not the end of the last present: that
+                            // added each frame's own render time to the wait, which cost slow
+                            // machines the most and left frames out of step with the display.
+                            const EARLY: core::time::Duration =
+                                core::time::Duration::from_micros(500);
+                            let now = Instant::now();
+                            let period = frame_cap::refresh_period();
+                            // Slower than the display, not just waiting after a skipped frame.
+                            let is_slower =
+                                period.is_some_and(|period| interval > period.mul_f64(1.5));
+                            if let Some(period) = period.filter(|_| is_slower) {
+                                for at in window.raw.take_presented() {
+                                    window.phase.shown(at, interval, period);
+                                }
+                            }
+                            let due = window.frame_slot.map(|slot| {
+                                let due = slot + interval;
+                                period.map_or(due, |period| {
+                                    window.phase.align(due, interval, period)
+                                })
+                            });
+                            if let Some(due) = due
+                                && now + EARLY < due
+                            {
+                                window.redraw_at = Some(due);
+                                // A compositor with nothing to show for one refresh goes to sleep
+                                // and shows the next frame a refresh late now and then. Seen on a
+                                // 120 Hz screen: 5 to 20% of the frames at 60 fps, under 1% with
+                                // this commit in between.
+                                if !window.kept_awake
+                                    && is_slower
+                                    && period.is_some_and(|period| {
+                                        frame_cap::is_even(interval, period)
+                                    })
+                                {
+                                    window.kept_awake = true;
+                                    window.raw.commit_without_frame();
+                                }
+                                let _ = control_sender.start_send(
+                                    Control::ChangeFlow(ControlFlow::WaitUntil(due)),
+                                );
+                                continue;
+                            }
+                            window.kept_awake = false;
+                            // Well past the slot (the window was still): start again from now.
+                            window.frame_slot = Some(
+                                due.filter(|due| {
+                                    now.saturating_duration_since(*due) <= interval / 2
+                                })
+                                .unwrap_or(now),
                             );
-                            continue;
+                        } else {
+                            window.frame_slot = None;
                         }
 
                         // This frame covers whatever was waiting; widgets ask again below.
@@ -1005,8 +1224,12 @@ async fn run_instance<P>(
                                 window.state.surface_version();
                         }
 
+                        // Animations advance by the slot, not by when the timer happened to wake
+                        // the window, so that every frame moves things equally far.
                         let redraw_event = core::Event::Window(
-                            window::Event::RedrawRequested(Instant::now()),
+                            window::Event::RedrawRequested(
+                                window.frame_slot.unwrap_or_else(Instant::now),
+                            ),
                         );
 
                         let cursor = window.state.cursor();
@@ -1163,31 +1386,53 @@ async fn run_instance<P>(
                             window.update_mouse(mouse_interaction);
                         }
 
-                        runtime.broadcast(subscription::Event::Interaction {
-                            window: id,
-                            event: redraw_event,
-                            status: core::event::Status::Ignored,
-                        });
+                        if pointer::broadcast_frames() {
+                            runtime.broadcast(subscription::Event::Interaction {
+                                window: id,
+                                event: redraw_event,
+                                status: core::event::Status::Ignored,
+                            });
+                        }
 
                         window.draw_preedit();
 
                         let present_span = debug::present(id);
+                        // Our iced_wgpu leaves out frames that change nothing.
+                        let mut presented = false;
                         match current_compositor.present(
                             &mut window.renderer,
                             &mut window.surface,
                             window.state.viewport(),
                             window.state.background_color(),
-                            || window.raw.pre_present_notify(),
+                            || {
+                                presented = true;
+                                if window.frame_slot.is_some() {
+                                    window.raw.request_presented();
+                                }
+                                window.raw.pre_present_notify();
+                            },
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                window.frame_skipped = !presented;
+                                if !presented {
+                                    // The next frame has to wait for the refresh this one did
+                                    // not wait for.
+                                    let _ = window.frame_slot.get_or_insert_with(Instant::now);
+                                    window.raw.commit_without_frame();
+                                }
                                 let now = Instant::now();
                                 // The refresh rate is asked for about once a second: reading
                                 // the monitor on every frame would be wasted work.
+                                // Timed on its own clock: measured from the last present it was
+                                // only asked after a still second, so a rate that was unknown
+                                // for the first frame (Wayland has not placed the window yet)
+                                // stayed unknown for as long as the window kept drawing.
                                 if window
-                                    .last_present
+                                    .display_checked
                                     .is_none_or(|last| now.duration_since(last).as_millis() > 1000)
                                 {
+                                    window.display_checked = Some(now);
                                     frame_cap::set_display_millihertz(
                                         window
                                             .raw
@@ -1455,6 +1700,13 @@ async fn run_instance<P>(
                                     if !pointer::broadcast_moves() {
                                         continue;
                                     }
+                                }
+                                if matches!(
+                                    event,
+                                    core::Event::Mouse(mouse::Event::WheelScrolled { .. })
+                                ) && !pointer::broadcast_moves()
+                                {
+                                    continue;
                                 }
                                 runtime.broadcast(
                                     subscription::Event::Interaction {

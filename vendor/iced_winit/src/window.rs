@@ -81,6 +81,11 @@ where
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
                 last_present: None,
+                frame_slot: None,
+                phase: crate::frame_cap::Phase::default(),
+                frame_skipped: false,
+                kept_awake: false,
+                display_checked: None,
                 occluded: false,
                 preedit: None,
                 ime_state: None,
@@ -175,6 +180,16 @@ where
     pub redraw_at: Option<Instant>,
     /// When the last frame was handed to the display (for [`crate::frame_cap`]).
     pub last_present: Option<Instant>,
+    /// The slot the last frame was drawn for (see [`crate::frame_cap::slot_interval`]).
+    pub frame_slot: Option<Instant>,
+    /// Where in the display's refresh cycle frames are drawn.
+    pub phase: crate::frame_cap::Phase,
+    /// The last frame was left out because it changed nothing, so vsync did not pace it.
+    pub frame_skipped: bool,
+    /// The compositor was given an empty commit since the last frame.
+    pub kept_awake: bool,
+    /// When the display's refresh rate was last asked for.
+    pub display_checked: Option<Instant>,
     /// True while the window manager reports this window as completely hidden.
     pub occluded: bool,
     preedit: Option<Preedit<P::Renderer>>,

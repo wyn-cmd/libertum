@@ -52,7 +52,7 @@ For Wayland touchpad pinch zoom, three crates are vendored under `vendor/` with 
 described in `docs/decisions.md`: `winit` 0.30.13 (Apache-2.0 OR MIT, licence in
 `vendor/winit/LICENSE`), `iced_core` 0.14.0 and `iced_winit` 0.14.1 (MIT, licence in
 `vendor/iced_core/LICENSE` and `vendor/iced_winit/LICENSE`). The patches do not change the licence
-terms.
+terms. `iced_wgpu` 0.14.0 (MIT, licence in `vendor/iced_wgpu/LICENSE`) was added on 2026-12-23.
 
 ## Spellchecking (2026-11-15, engine and languages changed 2026-11-23)
 

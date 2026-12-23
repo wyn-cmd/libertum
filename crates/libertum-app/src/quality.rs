@@ -178,18 +178,22 @@ impl Sampler {
 
 /// The rate a frame cap of `cap` actually delivers on a display refreshing at `display` Hz.
 ///
-/// A frame goes out on a vsync, and the cap holds back any frame sooner than 90% of its interval
-/// after the last, so the rate is the display's divided by a whole number: 90 on a 144 Hz screen
-/// lands on every second vsync (72), 60 on 144 Hz on every third (48). Without a known display
-/// the cap is taken at its word.
+/// A cap close to the refresh rate divided by a whole number is paced as exactly that; any other
+/// is paced on its own clock (see `iced_winit::frame_cap::slot_interval`). Neither goes above the
+/// refresh rate. Without a known display the cap is taken at its word.
 pub fn deliverable_fps(cap: u32, display: Option<f32>) -> f32 {
     let cap = cap.max(1) as f32;
-    match display.filter(|hz| *hz > 1.0) {
-        Some(hz) => {
-            let vsyncs = (hz * 0.9 / cap - 1e-3).ceil().max(1.0);
-            hz / vsyncs
-        }
-        None => cap,
+    let Some(hz) = display.filter(|hz| *hz > 1.0) else {
+        return cap;
+    };
+    if cap >= hz * 0.95 {
+        return hz;
+    }
+    let even = hz / (hz / cap).round();
+    if (even - cap).abs() <= cap * 0.05 {
+        even
+    } else {
+        cap
     }
 }
 
@@ -356,17 +360,98 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_delivers_the_display_divided_by_a_whole_number() {
-        assert_eq!(deliverable_fps(90, Some(144.0)), 72.0);
-        assert_eq!(deliverable_fps(60, Some(144.0)), 48.0);
+    fn a_cap_delivers_an_even_share_of_the_display_or_its_own_rate() {
+        assert_eq!(deliverable_fps(90, Some(144.0)), 90.0);
+        assert_eq!(deliverable_fps(60, Some(144.0)), 60.0);
         assert_eq!(deliverable_fps(72, Some(144.0)), 72.0);
+        assert_eq!(deliverable_fps(82, Some(165.0)), 82.5);
         assert_eq!(deliverable_fps(144, Some(144.0)), 144.0);
         assert_eq!(deliverable_fps(60, Some(120.0)), 60.0);
-        assert_eq!(deliverable_fps(60, Some(90.0)), 45.0);
+        assert_eq!(deliverable_fps(60, Some(90.0)), 60.0);
         assert_eq!(deliverable_fps(90, Some(90.0)), 90.0);
         assert_eq!(deliverable_fps(90, Some(60.0)), 60.0);
         assert_eq!(deliverable_fps(30, Some(60.0)), 30.0);
         assert_eq!(deliverable_fps(60, None), 60.0);
+    }
+
+    #[test]
+    fn the_window_paces_frames_at_the_rate_the_governors_expect() {
+        use iced_winit::frame_cap::slot_for;
+        for (cap, hz) in [
+            (60, 120.0),
+            (60, 75.0),
+            (72, 144.0),
+            (82, 165.0),
+            (30, 60.0),
+        ] {
+            let slot = slot_for(cap, Some(hz)).expect("held back").as_secs_f32();
+            let expected = deliverable_fps(cap, Some(hz));
+            assert!((1.0 / slot - expected).abs() < 0.01, "{cap} on {hz}");
+        }
+        // Vsync alone paces a cap at or above the refresh rate.
+        assert_eq!(slot_for(60, Some(59.94)), None);
+        assert_eq!(slot_for(144, Some(120.0)), None);
+    }
+
+    #[test]
+    fn frames_below_the_refresh_rate_keep_in_step_with_it() {
+        use iced_winit::frame_cap::on_refresh;
+        let period = Duration::from_secs_f64(1.0 / 120.0);
+        let refresh = Instant::now();
+        let close = |a: Instant, b: Instant| {
+            a.saturating_duration_since(b) + b.saturating_duration_since(a)
+                < Duration::from_micros(5)
+        };
+        // Half the rate: a slot that has drifted either way moves back onto a refresh.
+        for drift in [-3.0, -0.4, 0.0, 0.4, 3.0] {
+            let due = refresh + period.mul_f64(2.0 + drift / 8.4);
+            let slot = on_refresh(due, period * 2, refresh, period);
+            assert!(close(slot, refresh + period * 2), "{drift} ms");
+        }
+        // 90 on 120 Hz is not a whole number of refreshes, and an old signal proves nothing.
+        let due = refresh + Duration::from_millis(11);
+        assert_eq!(
+            on_refresh(due, Duration::from_secs_f64(1.0 / 90.0), refresh, period),
+            due
+        );
+        let late = refresh + Duration::from_millis(1503);
+        assert_eq!(on_refresh(late, period * 2, refresh, period), late);
+    }
+
+    #[test]
+    fn uneven_frames_move_to_another_part_of_the_refresh() {
+        use iced_winit::frame_cap::Phase;
+        let period = Duration::from_secs_f64(1.0 / 120.0);
+        let start = Instant::now();
+        // Shows 41 frames, two refreshes apart or one and three in turn, and says at which part
+        // of the refresh the next one is drawn, in quarters.
+        let run = |phase: &mut Phase, from: u32, steady: bool| {
+            let mut refresh = from;
+            for frame in 0..41 {
+                phase.shown(start + period * refresh, period * 2, period);
+                refresh += if steady { 2 } else { 1 + 2 * (frame % 2) };
+            }
+            let due = start + period * (refresh + 2);
+            let slot = phase.align(due, period * 2, period);
+            let quarters =
+                slot.saturating_duration_since(start).as_secs_f64() / period.as_secs_f64() * 4.0;
+            (refresh, quarters.round() as u32 % 4)
+        };
+        let mut phase = Phase::default();
+        let (at, first) = run(&mut phase, 0, true);
+        let (at, steady) = run(&mut phase, at, true);
+        assert_eq!(first, steady, "even frames change nothing");
+        let (at, moved) = run(&mut phase, at, false);
+        assert_ne!(moved, steady);
+        let (at, kept) = run(&mut phase, at, true);
+        assert_eq!(kept, moved, "stays where frames are even");
+        // Nowhere good: it settles instead of moving for ever.
+        let mut at = at;
+        for _ in 0..8 {
+            at = run(&mut phase, at, false).0;
+        }
+        let (at, a) = run(&mut phase, at, false);
+        assert_eq!(a, run(&mut phase, at, false).1);
     }
 
     #[test]

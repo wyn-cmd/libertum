@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.9.5"
+version = "0.9.6"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -123,6 +123,7 @@ proptest = "1"
 winit = { path = "vendor/winit" }
 iced_winit = { path = "vendor/iced_winit" }
 iced_core = { path = "vendor/iced_core" }
+iced_wgpu = { path = "vendor/iced_wgpu" }
 
 [profile.release]
 lto = "thin"
