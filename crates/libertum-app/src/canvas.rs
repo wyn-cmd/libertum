@@ -1167,6 +1167,28 @@ fn band_rect(page: Rectangle, band: &BandImage) -> Rectangle {
     Rectangle::new(Point::new(page.x, top), Size::new(page.width, bottom - top))
 }
 
+/// Whether `[top, bottom]` (in page-height fractions) is completely covered by opaque strips
+/// in `over` (which are ordered top-to-bottom).
+fn band_covered(top: f32, bottom: f32, over: &[BandImage]) -> bool {
+    if over.is_empty() {
+        return false;
+    }
+    let mut covered = top;
+    for band in over {
+        if band.bottom <= covered {
+            continue;
+        }
+        if band.top > covered + 1e-6 {
+            return false;
+        }
+        covered = band.bottom;
+        if covered >= bottom - 1e-6 {
+            return true;
+        }
+    }
+    covered >= bottom - 1e-6
+}
+
 /// `smooth` is for a strip rendered at another scale than the screen's (a preview): drawn
 /// pixel for pixel it would be blocky.
 fn page_image(handle: image::Handle, smooth: bool) -> Image {
@@ -1527,7 +1549,12 @@ where
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 let was_selecting = std::mem::replace(&mut state.selecting, false);
-                if state.drag.take().is_some() || was_selecting {
+                let was_dragging = state.drag.take().is_some();
+                if was_dragging {
+                    // Ensure the final scrollbar drag position is synced back to `App`.
+                    shell.publish((self.on_event)(CanvasEvent::Scrolled));
+                }
+                if was_dragging || was_selecting {
                     shell.capture_event();
                 }
             }
@@ -1553,12 +1580,15 @@ where
                         0.0
                     };
                     if over != 0.0 {
+                        let m = self.metrics(bounds);
+                        let viewport = Size::new(bounds.width * m.sf, bounds.height * m.sf);
+                        let (_, my) = m.max_scroll(viewport);
+                        let (_, sy) = self.clamped_scroll(&m, viewport);
                         let dy =
                             over.signum() * (over.abs().min(DRAG_SCROLL_MAX) + DRAG_SCROLL_MIN);
-                        shell.publish((self.on_event)(CanvasEvent::Wheel {
-                            dx: 0.0,
-                            dy,
-                            stepped: false,
+                        shell.publish((self.on_event)(CanvasEvent::ScrollTo {
+                            x: None,
+                            y: Some((sy + dy * m.sf).clamp(0.0, my)),
                         }));
                     }
                     shell.capture_event();
@@ -1579,16 +1609,33 @@ where
                 };
                 let travel = (track_len - thumb_len).max(1.0);
                 let target = (along / travel).clamp(0.0, 1.0) * bar.max;
-                shell.publish((self.on_event)(match axis {
-                    Axis::Vertical => CanvasEvent::ScrollTo {
-                        x: None,
-                        y: Some(target),
-                    },
-                    Axis::Horizontal => CanvasEvent::ScrollTo {
-                        x: Some(target),
-                        y: None,
-                    },
-                }));
+                let m = self.metrics(bounds);
+                let viewport = Size::new(bounds.width * m.sf, bounds.height * m.sf);
+                let (sx, sy) = self.clamped_scroll(&m, viewport);
+                let next = match axis {
+                    Axis::Vertical => (sx, target),
+                    Axis::Horizontal => (target, sy),
+                };
+                if let Some(due) = self.props.live.drag_to(next, std::time::Instant::now()) {
+                    shell.request_redraw();
+                    if due
+                        || m.visible_pages(next.1, viewport.height)
+                            != m.visible_pages(self.props.scroll.1, viewport.height)
+                    {
+                        shell.publish((self.on_event)(CanvasEvent::Scrolled));
+                    }
+                } else {
+                    shell.publish((self.on_event)(match axis {
+                        Axis::Vertical => CanvasEvent::ScrollTo {
+                            x: None,
+                            y: Some(target),
+                        },
+                        Axis::Horizontal => CanvasEvent::ScrollTo {
+                            x: Some(target),
+                            y: None,
+                        },
+                    }));
+                }
                 shell.capture_event();
             }
             _ => {}
@@ -1666,14 +1713,23 @@ where
                 );
                 // Older strips first, current strips over them (images in one layer paint in
                 // submission order), so a strip that is re-rendering after an edit keeps
-                // showing its previous pixels instead of white.
+                // showing its previous pixels instead of white. Strips outside the window and older
+                // strips wholly behind current ones are left out so they are not uploaded to the
+                // graphics card.
                 let bands = self.props.source.bands(page, m.scale);
-                for band in bands.under.iter().chain(&bands.over) {
-                    renderer.draw_image(
-                        page_image(band.handle.clone(), band.smooth),
-                        band_rect(rect, band),
-                        bounds,
-                    );
+                let under = bands
+                    .under
+                    .iter()
+                    .filter(|band| !band_covered(band.top, band.bottom, &bands.over));
+                for band in under.chain(&bands.over) {
+                    let target = band_rect(rect, band);
+                    if target.intersects(&bounds) {
+                        renderer.draw_image(
+                            page_image(band.handle.clone(), band.smooth),
+                            target,
+                            bounds,
+                        );
+                    }
                 }
                 if !bands.complete {
                     if bands.under.is_empty() && bands.over.is_empty() {
@@ -2437,6 +2493,25 @@ mod wheel_tests {
         // One update cannot jump the zoom; the same limits apply as for pixel wheel deltas.
         assert_eq!(pinch_zoom_factor(10.0), 1.25);
         assert_eq!(pinch_zoom_factor(-10.0), 0.8);
+    }
+
+    #[test]
+    fn band_covered_detects_full_and_partial_over_coverage() {
+        let band = |top, bottom| BandImage {
+            handle: image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+            top,
+            bottom,
+            smooth: false,
+        };
+        let full = [band(0.0, 0.5), band(0.5, 1.0)];
+        assert!(band_covered(0.0, 0.5, &full));
+        assert!(band_covered(0.25, 0.75, &full));
+        assert!(band_covered(0.0, 1.0, &full));
+
+        let gap = [band(0.0, 0.3), band(0.6, 1.0)];
+        assert!(band_covered(0.0, 0.3, &gap));
+        assert!(!band_covered(0.2, 0.7, &gap));
+        assert!(!band_covered(0.0, 1.0, &[]));
     }
 
     /// The area a set of caret quads covers (opacity times area), in physical pixels.
