@@ -15,6 +15,7 @@ use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 use sctk::reexports::csd_frame::{
     DecorationsFrame, FrameAction, FrameClick, ResizeEdge, WindowState as XdgWindowState,
 };
+use sctk::reexports::protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
 use sctk::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use sctk::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
@@ -36,6 +37,7 @@ use crate::error::{ExternalError, NotSupportedError};
 use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
+use crate::platform_impl::wayland::types::wp_presentation::request_feedback;
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
@@ -141,6 +143,11 @@ pub struct WindowState {
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
+    /// Asked when each frame is shown, if the compositor can tell (Libertum patch).
+    presentation: Option<WpPresentation>,
+    /// When the latest frames were shown, until `take_presented`.
+    presented: Vec<std::time::Instant>,
+
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     blur: Option<OrgKdeKwinBlur>,
@@ -196,6 +203,11 @@ impl WindowState {
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
+            presentation: winit_state
+                .presentation_state
+                .as_ref()
+                .map(|state| state.global().clone()),
+            presented: Vec::new(),
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
@@ -247,6 +259,27 @@ impl WindowState {
     /// Reset the frame callbacks state.
     pub fn frame_callback_reset(&mut self) {
         self.frame_callback_state = FrameCallbackState::None;
+    }
+
+    /// A frame was shown at that time (Libertum patch).
+    pub fn frame_presented(&mut self, at: std::time::Instant) {
+        // Nobody may be asking for these.
+        if self.presented.len() >= 16 {
+            self.presented.clear();
+        }
+        self.presented.push(at);
+    }
+
+    /// When frames were shown since the last call (Libertum patch).
+    pub fn take_presented(&mut self) -> Vec<std::time::Instant> {
+        std::mem::take(&mut self.presented)
+    }
+
+    /// Ask when the frame about to be committed is shown (Libertum patch).
+    pub fn request_presented(&self) {
+        if let Some(presentation) = &self.presentation {
+            request_feedback(presentation, self.window.wl_surface(), &self.queue_handle);
+        }
     }
 
     /// Request a frame callback if we don't have one for this window in flight.

@@ -123,21 +123,21 @@ pub fn plan(host: &Host, release: &Release) -> Plan {
     match host.os {
         "windows" => find(format!("Libertum-Setup-{version}.exe"))
             .map_or(Plan::Page, |installer| Plan::Windows { installer }),
-        "macos" => {
-            let arch = match host.arch {
-                "aarch64" => "arm64",
-                "x86_64" => "x64",
-                _ => return Plan::Page,
-            };
+        "macos" if host.arch == "aarch64" => {
             let Some(bundle) = host.exe.as_deref().and_then(app_bundle) else {
                 return Plan::Page;
             };
-            find(format!("Libertum-{version}-macos-{arch}.zip"))
+            find(format!("Libertum-{version}-macos-arm64.zip"))
                 .map_or(Plan::Page, |zip| Plan::Mac { zip, bundle })
         }
-        "linux" if host.arch == "x86_64" => {
+        "linux" => {
+            let (appimage_arch, deb_arch, rpm_arch) = match host.arch {
+                "x86_64" => ("x86_64", "amd64", "x86_64"),
+                "aarch64" => ("aarch64", "arm64", "aarch64"),
+                _ => return Plan::Page,
+            };
             if let Some(target) = &host.appimage {
-                return find(format!("Libertum-{version}-x86_64.AppImage")).map_or(
+                return find(format!("Libertum-{version}-{appimage_arch}.AppImage")).map_or(
                     Plan::Page,
                     |image| Plan::AppImage {
                         image,
@@ -153,8 +153,8 @@ pub fn plan(host: &Host, release: &Release) -> Plan {
             {
                 return Plan::Page;
             }
-            let deb = || find(format!("libertum_{version}_amd64.deb"));
-            let rpm = || find(format!("libertum-{version}-1.x86_64.rpm"));
+            let deb = || find(format!("libertum_{version}_{deb_arch}.deb"));
+            let rpm = || find(format!("libertum-{version}-1.{rpm_arch}.rpm"));
             if host.has("dpkg") {
                 deb().map(|package| (package, PackageTool::Apt))
             } else if host.has("dnf") {
@@ -625,8 +625,10 @@ mod tests {
         "Libertum-0.4.0-x86_64.AppImage",
         "libertum_0.4.0_amd64.deb",
         "libertum-0.4.0-1.x86_64.rpm",
+        "Libertum-0.4.0-aarch64.AppImage",
+        "libertum_0.4.0_arm64.deb",
+        "libertum-0.4.0-1.aarch64.rpm",
         "Libertum-0.4.0-macos-arm64.zip",
-        "Libertum-0.4.0-macos-x64.zip",
     ];
 
     fn host(os: &'static str, exe: &str) -> Host {
@@ -693,6 +695,46 @@ mod tests {
         assert_eq!(
             plan(&host("linux", "/home/a/libertum"), &release(ALL)),
             Plan::Page
+        );
+    }
+
+    #[test]
+    fn linux_arm64_uses_aarch64_and_arm64_packages() {
+        let mut appimage = host("linux", "/tmp/.mount_x/usr/bin/libertum");
+        appimage.arch = "aarch64";
+        appimage.appimage = Some(PathBuf::from("/home/a/Libertum.AppImage"));
+        assert_eq!(
+            plan(&appimage, &release(ALL)),
+            Plan::AppImage {
+                image: asset("Libertum-0.4.0-aarch64.AppImage"),
+                target: PathBuf::from("/home/a/Libertum.AppImage")
+            }
+        );
+
+        let mut deb = host("linux", "/usr/bin/libertum");
+        deb.arch = "aarch64";
+        deb.tools = vec!["dpkg"];
+        deb.pkexec = true;
+        assert_eq!(
+            plan(&deb, &release(ALL)),
+            Plan::PackageAuto {
+                package: asset("libertum_0.4.0_arm64.deb"),
+                tool: PackageTool::Apt,
+                restart: PathBuf::from("/usr/bin/libertum"),
+            }
+        );
+
+        let mut rpm = host("linux", "/usr/bin/libertum");
+        rpm.arch = "aarch64";
+        rpm.tools = vec!["rpm", "dnf"];
+        rpm.pkexec = true;
+        assert_eq!(
+            plan(&rpm, &release(ALL)),
+            Plan::PackageAuto {
+                package: asset("libertum-0.4.0-1.aarch64.rpm"),
+                tool: PackageTool::Dnf,
+                restart: PathBuf::from("/usr/bin/libertum"),
+            }
         );
     }
 

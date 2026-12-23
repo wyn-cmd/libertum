@@ -2021,6 +2021,8 @@ pub struct App {
     quality: crate::quality::Governor,
     /// Picks the frame rate limit while it is on Auto.
     auto_cap: crate::autocap::AutoCap,
+    /// The refresh rate the frame cap was last worked out for.
+    display_fps: Option<f32>,
     /// Measures the frame rate for `auto_cap`.
     cap_sampler: crate::quality::Sampler,
     /// The right-click menu, if one is open.
@@ -2069,6 +2071,7 @@ impl App {
     }
 
     fn with_doc(settings: Settings, settings_path: Option<PathBuf>, doc: Option<DocView>) -> Self {
+        let saved_auto_fps = settings.auto_fps;
         let saved_tier = settings.render_tier.map(crate::quality::Tier::from_index);
         let mut state = AppState {
             sidebar_visible: !settings.sidebar_collapsed,
@@ -2237,7 +2240,8 @@ impl App {
             stitch_sources: Vec::new(),
             fps: crate::fps::FrameCounter::default(),
             quality: crate::quality::Governor::new(saved_tier),
-            auto_cap: crate::autocap::AutoCap::default(),
+            auto_cap: crate::autocap::AutoCap::resuming(saved_auto_fps),
+            display_fps: None,
             cap_sampler: crate::quality::Sampler::default(),
             context_menu: None,
         };
@@ -3947,6 +3951,8 @@ impl App {
                 .window(rate, iced_winit::frame_cap::display_fps())
         {
             self.apply_frame_cap();
+            self.settings.auto_fps = Some(self.auto_cap.cap(iced_winit::frame_cap::display_fps()));
+            self.save_settings();
             // The limit just changed: the sharpness sample in progress mixes two limits.
             self.quality.pause();
         }
@@ -3977,8 +3983,12 @@ impl App {
     fn effective_cap(&self) -> Option<u32> {
         match self.settings.frame_cap {
             FrameCap::Auto => {
-                let auto = self.auto_cap.cap(iced_winit::frame_cap::display_fps());
-                Some(if self.on_battery { auto.min(60) } else { auto })
+                let display = iced_winit::frame_cap::display_fps();
+                Some(if self.on_battery {
+                    crate::autocap::steps(display)[0]
+                } else {
+                    self.auto_cap.cap(display)
+                })
             }
             cap => cap.max_fps(),
         }
@@ -6395,7 +6405,8 @@ impl App {
             window::close_requests().map(|_| Message::CloseRequested),
         ];
         let autoscrolling = self.autoscroll.as_ref().is_some_and(AutoScroll::active);
-        if autoscrolling || self.bench.is_some() || self.state.sidebar_animating() {
+        let needs_frames = autoscrolling || self.bench.is_some() || self.state.sidebar_animating();
+        if needs_frames {
             subs.push(window::frames().map(Message::Frame));
         }
         if self.blinking(Instant::now()) {
@@ -6403,9 +6414,12 @@ impl App {
         }
         // The performance overlay measures real frames: pause it when unfocused so a hidden
         // window does not burn battery redrawing continuously.
-        if self.settings.show_performance && self.doc.is_some() && self.window_focused {
+        let shows_fps = self.settings.show_performance && self.doc.is_some() && self.window_focused;
+        if shows_fps {
             subs.push(window::frames().map(Message::FpsFrame));
         }
+        // Set here, where the frame subscriptions are chosen, so that the two always agree.
+        iced_winit::pointer::set_broadcast_frames(needs_frames || shows_fps);
         if !self.type_hook.is_empty() {
             subs.push(Subscription::run(type_ticks).map(|_| Message::TypeHookTick));
         }
@@ -6523,12 +6537,15 @@ impl App {
             .any(|page| doc.source.is_pending(page, m.scale))
     }
 
-    /// Works the frame cap out again when the machine is plugged in or unplugged. Auto is held
-    /// to 60 fps on battery only.
+    /// Works the frame cap out again when the machine is plugged in or unplugged, or the
+    /// window reaches a display with another refresh rate. Auto keeps to its lowest step (60 fps
+    /// or the next even share of the refresh rate) on battery only.
     fn follow_power_source(&mut self) {
         let on_battery = crate::power::on_battery();
-        if on_battery != self.on_battery {
+        let display = iced_winit::frame_cap::display_fps();
+        if on_battery != self.on_battery || display != self.display_fps {
             self.on_battery = on_battery;
+            self.display_fps = display;
             self.apply_frame_cap();
             // The limit just changed: samples in progress mix two limits.
             self.quality.pause();
@@ -7382,6 +7399,7 @@ impl App {
             Message::SetFrameCap(cap) => {
                 self.settings.frame_cap = cap;
                 self.auto_cap.reset();
+                self.settings.auto_fps = None;
                 self.cap_sampler.pause();
                 self.apply_frame_cap();
                 // A new limit is a new target: look for the sharpest tier that holds it.

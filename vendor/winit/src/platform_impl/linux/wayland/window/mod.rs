@@ -302,6 +302,21 @@ impl Window {
         self.window_state.lock().unwrap().request_frame_callback();
     }
 
+    /// See `Window::request_presented` (Libertum patch).
+    pub fn request_presented(&self) {
+        self.window_state.lock().unwrap().request_presented();
+    }
+
+    /// See `Window::take_presented` (Libertum patch).
+    pub fn take_presented(&self) -> Vec<std::time::Instant> {
+        self.window_state.lock().unwrap().take_presented()
+    }
+
+    /// See `Window::commit_without_frame` (Libertum patch).
+    pub fn commit_without_frame(&self) {
+        self.window.wl_surface().commit();
+    }
+
     #[inline]
     pub fn outer_size(&self) -> PhysicalSize<u32> {
         let window_state = self.window_state.lock().unwrap();

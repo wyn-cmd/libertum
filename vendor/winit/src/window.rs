@@ -639,6 +639,37 @@ impl Window {
         self.window.maybe_queue_on_main(|w| w.pre_present_notify());
     }
 
+    /// Asks for the time the next frame is shown; call it before submitting that frame. The
+    /// answer comes later through [`Self::take_presented`] (Libertum patch).
+    ///
+    /// Wayland only, where the compositor can tell. Does nothing elsewhere.
+    #[inline]
+    pub fn request_presented(&self) {
+        #[cfg(free_unix)]
+        self.window.request_presented();
+    }
+
+    /// When the frames asked about appeared on the display, oldest first, since the last call
+    /// (Libertum patch).
+    #[inline]
+    pub fn take_presented(&self) -> Vec<std::time::Instant> {
+        #[cfg(free_unix)]
+        return self.window.take_presented();
+        #[cfg(not(free_unix))]
+        Vec::new()
+    }
+
+    /// Call this instead of [`Self::pre_present_notify`] when a redraw is left out because the
+    /// window already shows the right picture (Libertum patch).
+    ///
+    /// On Wayland, window state and title bar changes wait for the next commit of the window's
+    /// surface. This makes that commit, without a new picture. Does nothing elsewhere.
+    #[inline]
+    pub fn commit_without_frame(&self) {
+        #[cfg(free_unix)]
+        self.window.commit_without_frame();
+    }
+
     /// Reset the dead key state of the keyboard.
     ///
     /// This is useful when a dead key is bound to trigger an action. Then

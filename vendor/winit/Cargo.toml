@@ -257,6 +257,7 @@ features = [
     "system",
     "thread",
     "process",
+    "time",
 ]
 default-features = false
 

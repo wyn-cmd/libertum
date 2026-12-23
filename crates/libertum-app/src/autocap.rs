@@ -1,10 +1,11 @@
-//! The **Auto** frame rate limit: starts at 60 fps and climbs to the highest rate the display and
+//! The **Auto** frame rate limit: starts near 60 fps and climbs to the highest rate the display and
 //! the machine hold.
 //!
-//! The steps are 60, half the display's refresh rate (72 on a 144 Hz screen) and the refresh
-//! rate itself, whichever of them lie above the one before. A 60 Hz screen has only 60.
+//! Every step is the refresh rate divided by a whole number, so each frame stays up equally long:
+//! the lowest that is 60 or more (72 on a 144 Hz screen, 75 on 75 Hz), half the rate, and the rate
+//! itself. A 60 Hz screen has only 60. The step reached is saved and tried first next time.
 //! Each window of scrolling is judged against what the current step delivers on this display
-//! ([`deliverable_fps`]: a cap of 60 on a 144 Hz screen lands on 48, not 60). A step up is
+//! ([`deliverable_fps`]). A step up is
 //! tried after [`UP_AFTER`] windows in a row within [`NEAR_LIMIT_FPS`] of that rate. A step
 //! up that is not held for [`SLOW_WINDOWS`] windows in a row is undone, and the wait before the
 //! next try doubles (up to [`MAX_UP_AFTER`]) until a try holds. A step that was held and later
@@ -34,7 +35,7 @@ pub fn steps(display: Option<f32>) -> Vec<u32> {
         return vec![BASE_FPS];
     };
     let top = hz.round() as u32;
-    let mut steps = vec![BASE_FPS.min(top)];
+    let mut steps = vec![top / (top / BASE_FPS).max(1)];
     for step in [top / 2, top] {
         if step > *steps.last().unwrap_or(&0) {
             steps.push(step);
@@ -52,6 +53,8 @@ pub struct AutoCap {
     held: u32,
     up_after: u32,
     probing: bool,
+    /// The rate reached in an earlier session, until the display is known.
+    resume: Option<u32>,
 }
 
 impl Default for AutoCap {
@@ -64,12 +67,29 @@ impl Default for AutoCap {
             held: 0,
             up_after: UP_AFTER,
             probing: false,
+            resume: None,
         }
     }
 }
 
 impl AutoCap {
-    /// Starts again from 60.
+    /// Starts from the rate an earlier session reached, if any.
+    pub fn resuming(saved: Option<u32>) -> Self {
+        Self {
+            resume: saved,
+            ..Self::default()
+        }
+    }
+
+    /// The step in force: the highest one no faster than the saved rate, or the current one.
+    fn index(&self, steps: &[u32]) -> usize {
+        match self.resume {
+            Some(fps) => steps.iter().rposition(|step| *step <= fps + 1).unwrap_or(0),
+            None => self.step.min(steps.len() - 1),
+        }
+    }
+
+    /// Starts again from the lowest step.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -77,13 +97,17 @@ impl AutoCap {
     /// The cap in frames per second to give the window now.
     pub fn cap(&self, display: Option<f32>) -> u32 {
         let steps = steps(display);
-        steps[self.step.min(steps.len() - 1)]
+        steps[self.index(&steps)]
     }
 
     /// Judges one window's frame rate. Returns true when the cap changed.
     pub fn window(&mut self, rate: f32, display: Option<f32>) -> bool {
         let steps = steps(display);
         let last = steps.len() - 1;
+        if self.resume.is_some() && display.is_some() {
+            self.step = self.index(&steps);
+            self.resume = None;
+        }
         if self.step > last {
             // The display changed to a slower one.
             self.step = last;
@@ -151,11 +175,13 @@ mod tests {
 
     #[test]
     fn the_steps_follow_the_display() {
-        assert_eq!(steps(Some(144.0)), vec![60, 72, 144]);
+        assert_eq!(steps(Some(144.0)), vec![72, 144]);
         assert_eq!(steps(Some(120.0)), vec![60, 120]);
-        assert_eq!(steps(Some(90.0)), vec![60, 90]);
+        assert_eq!(steps(Some(90.0)), vec![90]);
         assert_eq!(steps(Some(240.0)), vec![60, 120, 240]);
-        assert_eq!(steps(Some(165.0)), vec![60, 82, 165]);
+        assert_eq!(steps(Some(165.0)), vec![82, 165]);
+        assert_eq!(steps(Some(75.0)), vec![75]);
+        assert_eq!(steps(Some(100.0)), vec![100]);
         assert_eq!(steps(Some(60.0)), vec![60]);
         assert_eq!(steps(Some(50.0)), vec![50]);
         assert_eq!(steps(Some(59.94)), vec![60]);
@@ -165,11 +191,12 @@ mod tests {
     #[test]
     fn it_climbs_while_the_machine_holds_each_step() {
         let mut a = AutoCap::default();
-        assert_eq!(a.cap(Some(144.0)), 60);
-        // 60 delivers 48 on a 144 Hz screen: holding 48 is holding the step.
-        feed(&mut a, UP_AFTER, 47.5, 144.0);
+        assert_eq!(a.cap(Some(240.0)), 60);
+        feed(&mut a, UP_AFTER, 59.0, 240.0);
+        assert_eq!(a.cap(Some(240.0)), 120);
+        let mut a = AutoCap::default();
         assert_eq!(a.cap(Some(144.0)), 72);
-        feed(&mut a, SETTLE_WINDOWS + UP_AFTER, 72.0, 144.0);
+        feed(&mut a, UP_AFTER, 71.0, 144.0);
         assert_eq!(a.cap(Some(144.0)), 144);
         // The top is the top.
         feed(&mut a, 40, 144.0, 144.0);
@@ -224,6 +251,16 @@ mod tests {
         feed(&mut a, SLOW_WINDOWS - 1, 70.0, 120.0);
         feed(&mut a, 1, 120.0, 120.0);
         assert_eq!(a.cap(Some(120.0)), 120);
+        feed(&mut a, SLOW_WINDOWS, 70.0, 120.0);
+        assert_eq!(a.cap(Some(120.0)), 60);
+    }
+
+    #[test]
+    fn a_saved_rate_is_tried_first_and_given_up_if_it_no_longer_holds() {
+        let mut a = AutoCap::resuming(Some(120));
+        assert_eq!(a.cap(None), 60, "the display is not known yet");
+        assert_eq!(a.cap(Some(120.0)), 120);
+        assert_eq!(a.cap(Some(144.0)), 72, "never above the saved rate");
         feed(&mut a, SLOW_WINDOWS, 70.0, 120.0);
         assert_eq!(a.cap(Some(120.0)), 60);
     }

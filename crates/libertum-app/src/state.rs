@@ -16,7 +16,6 @@ use crate::widgets::stepper::StepSpec;
 
 /// A control value that is either uniform across the selection or indeterminate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // `Mixed` is constructed once controls bind to a selection (Phase 2)
 pub enum Mixed<T> {
     Value(T),
     Mixed,

@@ -546,6 +546,33 @@ impl Window {
         x11_or_wayland!(match self; Window(w) => w.request_redraw())
     }
 
+    pub fn request_presented(&self) {
+        match self {
+            #[cfg(x11_platform)]
+            Window::X(_) => {},
+            #[cfg(wayland_platform)]
+            Window::Wayland(window) => window.request_presented(),
+        }
+    }
+
+    pub fn take_presented(&self) -> Vec<std::time::Instant> {
+        match self {
+            #[cfg(x11_platform)]
+            Window::X(_) => Vec::new(),
+            #[cfg(wayland_platform)]
+            Window::Wayland(window) => window.take_presented(),
+        }
+    }
+
+    pub fn commit_without_frame(&self) {
+        match self {
+            #[cfg(x11_platform)]
+            Window::X(_) => {},
+            #[cfg(wayland_platform)]
+            Window::Wayland(window) => window.commit_without_frame(),
+        }
+    }
+
     #[inline]
     pub fn pre_present_notify(&self) {
         x11_or_wayland!(match self; Window(w) => w.pre_present_notify())

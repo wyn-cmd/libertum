@@ -238,6 +238,8 @@ pub struct Settings {
     /// The page sharpness tier the frame-rate sampler settled on (see `quality`): 0 full, then
     /// 2/3, 1/2 and 1/3 resolution. `None` until the first calibration has finished.
     pub render_tier: Option<u8>,
+    /// The frame rate the Auto limit last held, tried first in the next session.
+    pub auto_fps: Option<u32>,
     /// Whether the pages around the view may be rastered below full resolution.
     pub page_quality: PageQuality,
     /// How pages look on screen (view only; see [`PageTheme`]).
@@ -533,6 +535,7 @@ impl Default for Settings {
             page_previews: false,
             frame_cap: FrameCap::Auto,
             render_tier: None,
+            auto_fps: None,
             page_quality: PageQuality::Auto,
             page_theme: PageTheme::Document,
             autosave_secs: 60,
@@ -833,6 +836,7 @@ mod tests {
             page_previews: true,
             frame_cap: FrameCap::Fps60,
             render_tier: Some(2),
+            auto_fps: Some(120),
             page_quality: PageQuality::Sharp,
             page_theme: PageTheme::Dark,
             autosave_secs: 30,

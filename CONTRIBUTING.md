@@ -166,6 +166,7 @@ A document path given as the first command-line argument (what Windows passes wh
 | `LIBERTUM_UNITS=cm\|in` | Measurement units |
 | `LIBERTUM_FILTER=linear` | Linear instead of nearest filtering for page images |
 | `LIBERTUM_GPU_ALLOW_GL=1` | Allow vello on the OpenGL backend (refused by default) |
+| `ICED_FULL_REDRAW=1` | Draw every frame whole, as upstream Iced does (to check whether a stale patch on screen comes from our partial redraw) |
 | `ICED_BACKEND=wgpu\|tiny-skia` | Force Iced's compositor (the app sets `wgpu,tiny-skia` if unset) |
 | `WGPU_BACKEND=vulkan\|dx12\|metal\|gl` | Force the wgpu backend |
 
