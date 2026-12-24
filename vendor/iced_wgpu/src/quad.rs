@@ -184,6 +184,8 @@ impl Pipeline {
 pub struct Layer {
     constants: wgpu::BindGroup,
     constants_buffer: wgpu::Buffer,
+    /// What `constants_buffer` holds (Libertum patch).
+    constants_held: Option<Uniforms>,
     solid: solid::Layer,
     gradient: gradient::Layer,
 }
@@ -212,6 +214,7 @@ impl Layer {
         Self {
             constants,
             constants_buffer,
+            constants_held: None,
             solid: solid::Layer::new(device),
             gradient: gradient::Layer::new(device),
         }
@@ -248,6 +251,15 @@ impl Layer {
     ) {
         let uniforms = Uniforms::new(transformation, scale);
         let bytes = bytemuck::bytes_of(&uniforms);
+
+        if self
+            .constants_held
+            .as_ref()
+            .is_some_and(|held| bytemuck::bytes_of(held) == bytes)
+        {
+            return;
+        }
+        self.constants_held = Some(uniforms);
 
         belt.write_buffer(
             encoder,

@@ -1,10 +1,10 @@
 //! Font discovery, parley paragraph layout and the layout caches.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use parley::editing::Cursor;
 use parley::layout::Affinity;
@@ -72,7 +72,16 @@ const RUBY_GAP_EM: f32 = 0.05;
 /// fraction of the font size (a hyphen is about a third of an em in most text faces).
 const HYPHEN_RESERVE_EM: f32 = 0.35;
 
-/// Hyphenation points of `text`: the character indices a line may break before, inside
+/// The byte offsets of the characters at `points`, which are character indices in order.
+fn byte_offsets(text: &str, points: &[usize]) -> Vec<usize> {
+    let mut wanted = points.iter().copied().peekable();
+    text.char_indices()
+        .enumerate()
+        .filter_map(|(index, (byte, _))| wanted.next_if_eq(&index).map(|_| byte))
+        .collect()
+}
+
+/// Hyphenation points of `text`, in order: the character indices a line may break before, inside
 /// words, at their syllables. Latin words use the English patterns and Cyrillic words the
 /// Ukrainian ones (see [`crate::script::cyrillic_word_language`]); Chinese,
 /// Japanese, Korean, Greek and other scripts are never broken at syllables.
@@ -451,11 +460,27 @@ pub struct ParagraphLayout {
     pub ruby: Vec<PlacedRuby>,
     /// One entry per line; never empty (an empty paragraph has one synthetic line).
     pub lines: Vec<LineBox>,
-    /// Per-line visual content hashes (matching `lines`), for O(lines changed) strip keys.
-    pub(crate) line_hashes: Vec<u64>,
+    /// See [`line_hashes`](Self::line_hashes).
+    line_hashes: OnceLock<Vec<u64>>,
+    /// Whether the glyphs stand upright in vertical text.
+    upright: bool,
     pub height: f32,
     pub width: f32,
     pub version: u64,
+}
+
+impl ParagraphLayout {
+    /// Per-line visual content hashes (matching `lines`), for O(lines changed) strip keys.
+    /// Worked out when first asked for: only pages that are drawn need them, and counting the
+    /// pages of a long document lays out every paragraph.
+    pub(crate) fn line_hashes(&self) -> &[u64] {
+        self.line_hashes.get_or_init(|| {
+            self.layout
+                .lines()
+                .map(|line| line_render_hash(&line, &self.text, self.upright))
+                .collect()
+        })
+    }
 }
 
 /// Compact line-height table for pagination. Cheap enough to keep for every paragraph.
@@ -748,7 +773,7 @@ impl Engine {
         tabs: &[usize],
         tab_widths: &[f32],
         ruby: &[RubySpec],
-    ) -> (Layout<Brush>, HashSet<usize>) {
+    ) -> (Layout<Brush>, Vec<usize>) {
         self.layouts_built += 1;
         let text = para.text.as_str();
         let lh = self.opts.line_height;
@@ -781,18 +806,19 @@ impl Engine {
         // Hyphenation: extra break opportunities at syllables. parley's override is called
         // once per adjacent character pair, in order (there are no mandatory breaks inside a
         // paragraph), so a counter maps each call to the character after the pair.
-        let points: HashSet<usize> = if para.hyphenate && !para.upright {
+        let points = if para.hyphenate && !para.upright {
             hyphenation_points(text, para.cyrillic)
-                .into_iter()
-                .collect()
         } else {
-            HashSet::new()
+            Vec::new()
         };
         let pair = AtomicUsize::new(0);
         let points_for_override = points.clone();
         let hyphenate_override = move |_: LineBreakContext| -> Option<bool> {
             let after = pair.fetch_add(1, Ordering::Relaxed) + 1;
-            points_for_override.contains(&after).then_some(true)
+            points_for_override
+                .binary_search(&after)
+                .is_ok()
+                .then_some(true)
         };
         let mut b = self.lcx.ranged_builder(&mut self.fcx, text, 1.0, false);
         if !points.is_empty() {
@@ -984,17 +1010,12 @@ impl Engine {
         // while every other line still reaches the margin. Breaking is unchanged (both passes
         // use the same width), so the line indices from this pass are the final ones.
         if !points.is_empty() {
-            let byte_points: HashSet<usize> = text
-                .char_indices()
-                .enumerate()
-                .filter(|(ci, _)| points.contains(ci))
-                .map(|(_, (b, _))| b)
-                .collect();
+            let byte_points = byte_offsets(text, &points);
             let n = layout.len();
             let mut hyphenated = vec![false; n];
             for (li, hyphen) in hyphenated.iter_mut().enumerate().take(n.saturating_sub(1)) {
                 if let Some(line) = layout.get(li) {
-                    *hyphen = byte_points.contains(&line.text_range().end);
+                    *hyphen = byte_points.binary_search(&line.text_range().end).is_ok();
                 }
             }
             if hyphenated.iter().any(|h| *h) {
@@ -1033,7 +1054,7 @@ impl Engine {
         tabs: &[usize],
         widths: &mut Vec<f32>,
         ruby: &[RubySpec],
-    ) -> (Layout<Brush>, HashSet<usize>) {
+    ) -> (Layout<Brush>, Vec<usize>) {
         let default_style = SpanStyle::new(self.opts.base_size_pt);
         let base = para.base.as_ref().unwrap_or(&default_style).font_size;
         let (left, _right, break_width) = frame(para, base, width);
@@ -1239,7 +1260,6 @@ impl Engine {
         }
         let placed_ruby = Self::place_ruby(&layout, &ruby_specs);
         let mut lines: Vec<LineBox> = Vec::with_capacity(layout.len().max(1));
-        let mut line_hashes: Vec<u64> = Vec::with_capacity(layout.len().max(1));
         for l in layout.lines() {
             let m = l.metrics();
             lines.push(LineBox {
@@ -1247,7 +1267,6 @@ impl Engine {
                 height: m.block_max_coord - m.block_min_coord,
                 baseline: m.baseline,
             });
-            line_hashes.push(line_render_hash(&l, text, para.upright));
         }
         if lines.is_empty() {
             // Empty paragraph: one blank line at the base size.
@@ -1257,22 +1276,16 @@ impl Engine {
                 height: h,
                 baseline: h * 0.8,
             });
-            line_hashes.push(0);
         }
         let height = lines.last().map_or(0.0, |l| l.top + l.height);
         // Lines that end inside a word, at a hyphenation point, get a hyphen drawn after them.
         let mut hyphen_lines = Vec::new();
         if !points.is_empty() {
-            let byte_points: HashSet<usize> = text
-                .char_indices()
-                .enumerate()
-                .filter(|(ci, _)| points.contains(ci))
-                .map(|(_, (b, _))| b)
-                .collect();
+            let byte_points = byte_offsets(text, &points);
             let n = layout.len();
             for li in 0..n.saturating_sub(1) {
                 if let Some(line) = layout.get(li)
-                    && byte_points.contains(&line.text_range().end)
+                    && byte_points.binary_search(&line.text_range().end).is_ok()
                 {
                     hyphen_lines.push(li);
                 }
@@ -1313,7 +1326,8 @@ impl Engine {
             ruby: placed_ruby,
             x_offset: left,
             lines,
-            line_hashes,
+            line_hashes: OnceLock::new(),
+            upright: para.upright,
             height,
             width,
             version: para.version,

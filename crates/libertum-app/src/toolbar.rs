@@ -12,6 +12,7 @@ use iced::widget::{
 use iced::{Border, Center, Color, Element, Length, Padding, Shadow, Vector};
 
 use crate::app::{ExportFormat, Message};
+use crate::corrections::Correction;
 use crate::icons::{Icon, icon};
 use crate::shortcuts::{self, Shortcut};
 use crate::state::{AppState, InsertAction, Inspector, Menu, TableAction, ViewAction, Zoom};
@@ -894,6 +895,7 @@ pub enum ContextMenuTarget {
 /// The right-click menu, anchored at `x`/`y` in window logical pixels.
 pub fn context_layer<'a>(
     target: &ContextMenuTarget,
+    correction: Option<&Correction>,
     x: f32,
     y: f32,
     t: Tokens,
@@ -917,7 +919,11 @@ pub fn context_layer<'a>(
             entries.push((s::CONTEXT_COPY, Message::Copy));
             compact_panel(entries, t)
         }
-        _ => panel(context_entries(target), t),
+        _ => {
+            let mut entries = correction.map(correction_entries).unwrap_or_default();
+            entries.extend(context_entries(target));
+            panel(entries, t)
+        }
     };
     container(panel)
         .padding(Padding {
@@ -929,6 +935,25 @@ pub fn context_layer<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// The commands for a word that was corrected while typing, above the rest of the menu.
+fn correction_entries(correction: &Correction) -> Vec<Entry> {
+    vec![
+        Entry::item(
+            format!(
+                "{} \u{201C}{}\u{201D}",
+                s::CORRECTION_CHANGE_BACK,
+                correction.original
+            ),
+            Message::CorrectionUndo(correction.clone()),
+        ),
+        Entry::item(
+            correction.kind.turn_off_label(),
+            Message::SetCorrects(correction.kind, false),
+        ),
+        Entry::Separator,
+    ]
 }
 
 /// The commands for one right-click target. Each is also on the menu bar, in an inspector

@@ -208,6 +208,28 @@ kbd {
   flex-shrink: 0;
 }
 
+/* The logo is white on coral in the light theme and coral on black in the dark ones. */
+.logo-dark,
+:root[data-theme="dark"] .logo-light,
+:root[data-theme="midnight"] .logo-light {
+  display: none;
+}
+
+:root[data-theme="dark"] .logo-dark,
+:root[data-theme="midnight"] .logo-dark {
+  display: inline;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .logo-light {
+    display: none;
+  }
+
+  :root:not([data-theme="light"]) .logo-dark {
+    display: inline;
+  }
+}
+
 .wordmark-logo {
   width: 28px;
   height: 28px;

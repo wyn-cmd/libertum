@@ -26,6 +26,7 @@ pub type Batch = Vec<Image>;
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     raw: wgpu::RenderPipeline,
+    raw_opaque: wgpu::RenderPipeline,
     backend: wgpu::Backend,
     nearest_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
@@ -122,6 +123,33 @@ impl Pipeline {
                 )),
             });
 
+        let vertex_buffers = [wgpu::VertexBufferLayout {
+            array_stride: mem::size_of::<Instance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array!(
+                // Center
+                0 => Float32x2,
+                // Clip bounds
+                1 => Float32x4,
+                // Border radius
+                2 => Float32x4,
+                // Tile
+                3 => Float32x4,
+                // Rotation
+                4 => Float32,
+                // Opacity
+                5 => Float32,
+                // Atlas position
+                6 => Float32x2,
+                // Atlas scale
+                7 => Float32x2,
+                // Layer
+                8 => Sint32,
+                // Snap
+                9 => Uint32,
+            ),
+        }];
+
         let pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_wgpu::image pipeline"),
@@ -129,32 +157,7 @@ impl Pipeline {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: mem::size_of::<Instance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array!(
-                            // Center
-                            0 => Float32x2,
-                            // Clip bounds
-                            1 => Float32x4,
-                            // Border radius
-                            2 => Float32x4,
-                            // Tile
-                            3 => Float32x4,
-                            // Rotation
-                            4 => Float32,
-                            // Opacity
-                            5 => Float32,
-                            // Atlas position
-                            6 => Float32x2,
-                            // Atlas scale
-                            7 => Float32x2,
-                            // Layer
-                            8 => Sint32,
-                            // Snap
-                            9 => Uint32,
-                        ),
-                    }],
+                    buffers: &vertex_buffers,
                     compilation_options:
                         wgpu::PipelineCompilationOptions::default(),
                 },
@@ -195,8 +198,47 @@ impl Pipeline {
                 cache: None,
             });
 
+        // Libertum patch: opaque fast-path pipeline with blending disabled for page strips.
+        let raw_opaque =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu::image opaque pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &vertex_buffers,
+                    compilation_options:
+                        wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_opaque"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options:
+                        wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            });
+
         Pipeline {
             raw: pipeline,
+            raw_opaque,
             backend,
             nearest_sampler,
             linear_sampler,
@@ -225,8 +267,7 @@ impl Pipeline {
 pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
-    nearest_instances: Vec<Instance>,
-    linear_instances: Vec<Instance>,
+    instances: Vec<Instance>,
     /// An image of this frame could not be drawn yet (Libertum patch).
     pub missing: bool,
 }
@@ -258,8 +299,6 @@ impl State {
 
         let layer = &mut self.layers[self.prepare_layer];
 
-        let mut atlas: Option<Arc<wgpu::BindGroup>> = None;
-
         for image in images {
             match &image {
                 #[cfg(feature = "image")]
@@ -268,25 +307,20 @@ impl State {
                     bounds,
                     clip_bounds,
                 } => {
-                    if let Some((atlas_entry, bind_group)) = cache
+                    if let Some((atlas_entry, bind_group, is_opaque)) = cache
                         .upload_raster(device, encoder, belt, &image.handle)
                     {
-                        match atlas.as_mut() {
-                            None => {
-                                atlas = Some(bind_group.clone());
-                            }
-                            Some(atlas) if atlas != bind_group => {
-                                layer.push(
-                                    atlas,
-                                    &self.nearest_instances,
-                                    &self.linear_instances,
-                                );
+                        let linear = matches!(
+                            image.filter_method,
+                            crate::core::image::FilterMethod::Linear
+                        );
+                        let opaque = is_opaque
+                            && image.opacity >= 1.0
+                            && image.border_radius == border::radius(0)
+                            && f32::from(image.rotation) == 0.0
+                            && image.snap;
 
-                                *atlas = Arc::clone(bind_group);
-                            }
-                            _ => {}
-                        }
-
+                        let before = self.instances.len();
                         add_instances(
                             *bounds,
                             *clip_bounds,
@@ -295,15 +329,12 @@ impl State {
                             image.opacity,
                             image.snap,
                             atlas_entry,
-                            match image.filter_method {
-                                crate::core::image::FilterMethod::Nearest => {
-                                    &mut self.nearest_instances
-                                }
-                                crate::core::image::FilterMethod::Linear => {
-                                    &mut self.linear_instances
-                                }
-                            },
+                            &mut self.instances,
                         );
+                        let added = self.instances.len() - before;
+                        if added > 0 {
+                            layer.push(bind_group, linear, opaque, added);
+                        }
                     } else {
                         self.missing = true;
                     }
@@ -328,22 +359,7 @@ impl State {
                             scale,
                         )
                     {
-                        match atlas.as_mut() {
-                            None => {
-                                atlas = Some(bind_group.clone());
-                            }
-                            Some(atlas) if atlas != bind_group => {
-                                layer.push(
-                                    atlas,
-                                    &self.nearest_instances,
-                                    &self.linear_instances,
-                                );
-
-                                *atlas = bind_group.clone();
-                            }
-                            _ => {}
-                        }
-
+                        let before = self.instances.len();
                         add_instances(
                             *bounds,
                             *clip_bounds,
@@ -352,8 +368,12 @@ impl State {
                             svg.opacity,
                             true,
                             atlas_entry,
-                            &mut self.nearest_instances,
+                            &mut self.instances,
                         );
+                        let added = self.instances.len() - before;
+                        if added > 0 {
+                            layer.push(bind_group, false, false, added);
+                        }
                     } else if bounds.width > 0.0 && bounds.height > 0.0 {
                         self.missing = true;
                     }
@@ -363,23 +383,17 @@ impl State {
             }
         }
 
-        if let Some(atlas) = &atlas {
-            layer.push(atlas, &self.nearest_instances, &self.linear_instances);
-        }
-
         layer.prepare(
             device,
             encoder,
             belt,
             transformation,
             scale,
-            &self.nearest_instances,
-            &self.linear_instances,
+            &self.instances,
         );
 
         self.prepare_layer += 1;
-        self.nearest_instances.clear();
-        self.linear_instances.clear();
+        self.instances.clear();
     }
 
     pub fn render<'a>(
@@ -390,8 +404,6 @@ impl State {
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
         if let Some(layer) = self.layers.get(layer) {
-            render_pass.set_pipeline(&pipeline.raw);
-
             render_pass.set_scissor_rect(
                 bounds.x,
                 bounds.y,
@@ -399,7 +411,7 @@ impl State {
                 bounds.height,
             );
 
-            layer.render(render_pass);
+            layer.render(pipeline, render_pass);
         }
     }
 
@@ -416,19 +428,20 @@ impl State {
 #[derive(Debug)]
 struct Layer {
     uniforms: wgpu::Buffer,
+    /// What `uniforms` holds (Libertum patch).
+    uniforms_held: Option<Uniforms>,
     instances: Buffer<Instance>,
-    nearest: Vec<Group>,
+    groups: Vec<Group>,
     nearest_layout: wgpu::BindGroup,
-    nearest_total: usize,
-    linear: Vec<Group>,
     linear_layout: wgpu::BindGroup,
-    linear_total: usize,
 }
 
 #[derive(Debug)]
 struct Group {
     atlas: Arc<wgpu::BindGroup>,
     instance_count: usize,
+    linear: bool,
+    opaque: bool,
 }
 
 impl Layer {
@@ -502,13 +515,11 @@ impl Layer {
 
         Self {
             uniforms,
+            uniforms_held: None,
             instances,
-            nearest: Vec::new(),
+            groups: Vec::new(),
             nearest_layout,
-            nearest_total: 0,
-            linear: Vec::new(),
             linear_layout,
-            linear_total: 0,
         }
     }
 
@@ -519,8 +530,7 @@ impl Layer {
         belt: &mut wgpu::util::StagingBelt,
         transformation: Transformation,
         scale_factor: f32,
-        nearest: &[Instance],
-        linear: &[Instance],
+        instances: &[Instance],
     ) {
         let uniforms = Uniforms {
             transform: transformation.into(),
@@ -530,95 +540,106 @@ impl Layer {
 
         let bytes = bytemuck::bytes_of(&uniforms);
 
-        belt.write_buffer(
-            encoder,
-            &self.uniforms,
-            0,
-            (bytes.len() as u64).try_into().expect("Sized uniforms"),
-            device,
-        )
-        .copy_from_slice(bytes);
-
-        let _ = self
-            .instances
-            .resize(device, self.nearest_total + self.linear_total);
-
-        let mut offset = 0;
-
-        if !nearest.is_empty() {
-            offset += self.instances.write(device, encoder, belt, 0, nearest);
+        if self
+            .uniforms_held
+            .as_ref()
+            .is_none_or(|held| bytemuck::bytes_of(held) != bytes)
+        {
+            belt.write_buffer(
+                encoder,
+                &self.uniforms,
+                0,
+                (bytes.len() as u64).try_into().expect("Sized uniforms"),
+                device,
+            )
+            .copy_from_slice(bytes);
+            self.uniforms_held = Some(uniforms);
         }
 
-        if !linear.is_empty() {
-            let _ = self.instances.write(device, encoder, belt, offset, linear);
+        let _ = self.instances.resize(device, instances.len());
+
+        if !instances.is_empty() {
+            let _ =
+                self.instances.write(device, encoder, belt, 0, instances);
         }
     }
 
     fn push(
         &mut self,
         atlas: &Arc<wgpu::BindGroup>,
-        nearest: &[Instance],
-        linear: &[Instance],
+        linear: bool,
+        opaque: bool,
+        count: usize,
     ) {
-        let new_nearest = nearest.len() - self.nearest_total;
-
-        if new_nearest > 0 {
-            self.nearest.push(Group {
-                atlas: atlas.clone(),
-                instance_count: new_nearest,
-            });
-
-            self.nearest_total = nearest.len();
+        if let Some(last) = self.groups.last_mut()
+            && last.linear == linear
+            && last.opaque == opaque
+            && Arc::ptr_eq(&last.atlas, atlas)
+        {
+            last.instance_count += count;
+            return;
         }
 
-        let new_linear = linear.len() - self.linear_total;
-
-        if new_linear > 0 {
-            self.linear.push(Group {
-                atlas: atlas.clone(),
-                instance_count: new_linear,
-            });
-
-            self.linear_total = linear.len();
-        }
+        self.groups.push(Group {
+            atlas: atlas.clone(),
+            instance_count: count,
+            linear,
+            opaque,
+        });
     }
 
-    fn render<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
-        render_pass.set_vertex_buffer(0, self.instances.slice(..));
-
-        let mut offset = 0;
-
-        if !self.nearest.is_empty() {
-            render_pass.set_bind_group(0, &self.nearest_layout, &[]);
-
-            for group in &self.nearest {
-                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
-                render_pass
-                    .draw(0..6, offset..offset + group.instance_count as u32);
-
-                offset += group.instance_count as u32;
-            }
+    fn render<'a>(
+        &'a self,
+        pipeline: &'a Pipeline,
+        render_pass: &mut wgpu::RenderPass<'a>,
+    ) {
+        if self.groups.is_empty() {
+            return;
         }
 
-        if !self.linear.is_empty() {
-            render_pass.set_bind_group(0, &self.linear_layout, &[]);
+        render_pass.set_vertex_buffer(0, self.instances.slice(..));
 
-            for group in &self.linear {
-                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
-                render_pass
-                    .draw(0..6, offset..offset + group.instance_count as u32);
+        let mut offset = 0u32;
+        let mut cur_opaque: Option<bool> = None;
+        let mut cur_linear: Option<bool> = None;
+        let mut cur_atlas: Option<&Arc<wgpu::BindGroup>> = None;
 
-                offset += group.instance_count as u32;
+        for group in &self.groups {
+            if cur_opaque != Some(group.opaque) {
+                render_pass.set_pipeline(if group.opaque {
+                    &pipeline.raw_opaque
+                } else {
+                    &pipeline.raw
+                });
+                cur_opaque = Some(group.opaque);
             }
+
+            if cur_linear != Some(group.linear) {
+                render_pass.set_bind_group(
+                    0,
+                    if group.linear {
+                        &self.linear_layout
+                    } else {
+                        &self.nearest_layout
+                    },
+                    &[],
+                );
+                cur_linear = Some(group.linear);
+            }
+
+            if cur_atlas.is_none_or(|a| !Arc::ptr_eq(a, &group.atlas)) {
+                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
+                cur_atlas = Some(&group.atlas);
+            }
+
+            render_pass
+                .draw(0..6, offset..offset + group.instance_count as u32);
+            offset += group.instance_count as u32;
         }
     }
 
     fn clear(&mut self) {
-        self.nearest.clear();
-        self.nearest_total = 0;
-
-        self.linear.clear();
-        self.linear_total = 0;
+        self.groups.clear();
     }
 }
 

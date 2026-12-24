@@ -3253,6 +3253,68 @@ impl Editor {
         }
     }
 
+    /// Gives a word another spelling (a correction made while typing) as one undo step of its
+    /// own. The word keeps its formatting, and the caret stays where it is in the text.
+    pub fn correct_word(
+        &mut self,
+        block: BlockId,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+    ) -> Result<ChangeSet, EditorError> {
+        let at = |offset| DocPosition { block, offset };
+        self.check_range(at(range.start), at(range.end))?;
+        let word = self
+            .doc
+            .paragraph(block)
+            .and_then(|p| p.text().get(range.clone()))
+            .unwrap_or_default();
+        // Only the letters that differ are exchanged, so the rest keep what is attached to them.
+        let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
+            a.zip(b)
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.len_utf8())
+                .sum::<usize>()
+        };
+        let head = same(&mut word.chars(), &mut replacement.chars());
+        let tail = same(
+            &mut word[head..].chars().rev(),
+            &mut replacement[head..].chars().rev(),
+        );
+        let old = range.start + head..range.end - tail;
+        let new = &replacement[head..replacement.len() - tail];
+        let mut b = EditBuilder::default();
+        // The new letters go in after the old ones, whose formatting they take.
+        if !new.is_empty() {
+            b.apply(
+                &mut self.doc,
+                Operation::InsertText {
+                    block,
+                    offset: old.end,
+                    text: new.to_owned(),
+                    format: None,
+                },
+            )?;
+        }
+        if !old.is_empty() {
+            b.apply(
+                &mut self.doc,
+                Operation::DeleteRange {
+                    block,
+                    range: old.clone(),
+                },
+            )?;
+        }
+        for pos in [&mut self.selection.anchor, &mut self.selection.head] {
+            if pos.block == block && pos.offset >= old.end {
+                pos.offset = pos.offset - old.len() + new.len();
+            } else if pos.block == block && pos.offset > old.start {
+                pos.offset = old.start;
+            }
+        }
+        self.commit(&mut b, EditKind::Other, Instant::now())?;
+        Ok(b.dirty)
+    }
+
     /// Lays `patch` over `start..end` as one undo step. An empty range changes nothing (unlike
     /// [`format_selection`](Self::format_selection), it never sets pending formatting), and the
     /// writer's selection is left exactly as it was.

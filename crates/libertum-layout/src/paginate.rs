@@ -2521,13 +2521,15 @@ impl LayoutState {
             let Some(first) = pl.lines.get(s.line_start) else {
                 continue;
             };
+            // An empty paragraph has a line but nothing to hash.
+            let line_hashes = pl.line_hashes();
             for li in s.line_start..s.line_end {
                 let Some(line) = pl.lines.get(li) else {
                     continue;
                 };
                 let top = geo.margins.top + s.y + (line.top - first.top);
                 let pad = line.height * INK_OVERHANG;
-                let line_hash = pl.line_hashes.get(li).copied().unwrap_or(p.version);
+                let line_hash = line_hashes.get(li).copied().unwrap_or(0);
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 (
                     p.id,

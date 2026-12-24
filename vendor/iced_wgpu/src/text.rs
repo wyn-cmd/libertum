@@ -273,6 +273,8 @@ pub struct Pipeline {
     format: wgpu::TextureFormat,
     cache: cryoglyph::Cache,
     atlas: Arc<RwLock<cryoglyph::TextAtlas>>,
+    /// Counts how often `atlas` may have changed: windows share it (Libertum patch).
+    changes: Arc<AtomicU64>,
 }
 
 impl Pipeline {
@@ -290,6 +292,7 @@ impl Pipeline {
             format,
             cache,
             atlas: Arc::new(RwLock::new(atlas)),
+            changes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -310,11 +313,24 @@ pub struct State {
     storage: Storage,
     /// A text of this frame did not fit the atlas (Libertum patch).
     pub missing: bool,
+    /// This frame is drawn with what was prepared for an earlier one (Libertum patch).
+    is_reused: bool,
+    /// `Pipeline::changes` when text was last prepared here.
+    prepared_at: u64,
 }
 
 impl State {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts a frame (Libertum patch). With `is_prepared`, the renderers already hold all of its
+    /// text: `prepare` then does nothing, unless another window has changed the atlas since, which
+    /// can move glyphs.
+    pub fn begin(&mut self, pipeline: &Pipeline, is_prepared: bool) {
+        self.is_reused = is_prepared
+            && self.prepared_at
+                == pipeline.changes.load(atomic::Ordering::Acquire);
     }
 
     pub fn prepare(
@@ -328,7 +344,13 @@ impl State {
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
     ) {
+        if self.is_reused {
+            return;
+        }
+
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
+        self.prepared_at =
+            pipeline.changes.fetch_add(1, atomic::Ordering::AcqRel) + 1;
 
         for item in batch {
             match item {
@@ -436,7 +458,11 @@ impl State {
     }
 
     pub fn trim(&mut self) {
-        self.cache.trim();
+        // Nothing in the cache was asked for in a frame that reused its text: trimming it would
+        // drop everything.
+        if !std::mem::take(&mut self.is_reused) {
+            self.cache.trim();
+        }
         self.storage.trim();
 
         self.prepare_layer = 0;

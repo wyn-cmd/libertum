@@ -141,12 +141,15 @@ impl Cache {
                     )
                 };
 
+                let opaque = crate::image::raster::is_opaque_rgba(&image);
+
                 self.raster.cache.insert(
                     handle,
                     Memory::Device {
                         entry,
                         bind_group: None,
                         allocation: Some(allocation.downgrade()),
+                        opaque,
                     },
                 );
 
@@ -206,7 +209,7 @@ impl Cache {
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
         handle: &core::image::Handle,
-    ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
+    ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>, bool)> {
         use crate::image::raster::Memory;
 
         self.receive();
@@ -221,12 +224,16 @@ impl Cache {
         )?;
 
         if let Memory::Device {
-            entry, bind_group, ..
+            entry,
+            bind_group,
+            opaque,
+            ..
         } = memory
         {
             return Some((
                 entry,
                 bind_group.as_ref().unwrap_or(self.atlas.bind_group()),
+                *opaque,
             ));
         }
 
@@ -244,15 +251,17 @@ impl Cache {
                 image.height(),
                 &image,
             )?;
+            let opaque = crate::image::raster::is_opaque_rgba(&image);
 
             *memory = Memory::Device {
                 entry,
                 bind_group: None,
                 allocation: None,
+                opaque,
             };
 
-            if let Memory::Device { entry, .. } = memory {
-                return Some((entry, self.atlas.bind_group()));
+            if let Memory::Device { entry, opaque, .. } = memory {
+                return Some((entry, self.atlas.bind_group(), *opaque));
             }
         }
 
@@ -335,6 +344,7 @@ impl Cache {
                     handle,
                     entry,
                     bind_group,
+                    opaque,
                 } => {
                     let callbacks = self.raster.pending.remove(&handle.id());
 
@@ -361,6 +371,7 @@ impl Cache {
                             entry,
                             bind_group: Some(bind_group),
                             allocation,
+                            opaque,
                         },
                     );
                 }
@@ -537,6 +548,7 @@ mod worker {
             handle: image::Handle,
             entry: atlas::Entry,
             bind_group: Arc<wgpu::BindGroup>,
+            opaque: bool,
         },
         Error {
             handle: image::Handle,
@@ -634,12 +646,14 @@ mod worker {
             self.belt.recall();
 
             let bind_group = atlas.bind_group().clone();
+            let opaque = crate::image::raster::is_opaque_rgba(&rgba);
 
             self.queue.on_submitted_work_done(move || {
                 let _ = output.send(Work::Upload {
                     handle,
                     entry,
                     bind_group,
+                    opaque,
                 });
 
                 callback(&shell);

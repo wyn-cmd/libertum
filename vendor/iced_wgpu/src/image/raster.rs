@@ -18,8 +18,15 @@ pub enum Memory {
         entry: atlas::Entry,
         bind_group: Option<Arc<wgpu::BindGroup>>,
         allocation: Option<Weak<image::Memory>>,
+        /// True when every pixel in the uploaded RGBA8 image has alpha == 255 (Libertum patch).
+        opaque: bool,
     },
     Error(image::Error),
+}
+
+/// True when every pixel in an RGBA8 buffer has alpha == 255 (Libertum patch).
+pub(crate) fn is_opaque_rgba(bytes: &[u8]) -> bool {
+    bytes.len().is_multiple_of(4) && bytes.chunks_exact(4).all(|px| px[3] == 255)
 }
 
 impl Memory {

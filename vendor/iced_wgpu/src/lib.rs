@@ -105,6 +105,8 @@ pub struct Renderer {
     kept: Option<Kept>,
     /// Something could not be drawn in this frame, such as an image still being loaded.
     incomplete: bool,
+    /// `text` holds all the text of `previous`, ready to be drawn.
+    is_text_ready: bool,
     /// When a frame was last left out because nothing had changed.
     skipped: Option<core::time::Instant>,
 }
@@ -173,6 +175,7 @@ impl Renderer {
             look: None,
             kept: None,
             incomplete: false,
+            is_text_ready: false,
             skipped: None,
 
             engine,
@@ -185,6 +188,7 @@ impl Renderer {
         target: &wgpu::TextureView,
         viewport: &Viewport,
         areas: Option<&[Rectangle<u32>]>,
+        is_same_text: bool,
     ) -> wgpu::CommandEncoder {
         let mut encoder = self.engine.device.create_command_encoder(
             &wgpu::CommandEncoderDescriptor {
@@ -208,7 +212,13 @@ impl Renderer {
         });
         let clear_color = clear_color.filter(|_| areas.is_none());
 
-        self.prepare(&mut encoder, viewport, areas, base.as_ref());
+        // Libertum patch: text that stays the same is prepared once, all of it even if only a
+        // part of the window is drawn, and then drawn again from what was prepared.
+        let is_text_ready =
+            std::mem::take(&mut self.is_text_ready) && is_same_text;
+        self.text.begin(&self.engine.text_pipeline, is_text_ready);
+
+        self.prepare(&mut encoder, viewport, areas, base.as_ref(), is_same_text);
         self.render(
             &mut encoder,
             target,
@@ -216,8 +226,11 @@ impl Renderer {
             viewport,
             areas,
             base.as_ref(),
+            is_same_text,
         );
 
+        self.is_text_ready =
+            (areas.is_none() || is_same_text) && !self.text.missing;
         self.incomplete = self.text.missing;
         #[cfg(any(feature = "svg", feature = "image"))]
         {
@@ -247,7 +260,8 @@ impl Renderer {
         frame: &wgpu::TextureView,
         viewport: &Viewport,
     ) -> wgpu::SubmissionIndex {
-        let encoder = self.draw(clear_color, frame, viewport, None);
+        let encoder = self.draw(clear_color, frame, viewport, None, false);
+        self.is_text_ready = false;
 
         self.staging_belt.finish();
         let submission = self.engine.queue.submit([encoder.finish()]);
@@ -349,13 +363,21 @@ impl Renderer {
                     == (size.width, size.height)
         });
 
+        let is_same_text = self.look == Some(look)
+            && damage::same_texts(&self.previous, &self.layers);
+
         let encoder = if let Some(changed) = changed {
             let target =
                 kept.get_or_insert_with(|| Kept::new(&self.engine, size));
             let areas = target.is_current.then(|| changed.areas());
 
-            let mut encoder =
-                self.draw(Some(background), &target.view, viewport, areas);
+            let mut encoder = self.draw(
+                Some(background),
+                &target.view,
+                viewport,
+                areas,
+                is_same_text,
+            );
 
             encoder.copy_texture_to_texture(
                 target.texture.as_image_copy(),
@@ -371,7 +393,7 @@ impl Renderer {
 
             let view =
                 frame.create_view(&wgpu::TextureViewDescriptor::default());
-            self.draw(Some(background), &view, viewport, None)
+            self.draw(Some(background), &view, viewport, None, is_same_text)
         };
 
         self.staging_belt.finish();
@@ -443,7 +465,9 @@ impl Renderer {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut encoder =
-            self.draw(Some(background_color), &view, viewport, None);
+            self.draw(Some(background_color), &view, viewport, None, false);
+        // These layers may never reach the window, and so never become `previous`.
+        self.is_text_ready = false;
 
         let texture = crate::color::convert(
             &self.engine.device,
@@ -508,6 +532,7 @@ impl Renderer {
         viewport: &Viewport,
         areas: Option<&[Rectangle<u32>]>,
         base: Option<&quad::Batch>,
+        is_all_text: bool,
     ) {
         let scale_factor = viewport.scale_factor();
 
@@ -550,11 +575,28 @@ impl Renderer {
                     }
                 }
 
+                if is_all_text
+                    && !layer.text.is_empty()
+                    && is_in_window(layer, physical_bounds, scale_factor)
+                {
+                    self.text.prepare(
+                        &self.engine.text_pipeline,
+                        &self.engine.device,
+                        &self.engine.queue,
+                        &self.text_viewport,
+                        encoder,
+                        &layer.text,
+                        layer.bounds,
+                        Transformation::scale(scale_factor),
+                    );
+                }
+
                 continue;
             }
 
             // Text outside the changed areas need not be laid out or uploaded.
             let text_bounds = areas
+                .filter(|_| !is_all_text)
                 .and_then(|_| damage::around(&parts, scale_factor))
                 .unwrap_or(layer.bounds);
 
@@ -658,6 +700,7 @@ impl Renderer {
         viewport: &Viewport,
         areas: Option<&[Rectangle<u32>]>,
         base: Option<&quad::Batch>,
+        is_all_text: bool,
     ) {
         use std::mem::ManuallyDrop;
 
@@ -730,6 +773,11 @@ impl Renderer {
             );
 
             if parts.is_empty() {
+                if is_all_text
+                    && is_in_window(layer, physical_bounds, scale_factor)
+                {
+                    text_layer += layer.text.len();
+                }
                 continue;
             }
 
@@ -935,6 +983,11 @@ impl Renderer {
                 .count()
         });
     }
+}
+
+/// Whether any of `layer` lies in the window: other layers are neither prepared nor drawn.
+fn is_in_window(layer: &Layer, window: Rectangle, scale: f32) -> bool {
+    !damage::visible_parts(layer.bounds, window, scale, None).is_empty()
 }
 
 impl Kept {

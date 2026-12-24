@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::corrections::Kind;
 use crate::language::DocLanguage;
 use crate::spell::Language as SpellLanguage;
 use crate::state::{Inspector, Units};
@@ -277,6 +278,8 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// Underline misspellings while typing. On by default; nothing leaves the machine.
     pub spellcheck: bool,
+    /// Give the first word of a sentence or paragraph a capital while typing. On by default.
+    pub auto_capitals: bool,
     /// The dictionary used for the open document's spelling checks.
     pub spellcheck_language: SpellLanguage,
     /// The language of RTF and Markdown files, by path. Those formats cannot hold a language
@@ -387,6 +390,19 @@ impl Settings {
     /// The measurement units the inspector should use.
     pub fn units(&self) -> Units {
         self.units.to_units()
+    }
+
+    /// Whether corrections of this kind are made while typing.
+    pub fn corrects(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Capital => self.auto_capitals,
+        }
+    }
+
+    pub fn set_corrects(&mut self, kind: Kind, on: bool) {
+        match kind {
+            Kind::Capital => self.auto_capitals = on,
+        }
     }
 
     /// Turn developer mode on or off. Turning it off also turns off everything under it.
@@ -552,6 +568,7 @@ impl Default for Settings {
             use_starter_tags: true,
             check_for_updates: true,
             spellcheck: true,
+            auto_capitals: true,
             spellcheck_language: SpellLanguage::British,
             document_languages: Vec::new(),
             last_update_check: None,
@@ -869,6 +886,7 @@ mod tests {
             use_starter_tags: false,
             check_for_updates: false,
             spellcheck: false,
+            auto_capitals: false,
             spellcheck_language: crate::spell::Language::American,
             document_languages: vec![DocumentLanguage {
                 path: PathBuf::from("notes.rtf"),
