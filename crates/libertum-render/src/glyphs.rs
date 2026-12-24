@@ -8,6 +8,8 @@ use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Scaler, Source, image::Content};
 use swash::zeno::{Angle, Format, Transform, Vector};
 
+use crate::page_cache::{FastBuildHasher, FastHasher};
+
 /// Alpha-mask bitmap of one glyph at one size and sub-pixel offset.
 pub(crate) struct GlyphBitmap {
     pub left: i32,
@@ -57,7 +59,7 @@ struct Entry {
 
 pub(crate) struct GlyphCache {
     scale_cx: ScaleContext,
-    map: HashMap<GlyphKey, Entry>,
+    map: HashMap<GlyphKey, Entry, FastBuildHasher>,
     bytes: usize,
     cap_bytes: usize,
     tick: u64,
@@ -69,7 +71,7 @@ impl GlyphCache {
     pub fn new(cap_bytes: usize) -> Self {
         Self {
             scale_cx: ScaleContext::new(),
-            map: HashMap::new(),
+            map: HashMap::with_hasher(FastBuildHasher),
             bytes: 0,
             cap_bytes,
             tick: 0,
@@ -93,7 +95,7 @@ impl GlyphCache {
         let coords_hash = if req.coords.is_empty() {
             0
         } else {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = FastHasher::default();
             req.coords.hash(&mut h);
             h.finish()
         };

@@ -2842,6 +2842,37 @@ fn replace_range_is_one_undo_step_and_undo_is_exact() {
 }
 
 #[test]
+fn a_corrected_word_keeps_its_formatting_and_the_caret_its_place() {
+    let mut ed = editor(&["Rain. then it"]);
+    ed.set_selection(pos(&ed, 0, 6), pos(&ed, 0, 10));
+    ed.toggle_italic().unwrap();
+    ed.set_caret(pos(&ed, 0, 11), false);
+    let before = ed.document().clone();
+    let steps = ed.history().undo_len();
+    let block = pos(&ed, 0, 0).block;
+    ed.correct_word(block, 6..10, "Then").unwrap();
+    assert_eq!(text_at(&ed, 0), "Rain. Then it");
+    let runs = |ed: &Editor| ed.document().paragraph_at(0).unwrap().runs().to_vec();
+    let italic = runs(&ed);
+    assert_eq!(italic.len(), 1);
+    assert_eq!(italic[0].range, 6..10);
+    assert_eq!(italic[0].format.italic, Some(true));
+    assert_eq!(ed.caret(), pos(&ed, 0, 11));
+    assert_eq!(ed.history().undo_len(), steps + 1);
+    ed.undo().unwrap();
+    assert!(ed.document().content_eq(&before));
+
+    // A longer or shorter spelling moves the caret with its text.
+    ed.correct_word(block, 6..10, "thence").unwrap();
+    assert_eq!(ed.caret(), pos(&ed, 0, 13));
+    ed.correct_word(block, 6..12, "th").unwrap();
+    assert_eq!(text_at(&ed, 0), "Rain. th it");
+    assert_eq!(ed.caret(), pos(&ed, 0, 9));
+    assert_eq!(runs(&ed)[0].range, 6..8);
+    assert!(ed.correct_word(block, 6..99, "x").is_err());
+}
+
+#[test]
 fn replace_range_with_empty_text_deletes_and_across_paragraphs_joins() {
     let mut ed = editor(&["alpha", "beta"]);
     ed.replace_range(pos(&ed, 0, 2), pos(&ed, 1, 2), "")

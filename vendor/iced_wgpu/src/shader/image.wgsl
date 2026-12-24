@@ -129,6 +129,13 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return textureSampleLevel(u_texture, u_sampler, input.uv, input.layer, 0.0) * vec4<f32>(1.0, 1.0, 1.0, antialias * input.opacity * f32(inside));
 }
 
+// Libertum patch: fast path for opaque, pixel-snapped, unrotated, square-cornered raster images
+// (page strips). Paired with `blend: None` to skip destination read-modify-write blending.
+@fragment
+fn fs_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSampleLevel(u_texture, u_sampler, input.uv, input.layer, 0.0);
+}
+
 fn rounded_box_sdf(p: vec2<f32>, size: vec2<f32>, corners: vec4<f32>) -> f32 {
     var box_half = select(corners.yz, corners.xw, p.x > 0.0);
     var corner = select(box_half.y, box_half.x, p.y > 0.0);

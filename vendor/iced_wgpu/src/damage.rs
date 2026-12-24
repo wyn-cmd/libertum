@@ -247,15 +247,17 @@ fn compare_layers(
         regions.add(image.bounds(), clip);
     });
 
-    let (old, new) = (texts(&old.text)?, texts(&new.text)?);
-    changes(
-        &old,
-        &new,
-        |a, b| same_text(a, b),
-        |text| {
-            regions.add(text_bounds(text), clip);
-        },
-    );
+    if !old.text.is_empty() || !new.text.is_empty() {
+        let (old, new) = (texts(&old.text)?, texts(&new.text)?);
+        changes(
+            &old,
+            &new,
+            |a, b| same_text(a, b),
+            |text| {
+                regions.add(text_bounds(text), clip);
+            },
+        );
+    }
 
     Some(())
 }
@@ -340,6 +342,58 @@ fn same_image(a: &Image, b: &Image) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether two frames show the same text in the same places. False when that cannot be told.
+pub fn same_texts(previous: &Stack, current: &Stack) -> bool {
+    let mut previous = previous.iter().filter(|layer| !layer.text.is_empty());
+    let mut current = current.iter().filter(|layer| !layer.text.is_empty());
+
+    loop {
+        let (old, new) = match (previous.next(), current.next()) {
+            (None, None) => return true,
+            (Some(old), Some(new)) => (old, new),
+            _ => return false,
+        };
+
+        // The number of groups counts too: each is prepared by itself.
+        if old.bounds != new.bounds || old.text.len() != new.text.len() {
+            return false;
+        }
+
+        if !is_identity_batch(&old.text) || !is_identity_batch(&new.text) {
+            return false;
+        }
+
+        let mut old_it = batch_texts(&old.text);
+        let mut new_it = batch_texts(&new.text);
+        loop {
+            match (old_it.next(), new_it.next()) {
+                (None, None) => break,
+                (Some(a), Some(b)) if same_text(a, b) => {}
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// Whether every item in `batch` is a group with the identity transformation.
+fn is_identity_batch(batch: &text::Batch) -> bool {
+    batch.iter().all(|item| {
+        matches!(
+            item,
+            text::Item::Group { transformation, .. }
+                if *transformation == crate::core::Transformation::IDENTITY
+        )
+    })
+}
+
+/// Iterates the texts of an identity-transformed batch in drawing order without allocating.
+fn batch_texts(batch: &text::Batch) -> impl Iterator<Item = &Text> {
+    batch.iter().flat_map(|item| match item {
+        text::Item::Group { text, .. } => text.iter(),
+        _ => [].iter(),
+    })
 }
 
 /// The texts of a layer in drawing order, or `None` if some belong to a canvas.
@@ -562,6 +616,22 @@ mod tests {
             .expect("comparable");
         assert!(covers(&regions, 420, 110) && covers(&regions, 580, 110));
         assert!(!covers(&regions, 500, 400));
+    }
+
+    #[test]
+    fn text_is_the_same_only_with_its_words_place_and_layer() {
+        use crate::core::text::Alignment::Left;
+        let frame = |content: &str, x: f32| {
+            let text = text(content, x, Left);
+            stack(|l| l.draw_text_group(vec![text], Transformation::IDENTITY))
+        };
+        let empty = || stack(|l| quad(l, 10.0, 10.0, Color::BLACK));
+        assert!(same_texts(&frame("one", 5.0), &frame("one", 5.0)));
+        assert!(!same_texts(&frame("one", 5.0), &frame("two", 5.0)));
+        assert!(!same_texts(&frame("one", 5.0), &frame("one", 6.0)));
+        assert!(!same_texts(&frame("one", 5.0), &empty()));
+        assert!(!same_texts(&empty(), &frame("one", 5.0)));
+        assert!(same_texts(&empty(), &empty()));
     }
 
     #[test]

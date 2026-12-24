@@ -200,6 +200,11 @@ pub fn cjk_locale_ranges(
     text: &str,
     hint: Option<&'static str>,
 ) -> Vec<(Range<usize>, &'static str)> {
+    // Every character `cjk_class` knows starts with one of these bytes in UTF-8, and most text
+    // has none (curly quotes and dashes start with 0xE2).
+    if !text.bytes().any(|b| b == 0xE1 || b >= 0xE3) {
+        return Vec::new();
+    }
     let mut has_kana = false;
     let mut has_hangul = false;
     let mut has_east_asian = false;
@@ -255,6 +260,13 @@ mod tests {
             .into_iter()
             .map(|(range, locale)| (&text[range], locale))
             .collect()
+    }
+
+    #[test]
+    fn every_east_asian_character_passes_the_quick_look_at_the_bytes() {
+        for c in ('\0'..=char::MAX).filter(|c| cjk_class(*c).is_some()) {
+            assert!(!cjk_locale_ranges(&c.to_string(), None).is_empty(), "{c:?}");
+        }
     }
 
     #[test]

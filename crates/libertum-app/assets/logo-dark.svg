@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>Libertum</title>
+  <defs><linearGradient id="l" gradientUnits="userSpaceOnUse" x1="110" y1="100" x2="410" y2="410"><stop offset="0" stop-color="#ff9d7c"/><stop offset="1" stop-color="#f2603c"/></linearGradient></defs>
+  <rect x="32" y="32" width="448" height="448" rx="112" fill="#17181b"/>
+  <g fill="none" stroke="url(#l)" stroke-width="25" stroke-linecap="round" stroke-linejoin="round"><path d="M164 330C148 214 240 118 400 100C410 188 376 258 322 294L268 290L286 318C250 338 206 344 164 330Z"/><path d="M316 184C236 236 164 314 122 410H376"/></g>
+</svg>

@@ -3518,6 +3518,7 @@ fn choosing_a_spelling_action_closes_the_context_menu() {
             x: 0.0,
             y: 0.0,
             target: crate::toolbar::ContextMenuTarget::Text { spelling: None },
+            correction: None,
         });
         let _ = app.update(message);
         assert!(app.context_menu.is_none());
@@ -5968,6 +5969,23 @@ fn page_previews_are_off_until_the_setting_turns_them_on() {
     let _ = app.update(Message::SetPagePreviews(false));
     assert!(!app.settings.page_previews);
     assert_eq!(crate::docview::preview_factor(), 0.0);
+}
+
+#[test]
+fn the_window_icon_follows_the_theme() {
+    let mut app = home();
+    assert_eq!(app.icon_scheme, Scheme::Light);
+    let _ = app.update(Message::SystemTheme(theme::Mode::Dark));
+    assert_eq!(app.icon_scheme, Scheme::Dark);
+    let _ = app.update(Message::SetTheme(ThemePreference::Light));
+    assert_eq!(app.icon_scheme, Scheme::Light, "the app's own theme wins");
+    let _ = app.update(Message::SetTheme(ThemePreference::System));
+    assert_eq!(app.icon_scheme, Scheme::Dark);
+    // No live signal: the theme read from the desktop decides.
+    let _ = app.update(Message::SystemTheme(theme::Mode::None));
+    assert_eq!(app.icon_scheme, Scheme::Light);
+    let _ = app.update(Message::FallbackTheme(Some(true)));
+    assert_eq!(app.icon_scheme, Scheme::Dark);
 }
 
 #[test]
@@ -8592,4 +8610,168 @@ fn a_modifier_with_backspace_or_delete_removes_a_word() {
     press(&mut app, Named::Delete);
     press(&mut app, Named::Backspace);
     assert_eq!(first_text(&app), format!("one two {before}"));
+}
+
+// ---------------------------------------------------------------- corrections while typing
+
+/// A blank document with `text` typed into it, key by key.
+fn typed(text: &str) -> App {
+    let mut app = home();
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    app.canvas_focused = true;
+    type_keys(&mut app, text);
+    app
+}
+
+fn type_keys(app: &mut App, text: &str) {
+    for c in text.chars() {
+        let (key, text) = match c {
+            '\n' => (keyboard::Key::Named(keyboard::key::Named::Enter), None),
+            _ => (
+                keyboard::Key::Character(c.to_string().into()),
+                Some(c.to_string()),
+            ),
+        };
+        let _ = app.update(key_press(
+            key,
+            text.as_deref(),
+            keyboard::Modifiers::default(),
+        ));
+    }
+}
+
+fn press(app: &mut App, key: keyboard::key::Named) {
+    let _ = app.update(key_press(
+        keyboard::Key::Named(key),
+        None,
+        keyboard::Modifiers::default(),
+    ));
+}
+
+/// The middle of the first dotted line.
+fn first_mark(app: &App) -> (f32, f32) {
+    let rects = app.correction_rects();
+    let r = rects.first().expect("a dotted line");
+    (r.x + r.width / 2.0, r.y + r.height / 2.0)
+}
+
+#[test]
+fn the_word_after_a_full_stop_is_capitalised_and_marked_when_it_is_finished() {
+    let mut app = typed("It rained. then");
+    assert_eq!(first_text(&app), "It rained. then", "not while it is typed");
+    assert!(app.correction_rects().is_empty());
+    type_keys(&mut app, " it stopped. so\nwe");
+    assert_eq!(
+        paragraph_texts(&app),
+        ["It rained. Then it stopped. So", "we"]
+    );
+    assert_eq!(app.correction_rects().len(), 2);
+    let _ = app.view();
+}
+
+#[test]
+fn undo_takes_the_capital_back_before_the_typing_and_it_stays_back() {
+    let mut app = typed("It rained. then ");
+    let _ = app.undo();
+    assert_eq!(first_text(&app), "It rained. then ");
+    assert!(app.correction_rects().is_empty());
+    // Finishing the same word again does not bring it back.
+    press(&mut app, keyboard::key::Named::Backspace);
+    type_keys(&mut app, ", ");
+    assert_eq!(first_text(&app), "It rained. then, ");
+}
+
+#[test]
+fn only_the_caret_takes_the_dotted_line_away() {
+    let mut app = typed("It rained. then it stopped.");
+    assert_eq!(app.correction_rects().len(), 1);
+    press(&mut app, keyboard::key::Named::ArrowLeft);
+    assert_eq!(app.correction_rects().len(), 1, "somewhere else");
+    for _ in 0.." it stopped".len() {
+        press(&mut app, keyboard::key::Named::ArrowLeft);
+    }
+    assert!(app.correction_rects().is_empty());
+    assert_eq!(first_text(&app), "It rained. Then it stopped.");
+}
+
+#[test]
+fn a_right_click_on_a_corrected_word_can_change_it_back() {
+    let mut app = typed("It rained. then it stopped");
+    let (x, y) = first_mark(&app);
+    let _ = app.update(right_click(x, y));
+    let correction = |app: &App| {
+        app.context_menu
+            .as_ref()
+            .and_then(|menu| menu.correction.clone())
+    };
+    assert!(correction(&app).is_some());
+    let _ = app.view();
+    // The caret went there with the click, so the line is gone, but the menu still offers it.
+    assert!(app.correction_rects().is_empty());
+    let _ = app.update(Message::CloseMenu);
+    let _ = app.update(right_click(x, y));
+    let made = correction(&app).expect("still offered");
+    assert_eq!(made.original, "then");
+    let _ = app.update(Message::CorrectionUndo(made.clone()));
+    assert_eq!(first_text(&app), "It rained. then it stopped");
+    assert!(app.context_menu.is_none());
+    assert!(app.dirty);
+    // A stale command does nothing.
+    let _ = app.update(Message::CorrectionUndo(made));
+    assert_eq!(first_text(&app), "It rained. then it stopped");
+    let _ = app.update(right_click(x, y));
+    assert!(correction(&app).is_none(), "nothing left to change back");
+}
+
+#[test]
+fn turning_capitals_off_stops_them_and_clears_the_lines() {
+    let mut app = typed("It rained. then it stopped. ");
+    assert!(app.settings.auto_capitals, "on by default");
+    let _ = app.update(Message::SetCorrects(corrections::Kind::Capital, false));
+    assert!(app.correction_rects().is_empty());
+    type_keys(&mut app, "so we left");
+    assert_eq!(
+        first_text(&app),
+        "It rained. Then it stopped. so we left",
+        "what was corrected stays corrected"
+    );
+}
+
+#[test]
+fn a_paragraph_starts_with_a_capital_but_not_a_list_item_or_a_table_cell() {
+    let mut app = typed("it rained\nthen it stopped\n");
+    assert_eq!(paragraph_texts(&app), ["It rained", "Then it stopped", ""]);
+    assert_eq!(app.correction_rects().len(), 2);
+    let _ = app.update(Message::Format(FormatMsg::ListKind(ListKind::Numbered)));
+    type_keys(&mut app, "milk and eggs. then bread");
+    assert_eq!(paragraph_texts(&app)[2], "milk and eggs. Then bread");
+
+    let mut app = typed("");
+    let _ = app.update(Message::Insert(InsertAction::Table));
+    app.canvas_focused = true;
+    type_keys(&mut app, "milk and eggs");
+    let caret = app.doc().editor().caret();
+    let cell = app.doc().document().paragraph(caret.block).expect("a cell");
+    assert_eq!(cell.text(), "milk and eggs");
+}
+
+#[test]
+fn pasted_text_is_not_corrected() {
+    let mut app = typed("");
+    let _ = app.update(Message::PasteText(Some(
+        "It rained. then it stopped.".into(),
+    )));
+    assert_eq!(first_text(&app), "It rained. then it stopped.");
+}
+
+#[test]
+fn a_dotted_line_follows_its_word_and_stays_with_its_document() {
+    let mut app = typed("It rained. then it stopped");
+    let before = first_mark(&app);
+    press(&mut app, keyboard::key::Named::Home);
+    type_keys(&mut app, "Oh ");
+    assert!(first_mark(&app).0 > before.0);
+    app.go_home();
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    assert!(app.correction_rects().is_empty());
 }

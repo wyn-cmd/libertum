@@ -12,6 +12,7 @@ mod autocap;
 mod bench;
 mod beta;
 mod canvas;
+mod corrections;
 mod docview;
 mod focus;
 mod fps;
@@ -171,13 +172,23 @@ fn platform_font() -> Font {
     }
 }
 
-/// The application logo, shown as the window and taskbar icon.
+/// The application logo for a light theme, white on coral. Also the installed icon.
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+/// The application logo for a dark theme, coral on black.
+const LOGO_DARK_PNG: &[u8] = include_bytes!("../assets/logo-dark.png");
+
+/// The logo that goes with a colour scheme, as PNG bytes.
+fn logo_png(scheme: theme::Scheme) -> &'static [u8] {
+    match scheme {
+        theme::Scheme::Light => LOGO_PNG,
+        theme::Scheme::Dark => LOGO_DARK_PNG,
+    }
+}
 
 /// The logo decoded to the RGBA pixels Iced wants. A logo that will not decode is not fatal:
 /// the window simply gets the platform's default icon.
-fn app_icon() -> Option<window::Icon> {
-    let media = match libertum_model::Media::new(LOGO_PNG.to_vec()) {
+fn app_icon(scheme: theme::Scheme) -> Option<window::Icon> {
+    let media = match libertum_model::Media::new(logo_png(scheme).to_vec()) {
         Ok(media) => media,
         Err(error) => {
             tracing::warn!(%error, "the application logo is not a usable PNG");
@@ -196,7 +207,8 @@ fn app_icon() -> Option<window::Icon> {
 
 fn window_settings() -> window::Settings {
     window::Settings {
-        icon: app_icon(),
+        // The app swaps it once the theme is known (see `App::sync_icon`).
+        icon: app_icon(theme::Scheme::Light),
         // Fits 1366x768 at 100% (outer height 680 + title bar < 728 usable) and
         // 1920x1080 at 125% (864 logical high, minus taskbar) without being maximised.
         size: Size::new(1200.0, 680.0),
@@ -367,10 +379,14 @@ mod argument_tests {
 
     #[test]
     fn the_application_logo_decodes_to_a_window_icon() {
-        let icon = app_icon().expect("the bundled logo decodes");
-        let (rgba, size) = icon.into_raw();
-        assert_eq!(size, Size::new(512, 512));
-        assert_eq!(rgba.len(), 512 * 512 * 4);
+        let pixels = |scheme| {
+            let icon = app_icon(scheme).expect("the bundled logo decodes");
+            let (rgba, size) = icon.into_raw();
+            assert_eq!(size, Size::new(512, 512));
+            assert_eq!(rgba.len(), 512 * 512 * 4);
+            rgba
+        };
+        assert_ne!(pixels(theme::Scheme::Light), pixels(theme::Scheme::Dark));
     }
 
     /// The icon on Linux depends on the window's id matching the desktop entry.

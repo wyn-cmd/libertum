@@ -691,12 +691,6 @@ pub fn plan_bands_for(
 
 // ---------------------------------------------------------------- handle cache
 
-struct Entry {
-    handle: Handle,
-    bytes: usize,
-    tick: u64,
-}
-
 /// A music player is drawn on a 440 by 40 design and fills the line, so it is always this many
 /// times as wide as it is high, whatever the width of the line.
 pub const PLAYER_ASPECT: f32 = 11.0;
@@ -715,14 +709,30 @@ pub struct PlayerSpot {
     pub title: String,
 }
 
-/// LRU cache of strip image handles (PLAN §4.4 bitmap cache, per strip).
-pub struct HandleCache {
-    map: HashMap<BandKey, Entry>,
-    /// Eviction order: `tick -> key`, oldest first, kept in exact sync with `map`.
-    order: std::collections::BTreeMap<u64, BandKey>,
+const NONE_IDX: usize = usize::MAX;
+
+struct CacheNode {
+    key: BandKey,
+    handle: Handle,
     bytes: usize,
+    prev: usize,
+    next: usize,
+}
+
+/// LRU cache of strip image handles (PLAN §4.4 bitmap cache, per strip).
+/// Backed by a flat intrusive doubly-linked list so lookups, promotions and evictions are O(1)
+/// with no heap allocations, and tracks `pinned_bytes` incrementally so pin-budget checks are O(1).
+pub struct HandleCache {
+    map: HashMap<BandKey, usize>,
+    nodes: Vec<CacheNode>,
+    free: Vec<usize>,
+    /// Most-recently-used node.
+    head: usize,
+    /// Least-recently-used node.
+    tail: usize,
+    bytes: usize,
+    pinned_bytes: usize,
     cap: usize,
-    tick: u64,
     /// (page, scale bits) of strips that eviction and [`HandleCache::retain_pages`] leave
     /// alone while they fit [`PIN_BUDGET_BYTES`].
     pinned: std::collections::HashSet<(usize, u32)>,
@@ -732,12 +742,66 @@ impl HandleCache {
     fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
-            order: std::collections::BTreeMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NONE_IDX,
+            tail: NONE_IDX,
             bytes: 0,
+            pinned_bytes: 0,
             cap,
-            tick: 0,
             pinned: std::collections::HashSet::new(),
         }
+    }
+
+    #[inline]
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = (self.nodes[idx].prev, self.nodes[idx].next);
+        if prev != NONE_IDX {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE_IDX {
+            self.nodes[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = NONE_IDX;
+        self.nodes[idx].next = NONE_IDX;
+    }
+
+    #[inline]
+    fn push_front(&mut self, idx: usize) {
+        self.nodes[idx].prev = NONE_IDX;
+        self.nodes[idx].next = self.head;
+        if self.head != NONE_IDX {
+            self.nodes[self.head].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head != idx {
+            self.unlink(idx);
+            self.push_front(idx);
+        }
+    }
+
+    #[inline]
+    fn remove_node(&mut self, idx: usize) -> usize {
+        self.unlink(idx);
+        let key = self.nodes[idx].key;
+        let bytes = self.nodes[idx].bytes;
+        self.map.remove(&key);
+        self.bytes -= bytes;
+        if Self::key_is_pinned(&self.pinned, &key) {
+            self.pinned_bytes -= bytes;
+        }
+        self.free.push(idx);
+        bytes
     }
 
     /// Changes the cap, dropping the least recently used strips (pinned ones last) to fit it.
@@ -746,98 +810,120 @@ impl HandleCache {
         if self.bytes <= self.cap || self.map.len() <= 1 {
             return;
         }
-        let mut order: Vec<(bool, u64, BandKey)> = self
-            .map
-            .iter()
-            .map(|(k, e)| (self.is_pinned(k), e.tick, *k))
-            .collect();
-        order.sort_unstable_by_key(|(pinned, tick, _)| (*pinned, *tick));
-        for (_, tick, k) in order {
-            if self.bytes <= self.cap || self.map.len() <= 1 {
-                break;
+        let mut idx = self.tail;
+        while idx != NONE_IDX && self.bytes > self.cap && self.map.len() > 1 {
+            let prev = self.nodes[idx].prev;
+            if !self.is_pinned(&self.nodes[idx].key) {
+                self.remove_node(idx);
             }
-            if let Some(e) = self.map.remove(&k) {
-                self.order.remove(&tick);
-                self.bytes -= e.bytes;
-            }
+            idx = prev;
+        }
+        let mut idx = self.tail;
+        while idx != NONE_IDX && self.bytes > self.cap && self.map.len() > 1 {
+            let prev = self.nodes[idx].prev;
+            self.remove_node(idx);
+            idx = prev;
         }
     }
 
     /// Drops every strip (they were drawn the other way and will not be asked for again).
     fn clear(&mut self) {
         self.map.clear();
-        self.order.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = NONE_IDX;
+        self.tail = NONE_IDX;
         self.bytes = 0;
+        self.pinned_bytes = 0;
     }
 
     /// Replaces the set of pinned (page, scale) pairs.
     fn set_pinned(&mut self, pinned: std::collections::HashSet<(usize, u32)>) {
         self.pinned = pinned;
+        let mut held = 0usize;
+        let mut idx = self.head;
+        while idx != NONE_IDX {
+            if Self::key_is_pinned(&self.pinned, &self.nodes[idx].key) {
+                held += self.nodes[idx].bytes;
+            }
+            idx = self.nodes[idx].next;
+        }
+        self.pinned_bytes = held;
     }
 
+    #[inline]
+    fn key_is_pinned(pinned: &std::collections::HashSet<(usize, u32)>, key: &BandKey) -> bool {
+        key.page != BLANK_BAND_PAGE && pinned.contains(&(key.page, key.scale_bits))
+    }
+
+    #[inline]
     fn is_pinned(&self, key: &BandKey) -> bool {
-        key.page != BLANK_BAND_PAGE && self.pinned.contains(&(key.page, key.scale_bits))
+        Self::key_is_pinned(&self.pinned, key)
     }
 
     /// Whether pins are honoured: the pinned strips held fit their budget.
+    #[inline]
     fn pins_honoured(&self) -> bool {
-        let held: usize = self
-            .map
-            .iter()
-            .filter(|(key, _)| self.is_pinned(key))
-            .map(|(_, e)| e.bytes)
-            .sum();
         // Never let pins take more than half the cache, or pages in view get evicted as fast as they are drawn
-        held <= PIN_BUDGET_BYTES.min(self.cap / 2)
+        self.pinned_bytes <= PIN_BUDGET_BYTES.min(self.cap / 2)
     }
+
     pub fn contains(&self, key: &BandKey) -> bool {
         self.map.contains_key(key)
     }
 
     /// Marks the entry as recently used.
     pub fn get(&mut self, key: &BandKey) -> Option<Handle> {
-        self.tick += 1;
-        let t = self.tick;
-        let entry = self.map.get_mut(key)?;
-        self.order.remove(&entry.tick);
-        entry.tick = t;
-        self.order.insert(t, *key);
-        Some(entry.handle.clone())
+        let &idx = self.map.get(key)?;
+        self.move_to_front(idx);
+        Some(self.nodes[idx].handle.clone())
     }
 
     fn insert(&mut self, key: BandKey, handle: Handle, bytes: usize) {
-        self.tick += 1;
-        let t = self.tick;
-        if let Some(old) = self.map.insert(
-            key,
-            Entry {
+        let pinned = self.is_pinned(&key);
+        let idx = if let Some(&existing) = self.map.get(&key) {
+            let old_bytes = self.nodes[existing].bytes;
+            self.nodes[existing].handle = handle;
+            self.nodes[existing].bytes = bytes;
+            self.bytes = self.bytes - old_bytes + bytes;
+            if pinned {
+                self.pinned_bytes = self.pinned_bytes - old_bytes + bytes;
+            }
+            self.move_to_front(existing);
+            existing
+        } else {
+            let node = CacheNode {
+                key,
                 handle,
                 bytes,
-                tick: t,
-            },
-        ) {
-            self.order.remove(&old.tick);
-            self.bytes -= old.bytes;
-        }
-        self.order.insert(t, key);
-        self.bytes += bytes;
-        let honour = self.bytes <= self.cap || self.pins_honoured();
-        if self.bytes > self.cap && self.map.len() > 1 {
-            let mut skipped: Vec<(u64, BandKey)> = Vec::new();
-            while self.bytes > self.cap && self.map.len() > 1 {
-                let Some((old_tick, old_key)) = self.order.pop_first() else {
-                    break;
-                };
-                if old_key == key || (honour && self.is_pinned(&old_key)) {
-                    skipped.push((old_tick, old_key));
-                    continue;
-                }
-                if let Some(e) = self.map.remove(&old_key) {
-                    self.bytes -= e.bytes;
-                }
+                prev: NONE_IDX,
+                next: NONE_IDX,
+            };
+            let idx = if let Some(slot) = self.free.pop() {
+                self.nodes[slot] = node;
+                slot
+            } else {
+                let slot = self.nodes.len();
+                self.nodes.push(node);
+                slot
+            };
+            self.push_front(idx);
+            self.map.insert(key, idx);
+            self.bytes += bytes;
+            if pinned {
+                self.pinned_bytes += bytes;
             }
-            for (old_tick, old_key) in skipped {
-                self.order.insert(old_tick, old_key);
+            idx
+        };
+        if self.bytes > self.cap && self.map.len() > 1 {
+            let honour = self.pins_honoured();
+            let mut victim = self.tail;
+            while victim != NONE_IDX && self.bytes > self.cap && self.map.len() > 1 {
+                let prev = self.nodes[victim].prev;
+                if victim != idx && !(honour && self.is_pinned(&self.nodes[victim].key)) {
+                    self.remove_node(victim);
+                }
+                victim = prev;
             }
         }
     }
@@ -848,19 +934,18 @@ impl HandleCache {
     fn retain_pages(&mut self, lo: usize, hi: usize) -> usize {
         let mut freed = 0;
         let honour = self.pins_honoured();
-        let pinned = &self.pinned;
-        let order = &mut self.order;
-        self.map.retain(|key, entry| {
+        let mut idx = self.tail;
+        while idx != NONE_IDX {
+            let prev = self.nodes[idx].prev;
+            let key = self.nodes[idx].key;
             let keep = key.page == BLANK_BAND_PAGE
                 || (lo..=hi).contains(&key.page)
-                || (honour && pinned.contains(&(key.page, key.scale_bits)));
+                || (honour && Self::key_is_pinned(&self.pinned, &key));
             if !keep {
-                order.remove(&entry.tick);
-                freed += entry.bytes;
+                freed += self.remove_node(idx);
             }
-            keep
-        });
-        self.bytes -= freed;
+            idx = prev;
+        }
         freed
     }
 

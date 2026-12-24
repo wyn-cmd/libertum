@@ -26,6 +26,7 @@ use libertum_odt::Odt;
 use libertum_rtf::Rtf;
 
 use crate::canvas::{self, CanvasEvent, CanvasProps, Metrics};
+use crate::corrections::{self, Correction, Corrections, Fix};
 use crate::docview::{DocEvent, DocView};
 use crate::home;
 use crate::inspector;
@@ -930,6 +931,10 @@ pub enum Message {
     /// Automatic update checks on or off (Settings).
     SetCheckForUpdates(bool),
     SetSpellcheck(bool),
+    /// Make corrections of one kind while typing, or not (Settings, right-click menu).
+    SetCorrects(corrections::Kind, bool),
+    /// Give a word corrected while typing its own spelling back.
+    CorrectionUndo(Correction),
     /// A client of the MCP server asked a question (dev mode); answer it from the open document.
     McpRequest(mcp::McpRequest),
     /// Copy the MCP server's token to the clipboard (Settings).
@@ -1774,7 +1779,7 @@ const CHECKLIST_QUIET_LARGE: std::time::Duration = std::time::Duration::from_sec
 /// what a list built from the text and its page numbers is valid for.
 type PaneStamp = (u64, u64, usize, u64, bool);
 
-struct SpellRectEntry {
+struct WordRectEntry {
     block: BlockId,
     start: usize,
     end: usize,
@@ -1782,11 +1787,12 @@ struct SpellRectEntry {
     rects: Vec<libertum_layout::SelectionRect>,
 }
 
-struct SpellRectCache {
+/// The rectangles of underlined words (misspellings, corrections).
+struct WordRectCache {
     doc_id: u64,
     generation: u64,
     epoch: u64,
-    entries: Vec<SpellRectEntry>,
+    entries: Vec<WordRectEntry>,
     flat: std::sync::Arc<[libertum_layout::SelectionRect]>,
 }
 
@@ -1811,6 +1817,8 @@ pub struct App {
     fallback_dark: Option<bool>,
     /// The theme setting, or the `LIBERTUM_THEME` test override.
     theme_preference: ThemePreference,
+    /// The scheme whose logo the window icon shows now.
+    icon_scheme: Scheme,
     /// Window width in logical pixels (anchors the toolbar menus).
     window_width: f32,
     /// Window height in logical pixels (sizes the scrollable Settings card).
@@ -1852,7 +1860,10 @@ pub struct App {
     spell_errors_epoch: u64,
     /// Cached underline rectangles, keyed per error against page hashes so untouched pages
     /// avoid recomputing `range_rects` on every keystroke.
-    spell_rect_cache: std::sync::Mutex<Option<SpellRectCache>>,
+    spell_rect_cache: std::sync::Mutex<Option<WordRectCache>>,
+    /// Words corrected while typing.
+    corrections: Corrections,
+    correction_rect_cache: std::sync::Mutex<Option<WordRectCache>>,
     /// Per-paragraph spellcheck cache shared with the worker thread.
     spell_para_cache: std::sync::Arc<std::sync::Mutex<SpellParaCache>>,
     /// Bumped for every check; a slower, older result must not replace a newer one.
@@ -2062,6 +2073,8 @@ struct ContextMenuState {
     x: f32,
     y: f32,
     target: crate::toolbar::ContextMenuTarget,
+    /// The word under the pointer was corrected while typing.
+    correction: Option<Correction>,
 }
 
 impl App {
@@ -2117,6 +2130,7 @@ impl App {
             system_mode: theme::Mode::None,
             fallback_dark: None,
             theme_preference,
+            icon_scheme: Scheme::Light,
             window_width: 1200.0,
             window_height: 680.0,
             doc,
@@ -2145,6 +2159,8 @@ impl App {
             work_tags_for: (None, None),
             spell_errors_epoch: 0,
             spell_rect_cache: std::sync::Mutex::new(None),
+            corrections: Corrections::default(),
+            correction_rect_cache: std::sync::Mutex::new(None),
             spell_para_cache: std::sync::Arc::new(std::sync::Mutex::new(SpellParaCache::default())),
             spell_generation: 0,
             spell_signature: None,
@@ -2477,7 +2493,7 @@ impl App {
         // macOS ignores Iced's window icon and this build has no .app bundle: the Dock icon
         // is set here, once the event loop exists (see src/macos_icon.rs).
         #[cfg(all(target_os = "macos", not(test)))]
-        crate::macos_icon::set_dock_icon();
+        crate::macos_icon::set_dock_icon(Scheme::Light);
         let mut tasks = vec![
             iced::system::theme().map(Message::SystemTheme),
             Self::detect_fallback_theme(),
@@ -4012,6 +4028,11 @@ impl App {
             return;
         }
         perf::timed("refresh.reveal_caret", || self.reveal_restored_caret(false));
+        if let Some(doc) = &self.doc {
+            let caret = doc.editor().caret();
+            self.corrections.open(doc.id());
+            self.corrections.caret_at(caret.block, caret.offset);
+        }
         self.state.selection_words =
             perf::timed("refresh.selection_words", || self.selection_word_count());
         perf::timed("refresh.thumbnails", || self.refresh_thumbnails());
@@ -4207,6 +4228,7 @@ impl App {
                         x,
                         y,
                         target: crate::toolbar::ContextMenuTarget::Reader,
+                        correction: None,
                     });
                     return Task::none();
                 }
@@ -4230,7 +4252,18 @@ impl App {
                     }
                 };
                 self.state.open_menu = None;
-                self.context_menu = Some(ContextMenuState { x, y, target });
+                let correction = self
+                    .doc
+                    .as_ref()
+                    .and_then(|doc| doc.hit_test(page, x_pt, y_pt))
+                    .and_then(|(block, offset)| self.corrections.at(block, offset))
+                    .cloned();
+                self.context_menu = Some(ContextMenuState {
+                    x,
+                    y,
+                    target,
+                    correction,
+                });
             }
             CanvasEvent::PointerDrag { page, x_pt, y_pt } => {
                 self.canvas_focused = true;
@@ -4428,10 +4461,7 @@ impl App {
                 let result = doc.edit(|ed| ed.delete_forward());
                 self.finish_edit(result)
             }
-            keyboard::Key::Named(Named::Enter) => {
-                let result = doc.edit(|ed| ed.insert_text("\n"));
-                self.finish_edit(result)
-            }
+            keyboard::Key::Named(Named::Enter) => self.type_text("\n"),
             // Tab and Shift+Tab change a list item's level (at the start of an item, or with
             // list items selected), and with any text selected they indent or outdent the
             // selected paragraphs instead of replacing the selection (Word, Pages). With a
@@ -4448,8 +4478,7 @@ impl App {
                 } else if shift {
                     Task::none()
                 } else {
-                    let result = doc.edit(|ed| ed.insert_text("\t"));
-                    self.finish_edit(result)
+                    self.type_text("\t")
                 }
             }
             keyboard::Key::Named(Named::ArrowLeft) => {
@@ -4491,9 +4520,7 @@ impl App {
                 if text.is_empty() || text.chars().all(char::is_control) {
                     return Task::none();
                 }
-                let owned = text.to_string();
-                let result = doc.edit(|ed| ed.insert_text(&owned));
-                self.finish_edit(result)
+                self.type_text(&text)
             }
         }
     }
@@ -4507,11 +4534,7 @@ impl App {
                     return Task::none();
                 }
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                let Some(doc) = self.doc.as_mut() else {
-                    return Task::none();
-                };
-                let result = doc.edit(|ed| ed.insert_text(&text));
-                self.finish_edit(result)
+                self.type_text(&text)
             }
             input_method::Event::Preedit(text, _) => {
                 self.ime_preedit = (!text.is_empty()).then_some(text);
@@ -4522,6 +4545,68 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    /// Inserts text the writer typed. When it ends a word that one of the `corrections` rules has
+    /// something to say about, that word is corrected along with it.
+    fn type_text(&mut self, text: &str) -> Task<Message> {
+        let fix = self.correction_for(text);
+        let Some(doc) = self.doc.as_mut() else {
+            return Task::none();
+        };
+        let mut made = None;
+        let result = doc.edit(|ed| {
+            let mut change = ed.insert_text(text)?;
+            if let Some((block, fix)) = fix {
+                let original = ed
+                    .document()
+                    .paragraph(block)
+                    .and_then(|p| p.text().get(fix.range.clone()))
+                    .unwrap_or_default()
+                    .to_owned();
+                match ed.correct_word(block, fix.range.clone(), &fix.replacement) {
+                    Ok(corrected) => {
+                        change.merge(corrected);
+                        made = Some((block, fix, original));
+                    }
+                    Err(error) => tracing::warn!(%error, "correction failed"),
+                }
+            }
+            Ok(change)
+        });
+        if let Some((block, fix, original)) = made {
+            self.corrections.open(doc.id());
+            // Earlier corrections first: this one is noted with the text as it is now.
+            self.corrections.follow(doc.document());
+            self.corrections.note(doc.document(), block, fix, original);
+        }
+        self.finish_edit(result)
+    }
+
+    /// The correction for the word before the caret, if typing `text` finishes one.
+    fn correction_for(&self, text: &str) -> Option<(BlockId, Fix)> {
+        let mut chars = text.chars();
+        let typed = chars.next().filter(|c| corrections::ends_word(*c))?;
+        if chars.next().is_some() {
+            return None;
+        }
+        let doc = self.doc.as_ref().filter(|doc| !doc.read_only)?;
+        let editor = doc.editor();
+        if editor.has_selection() {
+            return None;
+        }
+        let caret = editor.caret();
+        let paragraph = doc.document().paragraph(caret.block)?;
+        let before = paragraph.text().get(..caret.offset)?;
+        let place = corrections::Place {
+            language: editor.language(),
+            is_item: paragraph.props.list.is_some() || editor.in_table(),
+        };
+        let fix = corrections::check(before, typed, place, |kind| self.settings.corrects(kind))?;
+        let is_refused =
+            self.corrections
+                .is_refused(caret.block, fix.range.start, &before[fix.range.clone()]);
+        (!is_refused).then_some((caret.block, fix))
     }
 
     fn finish_edit(&mut self, result: Result<(), libertum_editor::EditorError>) -> Task<Message> {
@@ -4557,6 +4642,7 @@ impl App {
         if self.spell_errors.len() != before {
             self.spell_errors_epoch = self.spell_errors_epoch.wrapping_add(1);
         }
+        self.corrections.follow(document);
         self.state.word_count = doc.word_count();
         self.state.page_count = doc.page_total();
         self.ime_preedit = None;
@@ -5006,23 +5092,40 @@ impl App {
         }
     }
 
-    /// The underline rectangles for the current misspellings, cached until the misspellings
-    /// or the page layout change. Recomputing every line rectangle on every draw cost about
-    /// 30 ms a frame in the 5,000-page demo, where much of the lorem ipsum is misspelt.
+    /// The underline rectangles for the current misspellings.
     fn spell_rects(&self) -> std::sync::Arc<[libertum_layout::SelectionRect]> {
-        let Some(doc) = self.doc.as_ref() else {
+        self.word_rects(
+            &self.spell_rect_cache,
+            self.spell_errors_epoch,
+            self.spell_errors.iter().map(|e| (e.block, e.start..e.end)),
+        )
+    }
+
+    /// The rectangles to underline for words corrected while typing.
+    fn correction_rects(&self) -> std::sync::Arc<[libertum_layout::SelectionRect]> {
+        self.word_rects(
+            &self.correction_rect_cache,
+            self.corrections.epoch(),
+            self.corrections.marked().map(|c| (c.block, c.range())),
+        )
+    }
+
+    /// The rectangles of `words`, cached until the words (their `epoch`) or the page layout
+    /// change. Recomputing every line rectangle on every draw cost about 30 ms a frame in the
+    /// 5,000-page demo, where much of the lorem ipsum is misspelt.
+    fn word_rects(
+        &self,
+        cache: &std::sync::Mutex<Option<WordRectCache>>,
+        epoch: u64,
+        words: impl Iterator<Item = (BlockId, std::ops::Range<usize>)>,
+    ) -> std::sync::Arc<[libertum_layout::SelectionRect]> {
+        let mut words = words.peekable();
+        let Some(doc) = self.doc.as_ref().filter(|_| words.peek().is_some()) else {
             return std::sync::Arc::from([]);
         };
-        if self.spell_errors.is_empty() {
-            return std::sync::Arc::from([]);
-        }
         let doc_id = doc.id();
         let generation = doc.source.pages.generation();
-        let epoch = self.spell_errors_epoch;
-        let mut cache = self
-            .spell_rect_cache
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(c) = cache.as_ref()
             && c.doc_id == doc_id
             && c.generation == generation
@@ -5030,21 +5133,20 @@ impl App {
         {
             return std::sync::Arc::clone(&c.flat);
         }
-        let mut prev_map: std::collections::HashMap<(BlockId, usize, usize), SpellRectEntry> =
-            cache
-                .take()
-                .filter(|c| c.doc_id == doc_id)
-                .map(|c| {
-                    c.entries
-                        .into_iter()
-                        .map(|e| ((e.block, e.start, e.end), e))
-                        .collect()
-                })
-                .unwrap_or_default();
-        let mut entries = Vec::with_capacity(self.spell_errors.len());
+        let mut prev_map: std::collections::HashMap<(BlockId, usize, usize), WordRectEntry> = cache
+            .take()
+            .filter(|c| c.doc_id == doc_id)
+            .map(|c| {
+                c.entries
+                    .into_iter()
+                    .map(|e| ((e.block, e.start, e.end), e))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut entries = Vec::with_capacity(words.size_hint().0);
         let mut flat = Vec::new();
-        for error in &self.spell_errors {
-            let key = (error.block, error.start, error.end);
+        for (block, range) in words {
+            let key = (block, range.start, range.end);
             let reused = prev_map.remove(&key).filter(|e| {
                 !e.page_hashes.is_empty()
                     && e.page_hashes
@@ -5054,7 +5156,7 @@ impl App {
             let (page_hashes, rects) = if let Some(hit) = reused {
                 (hit.page_hashes, hit.rects)
             } else {
-                let rects = doc.range_rects(error.block, error.start, error.end);
+                let rects = doc.range_rects(block, range.start, range.end);
                 let mut page_hashes: Vec<(usize, u64)> = Vec::new();
                 for r in &rects {
                     if !page_hashes.iter().any(|&(p, _)| p == r.page)
@@ -5066,16 +5168,16 @@ impl App {
                 (page_hashes, rects)
             };
             flat.extend_from_slice(&rects);
-            entries.push(SpellRectEntry {
-                block: error.block,
-                start: error.start,
-                end: error.end,
+            entries.push(WordRectEntry {
+                block,
+                start: range.start,
+                end: range.end,
                 page_hashes,
                 rects,
             });
         }
         let flat: std::sync::Arc<[libertum_layout::SelectionRect]> = std::sync::Arc::from(flat);
-        *cache = Some(SpellRectCache {
+        *cache = Some(WordRectCache {
             doc_id,
             generation,
             epoch,
@@ -6396,6 +6498,24 @@ impl App {
         Scheme::resolve(self.theme_preference, system_dark)
     }
 
+    /// Shows the logo that goes with the theme: white on coral, or coral on black when dark.
+    ///
+    /// Works on Windows, X11 and macOS (the Dock). Wayland has no window icons in winit, so the
+    /// installed icon, white on coral, stays.
+    fn sync_icon(&mut self) -> Task<Message> {
+        let scheme = self.scheme();
+        if self.icon_scheme == scheme {
+            return Task::none();
+        }
+        self.icon_scheme = scheme;
+        #[cfg(all(target_os = "macos", not(test)))]
+        crate::macos_icon::set_dock_icon(scheme);
+        let Some(icon) = crate::app_icon(scheme) else {
+            return Task::none();
+        };
+        window::oldest().and_then(move |id| window::set_icon(id, icon.clone()))
+    }
+
     pub fn theme(&self) -> Theme {
         look::app_theme(self.scheme())
     }
@@ -6730,6 +6850,8 @@ impl App {
                 | Message::SpellIgnoreOnce(_)
                 | Message::SpellIgnoreDocument(_)
                 | Message::SpellAddWord(_)
+                | Message::CorrectionUndo(_)
+                | Message::SetCorrects(..)
                 | Message::Canvas(
                     CanvasEvent::Pointer { .. }
                         | CanvasEvent::PointerDrag { .. }
@@ -7346,6 +7468,7 @@ impl App {
                 self.settings.theme = theme;
                 self.theme_preference = theme;
                 self.save_settings();
+                return self.sync_icon();
             }
             Message::SetDefaultFormat(format) => {
                 self.settings.default_format = format;
@@ -7415,6 +7538,13 @@ impl App {
                 self.settings.spellcheck = on;
                 self.save_settings();
                 return self.schedule_spell_check();
+            }
+            Message::SetCorrects(kind, on) => {
+                self.settings.set_corrects(kind, on);
+                self.save_settings();
+                if !on {
+                    self.corrections.forget(kind);
+                }
             }
             Message::SetDevMode(on) => {
                 self.settings.set_dev_mode(on);
@@ -8440,6 +8570,21 @@ impl App {
                     return self.finish_edit(result);
                 }
             }
+            Message::CorrectionUndo(correction) => {
+                // The word must still be where it was when the menu opened.
+                let is_there =
+                    self.corrections.at(correction.block, correction.start) == Some(&correction);
+                if is_there && let Some(doc) = self.doc.as_mut() {
+                    let result = doc.edit(|editor| {
+                        editor.correct_word(
+                            correction.block,
+                            correction.range(),
+                            &correction.original,
+                        )
+                    });
+                    return self.finish_edit(result);
+                }
+            }
             Message::SpellIgnoreOnce(span) => {
                 self.spell_ignored_once.insert((
                     span.block,
@@ -8976,6 +9121,7 @@ impl App {
                     x,
                     y,
                     target: toolbar::ContextMenuTarget::ChecklistPoint { id },
+                    correction: None,
                 });
             }
             Message::Import(message) => return self.on_import(message),
@@ -9287,10 +9433,12 @@ impl App {
             Message::SystemTheme(mode) => {
                 tracing::info!(?mode, "system theme reported");
                 self.system_mode = mode;
+                return self.sync_icon();
             }
             Message::FallbackTheme(dark) => {
                 tracing::info!(?dark, "desktop theme read");
                 self.fallback_dark = dark;
+                return self.sync_icon();
             }
             Message::ScreenshotDue => {
                 return window::oldest()
@@ -10589,6 +10737,7 @@ impl App {
                 selection: doc.selection_rects_on(self.pages_near_view()),
                 find: self.find_match_rects(),
                 spell: self.spell_rects(),
+                corrections: self.correction_rects(),
                 // Players are placeholders in focus mode: nothing to click or play.
                 players: if focus {
                     Vec::new()
@@ -10777,7 +10926,7 @@ impl App {
                 base,
                 mouse_area(space().width(Length::Fill).height(Length::Fill))
                     .on_press(Message::CloseMenu),
-                toolbar::context_layer(&menu.target, menu.x, menu.y, t)
+                toolbar::context_layer(&menu.target, menu.correction.as_ref(), menu.x, menu.y, t)
             ]
             .into(),
         };
@@ -11856,6 +12005,22 @@ impl App {
                     ),
                     labelled(t, s::SETTINGS_SPELL_LANGUAGE, spelling_language),
                     controls::caption(t, s::SETTINGS_SPELL_HINT),
+                ]
+                .spacing(6)
+                .into(),
+            ),
+            labelled(
+                t,
+                s::SETTINGS_CORRECTIONS,
+                column![
+                    controls::checkbox_row(
+                        t,
+                        s::SETTINGS_CAPITALS,
+                        self.settings.auto_capitals,
+                        false,
+                        |on| Message::SetCorrects(corrections::Kind::Capital, on),
+                    ),
+                    controls::caption(t, s::SETTINGS_CORRECTIONS_HINT),
                 ]
                 .spacing(6)
                 .into(),
