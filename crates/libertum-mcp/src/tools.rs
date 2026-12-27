@@ -31,7 +31,7 @@ pub const MAX_EDIT_BYTES: usize = 100_000;
 const DEFAULT_PARAGRAPHS: usize = 50;
 const DEFAULT_MATCHES: usize = 50;
 
-/// A tool as plain data; the server turns it into rmcp's `Tool`.
+/// A tool as plain data. The server turns it into rmcp's `Tool`.
 pub struct ToolDef {
     pub name: &'static str,
     pub description: &'static str,
@@ -58,12 +58,58 @@ fn object(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required })
 }
 
-fn document_property() -> Value {
-    json!({
+/// A tool that reads: every one but list_documents takes the document as an optional argument.
+fn read_tool(
+    name: &'static str,
+    description: &'static str,
+    mut properties: Value,
+    required: &[&str],
+) -> ToolDef {
+    properties["document"] = json!({
         "type": "integer",
         "minimum": 0,
         "description": "A document id from list_documents. Leave out for the document the writer is looking at."
-    })
+    });
+    ToolDef {
+        name,
+        description,
+        schema: object(properties, required),
+        writes: false,
+    }
+}
+
+/// A tool that changes the document.
+fn edit_tool(
+    name: &'static str,
+    description: &'static str,
+    properties: Value,
+    required: &[&str],
+) -> ToolDef {
+    ToolDef {
+        writes: true,
+        ..read_tool(name, description, properties, required)
+    }
+}
+
+/// The arguments [`range`] reads.
+const RANGE: [&str; 4] = [
+    "start_paragraph",
+    "start_offset",
+    "end_paragraph",
+    "end_offset",
+];
+
+/// A tool that changes the text between two positions, whose arguments it adds.
+fn range_tool(
+    name: &'static str,
+    description: &'static str,
+    mut properties: Value,
+    required: &[&str],
+) -> ToolDef {
+    for key in RANGE {
+        properties[key] = json!({ "type": "integer", "minimum": 0 });
+    }
+    edit_tool(name, description, properties, &[&RANGE, required].concat())
 }
 
 /// Every tool the server offers. The ones with `writes` need the writer's permission.
@@ -75,369 +121,300 @@ pub fn definitions() -> Vec<ToolDef> {
             schema: object(json!({}), &[]),
             writes: false,
         },
-        ToolDef {
-            name: "read_text",
-            description: "Read a run of paragraphs as plain text. Paragraphs are numbered from 0. At most 200 paragraphs or 200,000 bytes are returned; `truncated` says whether more follow.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "start_paragraph": { "type": "integer", "minimum": 0, "description": "First paragraph to read (default 0)." },
-                    "count": { "type": "integer", "minimum": 1, "maximum": MAX_PARAGRAPHS, "description": "How many paragraphs (default 50, at most 200)." }
-                }),
-                &[],
-            ),
-            writes: false,
-        },
-        ToolDef {
-            name: "get_outline",
-            description: "List the headings (paragraph number, level 1 to 9 and text), which is the document's structure.",
-            schema: object(json!({ "document": document_property() }), &[]),
-            writes: false,
-        },
-        ToolDef {
-            name: "get_styles",
-            description: "List the paragraph styles the document defines, with the style each one is based on.",
-            schema: object(json!({ "document": document_property() }), &[]),
-            writes: false,
-        },
-        ToolDef {
-            name: "get_selection",
-            description: "Report the writer's selection or caret: both ends as paragraph number and UTF-8 byte offset, and the selected text (cut at a size limit).",
-            schema: object(json!({ "document": document_property() }), &[]),
-            writes: false,
-        },
-        ToolDef {
-            name: "search_text",
-            description: "Find text in the document. Returns the paragraph number, byte offset and the surrounding text of each match, in document order.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "query": { "type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS, "description": "The text to find." },
-                    "case_sensitive": { "type": "boolean", "description": "Default false." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_MATCHES, "description": "Most matches to return (default 50, at most 200)." }
-                }),
-                &["query"],
-            ),
-            writes: false,
-        },
-        ToolDef {
-            name: "insert_text",
-            description: "Insert text at a position (paragraph number and UTF-8 byte offset). A newline in the text starts a new paragraph. Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "paragraph": { "type": "integer", "minimum": 0, "description": "Paragraph to insert into." },
-                    "offset": { "type": "integer", "minimum": 0, "description": "Byte offset in that paragraph, on a character boundary." },
-                    "text": { "type": "string", "minLength": 1, "maxLength": MAX_EDIT_BYTES, "description": "The text to insert." }
-                }),
-                &["paragraph", "offset", "text"],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "replace_range",
-            description: "Replace the text from one position to another with new text; an empty `text` deletes the range. Positions are paragraph number and UTF-8 byte offset, and the range cannot cross a table cell. Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "start_paragraph": { "type": "integer", "minimum": 0 },
-                    "start_offset": { "type": "integer", "minimum": 0 },
-                    "end_paragraph": { "type": "integer", "minimum": 0 },
-                    "end_offset": { "type": "integer", "minimum": 0 },
-                    "text": { "type": "string", "maxLength": MAX_EDIT_BYTES, "description": "The replacement; empty deletes." }
-                }),
-                &[
-                    "start_paragraph",
-                    "start_offset",
-                    "end_paragraph",
-                    "end_offset",
-                    "text",
-                ],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "format_range",
-            description: "Change character formatting over a range (give at least one property): bold, italic, underline, strikethrough, font family, font size in points, text colour, highlight, superscript or subscript, and letter spacing. Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "start_paragraph": { "type": "integer", "minimum": 0 },
-                    "start_offset": { "type": "integer", "minimum": 0 },
-                    "end_paragraph": { "type": "integer", "minimum": 0 },
-                    "end_offset": { "type": "integer", "minimum": 0 },
-                    "bold": { "type": "boolean" },
-                    "italic": { "type": "boolean" },
-                    "underline": { "type": "boolean" },
-                    "strikethrough": { "type": "boolean" },
-                    "font_family": { "type": "string", "minLength": 1, "maxLength": 100, "description": "A font family name, for example Georgia." },
-                    "font_size_pt": { "type": "number", "minimum": 1, "maximum": 400 },
-                    "colour": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}$", "description": "A colour as six hex digits, for example #C00000." },
-                    "highlight": { "type": "string", "description": "A highlight colour as six hex digits, or \"none\" to remove it." },
-                    "vertical": { "type": "string", "enum": ["normal", "superscript", "subscript"] },
-                    "letter_spacing_pt": { "type": "number", "minimum": -10, "maximum": 50 }
-                }),
-                &[
-                    "start_paragraph",
-                    "start_offset",
-                    "end_paragraph",
-                    "end_offset",
-                ],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "set_paragraph_style",
-            description: "Give one paragraph a paragraph style, by the id or name that get_styles lists (for example a heading style). Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "paragraph": { "type": "integer", "minimum": 0 },
-                    "style": { "type": "string", "minLength": 1, "maxLength": 200, "description": "A style id or name from get_styles." }
-                }),
-                &["paragraph", "style"],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "format_paragraphs",
-            description: "Change paragraph formatting over whole paragraphs (give at least one property): alignment, left, right and first-line indents and spacing before and after in points, line spacing as a multiple (1 single, 2 double), keep with next, keep together, and a page break before. Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "first_paragraph": { "type": "integer", "minimum": 0 },
-                    "last_paragraph": { "type": "integer", "minimum": 0, "description": "Defaults to first_paragraph." },
-                    "align": { "type": "string", "enum": ["left", "centre", "right", "justify"] },
-                    "indent_left_pt": { "type": "number", "minimum": 0, "maximum": 720 },
-                    "indent_right_pt": { "type": "number", "minimum": 0, "maximum": 720 },
-                    "first_line_indent_pt": { "type": "number", "minimum": -720, "maximum": 720, "description": "Extra indent of the first line; negative hangs it." },
-                    "space_before_pt": { "type": "number", "minimum": 0, "maximum": 720 },
-                    "space_after_pt": { "type": "number", "minimum": 0, "maximum": 720 },
-                    "line_spacing": { "type": "number", "minimum": 0.5, "maximum": 5, "description": "A multiple of the line height." },
-                    "keep_with_next": { "type": "boolean" },
-                    "keep_together": { "type": "boolean" },
-                    "page_break_before": { "type": "boolean" }
-                }),
-                &["first_paragraph"],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "set_list",
-            description: "Make paragraphs a bulleted, numbered, lettered or outline list, or take them out of lists with \"none\". Paragraphs next to each other of the same kind join one list. Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "first_paragraph": { "type": "integer", "minimum": 0 },
-                    "last_paragraph": { "type": "integer", "minimum": 0, "description": "Defaults to first_paragraph." },
-                    "list": { "type": "string", "enum": ["none", "bullet", "numbered", "lettered", "outline"] }
-                }),
-                &["first_paragraph", "list"],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "set_header_footer",
-            description: "Change a section's header or footer (get_page_layout shows what is there now). Give any of: text (`{page}` is the page number, `{pages}` the page count), align, enabled (show or hide it on ordinary pages), different_first_page, different_odd_even. `which` picks ordinary pages, the first page or even pages. Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "section": { "type": "integer", "minimum": 0, "description": "Section number from 0 (default 0)." },
-                    "part": { "type": "string", "enum": ["header", "footer"] },
-                    "which": { "type": "string", "enum": ["default", "first", "even"], "description": "Default: ordinary pages." },
-                    "text": { "type": "string", "maxLength": MAX_HEADER_FOOTER_CHARS },
-                    "align": { "type": "string", "enum": ["left", "centre", "right", "justify"] },
-                    "enabled": { "type": "boolean" },
-                    "different_first_page": { "type": "boolean" },
-                    "different_odd_even": { "type": "boolean" }
-                }),
-                &["part"],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "set_page_setup",
-            description: "Change the page for the whole document (give at least one): paper (a4, letter, a5, legal), orientation, and margins in points (72 is an inch). Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "paper": { "type": "string", "enum": ["a4", "letter", "a5", "legal"] },
-                    "orientation": { "type": "string", "enum": ["portrait", "landscape"] },
-                    "margin_top_pt": { "type": "number", "minimum": 0, "maximum": 720 },
-                    "margin_right_pt": { "type": "number", "minimum": 0, "maximum": 720 },
-                    "margin_bottom_pt": { "type": "number", "minimum": 0, "maximum": 720 },
-                    "margin_left_pt": { "type": "number", "minimum": 0, "maximum": 720 }
-                }),
-                &[],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "set_link",
-            description: "Make text within one paragraph a hyperlink to an http, https or mailto address; an empty `url` removes the link. Needs the writer's permission; one undo step.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "start_paragraph": { "type": "integer", "minimum": 0 },
-                    "start_offset": { "type": "integer", "minimum": 0 },
-                    "end_paragraph": { "type": "integer", "minimum": 0 },
-                    "end_offset": { "type": "integer", "minimum": 0 },
-                    "url": { "type": "string", "maxLength": 2000, "description": "http://, https:// or mailto: address; empty removes the link." }
-                }),
-                &[
-                    "start_paragraph",
-                    "start_offset",
-                    "end_paragraph",
-                    "end_offset",
-                    "url",
-                ],
-            ),
-            writes: true,
-        },
-        ToolDef {
-            name: "get_format",
-            description: "Report how paragraphs are formatted: style, alignment, indents, spacing, list, and for each run of text its own formatting (bold, italic, font, size, colour and so on) and links. Runs show direct formatting only; the paragraph style supplies the rest.",
-            schema: object(
-                json!({
-                    "document": document_property(),
-                    "start_paragraph": { "type": "integer", "minimum": 0, "description": "First paragraph (default 0)." },
-                    "count": { "type": "integer", "minimum": 1, "maximum": MAX_FORMAT_PARAGRAPHS, "description": "How many paragraphs (default 10, at most 50)." }
-                }),
-                &[],
-            ),
-            writes: false,
-        },
-        ToolDef {
-            name: "get_page_layout",
-            description: "Report the page setup (paper, orientation, margins) and each section's headers and footers, so set_header_footer and set_page_setup can be used with the current values in view.",
-            schema: object(json!({ "document": document_property() }), &[]),
-            writes: false,
-        },
+        read_tool(
+            "read_text",
+            "Read a run of paragraphs as plain text. Paragraphs are numbered from 0. At most 200 paragraphs or 200,000 bytes are returned; `truncated` says whether more follow.",
+            json!({
+                "start_paragraph": { "type": "integer", "minimum": 0, "description": "First paragraph to read (default 0)." },
+                "count": { "type": "integer", "minimum": 1, "maximum": MAX_PARAGRAPHS, "description": "How many paragraphs (default 50, at most 200)." }
+            }),
+            &[],
+        ),
+        read_tool(
+            "get_outline",
+            "List the headings (paragraph number, level 1 to 9 and text), which is the document's structure.",
+            json!({}),
+            &[],
+        ),
+        read_tool(
+            "get_styles",
+            "List the paragraph styles the document defines, with the style each one is based on.",
+            json!({}),
+            &[],
+        ),
+        read_tool(
+            "get_selection",
+            "Report the writer's selection or caret: both ends as paragraph number and UTF-8 byte offset, and the selected text (cut at a size limit).",
+            json!({}),
+            &[],
+        ),
+        read_tool(
+            "search_text",
+            "Find text in the document. Returns the paragraph number, byte offset and the surrounding text of each match, in document order.",
+            json!({
+                "query": { "type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS, "description": "The text to find." },
+                "case_sensitive": { "type": "boolean", "description": "Default false." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_MATCHES, "description": "Most matches to return (default 50, at most 200)." }
+            }),
+            &["query"],
+        ),
+        edit_tool(
+            "insert_text",
+            "Insert text at a position (paragraph number and UTF-8 byte offset). A newline in the text starts a new paragraph. Needs the writer's permission; one undo step.",
+            json!({
+                "paragraph": { "type": "integer", "minimum": 0, "description": "Paragraph to insert into." },
+                "offset": { "type": "integer", "minimum": 0, "description": "Byte offset in that paragraph, on a character boundary." },
+                "text": { "type": "string", "minLength": 1, "maxLength": MAX_EDIT_BYTES, "description": "The text to insert." }
+            }),
+            &["paragraph", "offset", "text"],
+        ),
+        range_tool(
+            "replace_range",
+            "Replace the text from one position to another with new text; an empty `text` deletes the range. Positions are paragraph number and UTF-8 byte offset, and the range cannot cross a table cell. Needs the writer's permission; one undo step.",
+            json!({
+                "text": { "type": "string", "maxLength": MAX_EDIT_BYTES, "description": "The replacement; empty deletes." }
+            }),
+            &["text"],
+        ),
+        range_tool(
+            "format_range",
+            "Change character formatting over a range (give at least one property): bold, italic, underline, strikethrough, font family, font size in points, text colour, highlight, superscript or subscript, and letter spacing. Needs the writer's permission; one undo step.",
+            json!({
+                "bold": { "type": "boolean" },
+                "italic": { "type": "boolean" },
+                "underline": { "type": "boolean" },
+                "strikethrough": { "type": "boolean" },
+                "font_family": { "type": "string", "minLength": 1, "maxLength": 100, "description": "A font family name, for example Georgia." },
+                "font_size_pt": { "type": "number", "minimum": 1, "maximum": 400 },
+                "colour": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}$", "description": "A colour as six hex digits, for example #C00000." },
+                "highlight": { "type": "string", "description": "A highlight colour as six hex digits, or \"none\" to remove it." },
+                "vertical": { "type": "string", "enum": ["normal", "superscript", "subscript"] },
+                "letter_spacing_pt": { "type": "number", "minimum": -10, "maximum": 50 }
+            }),
+            &[],
+        ),
+        edit_tool(
+            "set_paragraph_style",
+            "Give one paragraph a paragraph style, by the id or name that get_styles lists (for example a heading style). Needs the writer's permission; one undo step.",
+            json!({
+                "paragraph": { "type": "integer", "minimum": 0 },
+                "style": { "type": "string", "minLength": 1, "maxLength": 200, "description": "A style id or name from get_styles." }
+            }),
+            &["paragraph", "style"],
+        ),
+        edit_tool(
+            "format_paragraphs",
+            "Change paragraph formatting over whole paragraphs (give at least one property): alignment, left, right and first-line indents and spacing before and after in points, line spacing as a multiple (1 single, 2 double), keep with next, keep together, and a page break before. Needs the writer's permission; one undo step.",
+            json!({
+                "first_paragraph": { "type": "integer", "minimum": 0 },
+                "last_paragraph": { "type": "integer", "minimum": 0, "description": "Defaults to first_paragraph." },
+                "align": { "type": "string", "enum": ["left", "centre", "right", "justify"] },
+                "indent_left_pt": { "type": "number", "minimum": 0, "maximum": 720 },
+                "indent_right_pt": { "type": "number", "minimum": 0, "maximum": 720 },
+                "first_line_indent_pt": { "type": "number", "minimum": -720, "maximum": 720, "description": "Extra indent of the first line; negative hangs it." },
+                "space_before_pt": { "type": "number", "minimum": 0, "maximum": 720 },
+                "space_after_pt": { "type": "number", "minimum": 0, "maximum": 720 },
+                "line_spacing": { "type": "number", "minimum": 0.5, "maximum": 5, "description": "A multiple of the line height." },
+                "keep_with_next": { "type": "boolean" },
+                "keep_together": { "type": "boolean" },
+                "page_break_before": { "type": "boolean" }
+            }),
+            &["first_paragraph"],
+        ),
+        edit_tool(
+            "set_list",
+            "Make paragraphs a bulleted, numbered, lettered or outline list, or take them out of lists with \"none\". Paragraphs next to each other of the same kind join one list. Needs the writer's permission; one undo step.",
+            json!({
+                "first_paragraph": { "type": "integer", "minimum": 0 },
+                "last_paragraph": { "type": "integer", "minimum": 0, "description": "Defaults to first_paragraph." },
+                "list": { "type": "string", "enum": ["none", "bullet", "numbered", "lettered", "outline"] }
+            }),
+            &["first_paragraph", "list"],
+        ),
+        edit_tool(
+            "set_header_footer",
+            "Change a section's header or footer (get_page_layout shows what is there now). Give any of: text (`{page}` is the page number, `{pages}` the page count), align, enabled (show or hide it on ordinary pages), different_first_page, different_odd_even. `which` picks ordinary pages, the first page or even pages. Needs the writer's permission; one undo step.",
+            json!({
+                "section": { "type": "integer", "minimum": 0, "description": "Section number from 0 (default 0)." },
+                "part": { "type": "string", "enum": ["header", "footer"] },
+                "which": { "type": "string", "enum": ["default", "first", "even"], "description": "Default: ordinary pages." },
+                "text": { "type": "string", "maxLength": MAX_HEADER_FOOTER_CHARS },
+                "align": { "type": "string", "enum": ["left", "centre", "right", "justify"] },
+                "enabled": { "type": "boolean" },
+                "different_first_page": { "type": "boolean" },
+                "different_odd_even": { "type": "boolean" }
+            }),
+            &["part"],
+        ),
+        edit_tool(
+            "set_page_setup",
+            "Change the page for the whole document (give at least one): paper (a4, letter, a5, legal), orientation, and margins in points (72 is an inch). Needs the writer's permission; one undo step.",
+            json!({
+                "paper": { "type": "string", "enum": ["a4", "letter", "a5", "legal"] },
+                "orientation": { "type": "string", "enum": ["portrait", "landscape"] },
+                "margin_top_pt": { "type": "number", "minimum": 0, "maximum": 720 },
+                "margin_right_pt": { "type": "number", "minimum": 0, "maximum": 720 },
+                "margin_bottom_pt": { "type": "number", "minimum": 0, "maximum": 720 },
+                "margin_left_pt": { "type": "number", "minimum": 0, "maximum": 720 }
+            }),
+            &[],
+        ),
+        range_tool(
+            "set_link",
+            "Make text within one paragraph a hyperlink to an http, https or mailto address; an empty `url` removes the link. Needs the writer's permission; one undo step.",
+            json!({
+                "url": { "type": "string", "maxLength": 2000, "description": "http://, https:// or mailto: address; empty removes the link." }
+            }),
+            &["url"],
+        ),
+        read_tool(
+            "get_format",
+            "Report how paragraphs are formatted: style, alignment, indents, spacing, list, and for each run of text its own formatting (bold, italic, font, size, colour and so on) and links. Runs show direct formatting only; the paragraph style supplies the rest.",
+            json!({
+                "start_paragraph": { "type": "integer", "minimum": 0, "description": "First paragraph (default 0)." },
+                "count": { "type": "integer", "minimum": 1, "maximum": MAX_FORMAT_PARAGRAPHS, "description": "How many paragraphs (default 10, at most 50)." }
+            }),
+            &[],
+        ),
+        read_tool(
+            "get_page_layout",
+            "Report the page setup (paper, orientation, margins) and each section's headers and footers, so set_header_footer and set_page_setup can be used with the current values in view.",
+            json!({}),
+            &[],
+        ),
     ]
 }
 
-fn optional_uint(args: &Map<String, Value>, key: &str) -> Result<Option<u64>, ToolError> {
+/// A tool's arguments as the client sent them.
+type Args = Map<String, Value>;
+
+const WHOLE_NUMBER: &str = "a non-negative whole number";
+
+fn invalid(message: impl Into<String>) -> ToolError {
+    ToolError::InvalidParams(message.into())
+}
+
+fn must_be(key: &str, what: &str) -> ToolError {
+    invalid(format!("`{key}` must be {what}"))
+}
+
+/// The argument `key` as `read` takes it. One that is left out or null is `None`.
+fn optional<'a, T>(
+    args: &'a Args,
+    key: &str,
+    what: &str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<Option<T>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
-            ToolError::InvalidParams(format!("`{key}` must be a non-negative whole number"))
-        }),
+        Some(value) => read(value).map(Some).ok_or_else(|| must_be(key, what)),
     }
 }
 
-fn optional_usize(
-    args: &Map<String, Value>,
-    key: &str,
-    default: usize,
-    max: usize,
-) -> Result<usize, ToolError> {
+fn required<T>(value: Option<T>, key: &str) -> Result<T, ToolError> {
+    value.ok_or_else(|| invalid(format!("`{key}` is required")))
+}
+
+fn optional_uint(args: &Args, key: &str) -> Result<Option<u64>, ToolError> {
+    optional(args, key, WHOLE_NUMBER, Value::as_u64)
+}
+
+/// A number with a default. One whose default is 0 is an index. The others are counts, which
+/// start at 1.
+fn optional_usize(args: &Args, key: &str, default: usize, max: usize) -> Result<usize, ToolError> {
     match optional_uint(args, key)? {
         None => Ok(default),
-        Some(0) if key != "start_paragraph" => Err(ToolError::InvalidParams(format!(
-            "`{key}` must be at least 1"
-        ))),
+        Some(0) if default > 0 => Err(must_be(key, "at least 1")),
         Some(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX).min(max)),
     }
 }
 
-/// Cut `text` to at most `max` bytes on a character boundary.
-fn cut(text: &str, max: usize) -> &str {
-    &text[..text.floor_char_boundary(max)]
-}
-
-fn required_usize(args: &Map<String, Value>, key: &str) -> Result<usize, ToolError> {
-    match args.get(key) {
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| {
-                ToolError::InvalidParams(format!("`{key}` must be a non-negative whole number"))
-            }),
-        None => Err(ToolError::InvalidParams(format!("`{key}` is required"))),
+/// Cut `text` to at most `max` bytes on a character boundary. True if anything was removed.
+pub(crate) fn truncate_text(text: &mut String, max: usize) -> bool {
+    if text.len() <= max {
+        return false;
     }
+    text.truncate(text.floor_char_boundary(max));
+    true
 }
 
-fn required_text<'a>(
-    args: &'a Map<String, Value>,
-    key: &str,
-    allow_empty: bool,
-) -> Result<&'a str, ToolError> {
+fn required_usize(args: &Args, key: &str) -> Result<usize, ToolError> {
+    required(args.get(key), key)?
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| must_be(key, WHOLE_NUMBER))
+}
+
+fn required_text<'a>(args: &'a Args, key: &str, allow_empty: bool) -> Result<&'a str, ToolError> {
     match args.get(key) {
-        Some(Value::String(text)) if allow_empty || !text.is_empty() => {
-            if text.len() > MAX_EDIT_BYTES {
-                return Err(ToolError::InvalidParams(format!(
-                    "`{key}` is longer than {MAX_EDIT_BYTES} bytes"
-                )));
-            }
-            Ok(text)
+        Some(Value::String(text)) if allow_empty || !text.is_empty() => Ok(text),
+        _ => {
+            let kind = if allow_empty {
+                "a string"
+            } else {
+                "a non-empty string"
+            };
+            Err(invalid(format!("`{key}` is required and must be {kind}")))
         }
-        _ => Err(ToolError::InvalidParams(if allow_empty {
-            format!("`{key}` is required and must be a string")
-        } else {
-            format!("`{key}` is required and must be a non-empty string")
-        })),
     }
 }
 
-fn range(args: &Map<String, Value>) -> Result<(Position, Position), ToolError> {
+/// [`required_text`] of a length an edit may insert.
+fn edit_text(args: &Args, key: &str, allow_empty: bool) -> Result<String, ToolError> {
+    let text = required_text(args, key, allow_empty)?;
+    if text.len() > MAX_EDIT_BYTES {
+        return Err(invalid(format!(
+            "`{key}` is longer than {MAX_EDIT_BYTES} bytes"
+        )));
+    }
+    Ok(text.to_owned())
+}
+
+fn position(args: &Args, paragraph: &str, offset: &str) -> Result<Position, ToolError> {
+    Ok(Position {
+        paragraph: required_usize(args, paragraph)?,
+        offset: required_usize(args, offset)?,
+    })
+}
+
+fn range(args: &Args) -> Result<(Position, Position), ToolError> {
+    let [start_paragraph, start_offset, end_paragraph, end_offset] = RANGE;
     Ok((
-        Position {
-            paragraph: required_usize(args, "start_paragraph")?,
-            offset: required_usize(args, "start_offset")?,
-        },
-        Position {
-            paragraph: required_usize(args, "end_paragraph")?,
-            offset: required_usize(args, "end_offset")?,
-        },
+        position(args, start_paragraph, start_offset)?,
+        position(args, end_paragraph, end_offset)?,
     ))
 }
 
-fn optional_flag(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(ToolError::InvalidParams(format!(
-            "`{key}` must be true or false"
-        ))),
-    }
+fn optional_flag(args: &Args, key: &str) -> Result<Option<bool>, ToolError> {
+    optional(args, key, "true or false", Value::as_bool)
 }
 
-fn optional_number(
-    args: &Map<String, Value>,
-    key: &str,
-    min: f32,
-    max: f32,
-) -> Result<Option<f32>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => match value.as_f64() {
-            Some(n) if n.is_finite() && n >= f64::from(min) && n <= f64::from(max) => {
-                Ok(Some(n as f32))
-            }
-            _ => Err(ToolError::InvalidParams(format!(
-                "`{key}` must be a number from {min} to {max}"
-            ))),
-        },
-    }
+fn optional_number(args: &Args, key: &str, min: f32, max: f32) -> Result<Option<f32>, ToolError> {
+    let what = format!("a number from {min} to {max}");
+    optional(args, key, &what, |value| {
+        let n = value.as_f64()?;
+        (f64::from(min)..=f64::from(max))
+            .contains(&n)
+            .then_some(n as f32)
+    })
 }
 
 fn optional_string<'a>(
-    args: &'a Map<String, Value>,
+    args: &'a Args,
     key: &str,
     max_chars: usize,
 ) -> Result<Option<&'a str>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if text.chars().count() <= max_chars => Ok(Some(text)),
-        Some(_) => Err(ToolError::InvalidParams(format!(
-            "`{key}` must be a string of at most {max_chars} characters"
-        ))),
-    }
+    let what = format!("a string of at most {max_chars} characters");
+    optional(args, key, &what, |value| {
+        value
+            .as_str()
+            .filter(|text| text.chars().count() <= max_chars)
+    })
 }
 
 /// A word from `choices`, ignoring case, mapped to its value.
 fn optional_choice<T: Copy>(
-    args: &Map<String, Value>,
+    args: &Args,
     key: &str,
     choices: &[(&str, T)],
 ) -> Result<Option<T>, ToolError> {
@@ -450,7 +427,7 @@ fn optional_choice<T: Copy>(
         .map(|(_, value)| Some(*value))
         .ok_or_else(|| {
             let names: Vec<&str> = choices.iter().map(|(name, _)| *name).collect();
-            ToolError::InvalidParams(format!("`{key}` must be one of: {}", names.join(", ")))
+            must_be(key, &format!("one of: {}", names.join(", ")))
         })
 }
 
@@ -463,26 +440,21 @@ fn parse_colour(text: &str) -> Option<[u8; 3]> {
     Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
-fn optional_colour(args: &Map<String, Value>, key: &str) -> Result<Option<[u8; 3]>, ToolError> {
-    match optional_string(args, key, 20)? {
-        None => Ok(None),
-        Some(text) => parse_colour(text).map(Some).ok_or_else(|| {
-            ToolError::InvalidParams(format!("`{key}` must be six hex digits, like #C00000"))
-        }),
-    }
+fn optional_colour(args: &Args, key: &str) -> Result<Option<[u8; 3]>, ToolError> {
+    optional_string(args, key, 20)?
+        .map(|text| parse_colour(text).ok_or_else(|| must_be(key, "six hex digits, like #C00000")))
+        .transpose()
 }
 
 /// Paragraph numbers `first_paragraph` and (optionally) `last_paragraph`.
-fn paragraph_span(args: &Map<String, Value>) -> Result<(usize, usize), ToolError> {
+fn paragraph_span(args: &Args) -> Result<(usize, usize), ToolError> {
     let first = required_usize(args, "first_paragraph")?;
     let last = match optional_uint(args, "last_paragraph")? {
         Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
         None => first,
     };
     if last < first {
-        return Err(ToolError::InvalidParams(
-            "`last_paragraph` is before `first_paragraph`".into(),
-        ));
+        return Err(invalid("`last_paragraph` is before `first_paragraph`"));
     }
     Ok((first, last))
 }
@@ -494,6 +466,40 @@ const ALIGNS: [(&str, ParaAlign); 6] = [
     ("right", ParaAlign::Right),
     ("justify", ParaAlign::Justify),
     ("justified", ParaAlign::Justify),
+];
+
+const VERTICALS: [(&str, Vertical); 3] = [
+    ("normal", Vertical::Normal),
+    ("superscript", Vertical::Superscript),
+    ("subscript", Vertical::Subscript),
+];
+
+const LISTS: [(&str, ListKind); 5] = [
+    ("none", ListKind::None),
+    ("bullet", ListKind::Bullet),
+    ("numbered", ListKind::Numbered),
+    ("lettered", ListKind::Lettered),
+    ("outline", ListKind::Outline),
+];
+
+const PARTS: [(&str, HfPart); 2] = [("header", HfPart::Header), ("footer", HfPart::Footer)];
+
+const PAGES: [(&str, HfWhich); 3] = [
+    ("default", HfWhich::Default),
+    ("first", HfWhich::First),
+    ("even", HfWhich::Even),
+];
+
+const PAPERS: [(&str, Paper); 4] = [
+    ("a4", Paper::A4),
+    ("letter", Paper::Letter),
+    ("a5", Paper::A5),
+    ("legal", Paper::Legal),
+];
+
+const ORIENTATIONS: [(&str, Orient); 2] = [
+    ("portrait", Orient::Portrait),
+    ("landscape", Orient::Landscape),
 ];
 
 /// A link address the tools accept: web or mail, nothing that opens a file or runs a program.
@@ -510,7 +516,7 @@ pub fn call(
     host: &dyn Host,
     client: &ClientInfo,
     name: &str,
-    args: &Map<String, Value>,
+    args: &Args,
 ) -> Result<String, ToolError> {
     let request = match name {
         "list_documents" => Request::ListDocuments,
@@ -529,16 +535,9 @@ pub fn call(
             document: optional_uint(args, "document")?,
         },
         "search_text" => {
-            let query = match args.get("query") {
-                Some(Value::String(q)) if !q.is_empty() => q.clone(),
-                _ => {
-                    return Err(ToolError::InvalidParams(
-                        "`query` is required and must be a non-empty string".into(),
-                    ));
-                }
-            };
+            let query = required_text(args, "query", false)?.to_owned();
             if query.chars().count() > MAX_QUERY_CHARS {
-                return Err(ToolError::InvalidParams(format!(
+                return Err(invalid(format!(
                     "`query` is longer than {MAX_QUERY_CHARS} characters"
                 )));
             }
@@ -550,15 +549,12 @@ pub fn call(
             }
         }
         "insert_text" => {
-            let at = Position {
-                paragraph: required_usize(args, "paragraph")?,
-                offset: required_usize(args, "offset")?,
-            };
+            let at = position(args, "paragraph", "offset")?;
             Request::ReplaceRange {
                 document: optional_uint(args, "document")?,
                 start: at,
                 end: at,
-                text: required_text(args, "text", false)?.to_owned(),
+                text: edit_text(args, "text", false)?,
             }
         }
         "replace_range" => {
@@ -567,7 +563,7 @@ pub fn call(
                 document: optional_uint(args, "document")?,
                 start,
                 end,
-                text: required_text(args, "text", true)?.to_owned(),
+                text: edit_text(args, "text", true)?,
             }
         }
         "format_range" => {
@@ -579,9 +575,7 @@ pub fn call(
                 strikethrough: optional_flag(args, "strikethrough")?,
                 font_family: match optional_string(args, "font_family", 100)? {
                     Some(name) if name.trim().is_empty() || name.chars().any(char::is_control) => {
-                        return Err(ToolError::InvalidParams(
-                            "`font_family` must be a font name".into(),
-                        ));
+                        return Err(invalid("`font_family` must be a font name"));
                     }
                     other => other.map(|name| name.trim().to_owned()),
                 },
@@ -590,27 +584,18 @@ pub fn call(
                 highlight: match optional_string(args, "highlight", 20)? {
                     None => None,
                     Some(text) if text.trim().eq_ignore_ascii_case("none") => Some(None),
-                    Some(text) => Some(Some(parse_colour(text).ok_or_else(|| {
-                        ToolError::InvalidParams(
-                            "`highlight` must be six hex digits or \"none\"".into(),
-                        )
-                    })?)),
+                    Some(text) => {
+                        Some(Some(parse_colour(text).ok_or_else(|| {
+                            must_be("highlight", "six hex digits or \"none\"")
+                        })?))
+                    }
                 },
-                vertical: optional_choice(
-                    args,
-                    "vertical",
-                    &[
-                        ("normal", Vertical::Normal),
-                        ("superscript", Vertical::Superscript),
-                        ("subscript", Vertical::Subscript),
-                    ],
-                )?,
+                vertical: optional_choice(args, "vertical", &VERTICALS)?,
                 letter_spacing_pt: optional_number(args, "letter_spacing_pt", -10.0, 50.0)?,
             };
-            if format.is_empty() {
-                return Err(ToolError::InvalidParams(
-                    "give at least one formatting property, for example bold or font_size_pt"
-                        .into(),
+            if format == FormatPatch::default() {
+                return Err(invalid(
+                    "give at least one formatting property, for example bold or font_size_pt",
                 ));
             }
             Request::FormatRange {
@@ -623,7 +608,7 @@ pub fn call(
         "set_paragraph_style" => Request::SetParagraphStyle {
             document: optional_uint(args, "document")?,
             paragraph: required_usize(args, "paragraph")?,
-            style: required_text(args, "style", false)?.to_owned(),
+            style: edit_text(args, "style", false)?,
         },
         "format_paragraphs" => {
             let (first, last) = paragraph_span(args)?;
@@ -639,10 +624,9 @@ pub fn call(
                 keep_together: optional_flag(args, "keep_together")?,
                 page_break_before: optional_flag(args, "page_break_before")?,
             };
-            if patch.is_empty() {
-                return Err(ToolError::InvalidParams(
-                    "give at least one paragraph property, for example align or space_after_pt"
-                        .into(),
+            if patch == ParaPatch::default() {
+                return Err(invalid(
+                    "give at least one paragraph property, for example align or space_after_pt",
                 ));
             }
             Request::FormatParagraphs {
@@ -654,18 +638,7 @@ pub fn call(
         }
         "set_list" => {
             let (first, last) = paragraph_span(args)?;
-            let list = optional_choice(
-                args,
-                "list",
-                &[
-                    ("none", ListKind::None),
-                    ("bullet", ListKind::Bullet),
-                    ("numbered", ListKind::Numbered),
-                    ("lettered", ListKind::Lettered),
-                    ("outline", ListKind::Outline),
-                ],
-            )?
-            .ok_or_else(|| ToolError::InvalidParams("`list` is required".into()))?;
+            let list = required(optional_choice(args, "list", &LISTS)?, "list")?;
             Request::SetList {
                 document: optional_uint(args, "document")?,
                 first_paragraph: first,
@@ -674,22 +647,8 @@ pub fn call(
             }
         }
         "set_header_footer" => {
-            let part = optional_choice(
-                args,
-                "part",
-                &[("header", HfPart::Header), ("footer", HfPart::Footer)],
-            )?
-            .ok_or_else(|| ToolError::InvalidParams("`part` is required".into()))?;
-            let which = optional_choice(
-                args,
-                "which",
-                &[
-                    ("default", HfWhich::Default),
-                    ("first", HfWhich::First),
-                    ("even", HfWhich::Even),
-                ],
-            )?
-            .unwrap_or(HfWhich::Default);
+            let part = required(optional_choice(args, "part", &PARTS)?, "part")?;
+            let which = optional_choice(args, "which", &PAGES)?.unwrap_or(HfWhich::Default);
             let patch = HeaderFooterPatch {
                 text: optional_string(args, "text", MAX_HEADER_FOOTER_CHARS)?.map(str::to_owned),
                 align: optional_choice(args, "align", &ALIGNS)?,
@@ -697,10 +656,9 @@ pub fn call(
                 different_first: optional_flag(args, "different_first_page")?,
                 different_even_odd: optional_flag(args, "different_odd_even")?,
             };
-            if patch.is_empty() {
-                return Err(ToolError::InvalidParams(
-                    "give at least one of text, align, enabled, different_first_page or different_odd_even"
-                        .into(),
+            if patch == HeaderFooterPatch::default() {
+                return Err(invalid(
+                    "give at least one of text, align, enabled, different_first_page or different_odd_even",
                 ));
             }
             Request::SetHeaderFooter {
@@ -713,32 +671,16 @@ pub fn call(
         }
         "set_page_setup" => {
             let patch = PagePatch {
-                paper: optional_choice(
-                    args,
-                    "paper",
-                    &[
-                        ("a4", Paper::A4),
-                        ("letter", Paper::Letter),
-                        ("a5", Paper::A5),
-                        ("legal", Paper::Legal),
-                    ],
-                )?,
-                orientation: optional_choice(
-                    args,
-                    "orientation",
-                    &[
-                        ("portrait", Orient::Portrait),
-                        ("landscape", Orient::Landscape),
-                    ],
-                )?,
+                paper: optional_choice(args, "paper", &PAPERS)?,
+                orientation: optional_choice(args, "orientation", &ORIENTATIONS)?,
                 margin_top_pt: optional_number(args, "margin_top_pt", 0.0, 720.0)?,
                 margin_right_pt: optional_number(args, "margin_right_pt", 0.0, 720.0)?,
                 margin_bottom_pt: optional_number(args, "margin_bottom_pt", 0.0, 720.0)?,
                 margin_left_pt: optional_number(args, "margin_left_pt", 0.0, 720.0)?,
             };
-            if patch.is_empty() {
-                return Err(ToolError::InvalidParams(
-                    "give at least one of paper, orientation or a margin".into(),
+            if patch == PagePatch::default() {
+                return Err(invalid(
+                    "give at least one of paper, orientation or a margin",
                 ));
             }
             Request::SetPageSetup {
@@ -748,13 +690,12 @@ pub fn call(
         }
         "set_link" => {
             let (start, end) = range(args)?;
-            let url = optional_string(args, "url", 2000)?
-                .ok_or_else(|| ToolError::InvalidParams("`url` is required".into()))?
+            let url = required(optional_string(args, "url", 2000)?, "url")?
                 .trim()
                 .to_owned();
             if !url.is_empty() && !safe_link(&url) {
-                return Err(ToolError::InvalidParams(
-                    "`url` must start with http://, https:// or mailto:".into(),
+                return Err(invalid(
+                    "`url` must start with http://, https:// or mailto:",
                 ));
             }
             Request::SetLink {
@@ -774,55 +715,42 @@ pub fn call(
         },
         other => return Err(ToolError::UnknownTool(other.to_owned())),
     };
-    let reply = host.request(client, request)?;
-    Ok(render(limit(reply)))
+    let mut reply = host.request(client, request)?;
+    limit(&mut reply);
+    Ok(render(reply))
 }
 
 /// Enforce the output limits on whatever the host returned, so a careless host cannot send an
 /// unbounded document to a client.
-fn limit(reply: Reply) -> Reply {
+fn limit(reply: &mut Reply) {
     match reply {
-        Reply::Text(mut slice) => {
+        Reply::Text(slice) => {
             slice.paragraphs.truncate(MAX_PARAGRAPHS);
             let mut used = 0usize;
-            let mut keep = 0usize;
-            for paragraph in &slice.paragraphs {
-                if used + paragraph.len() > MAX_TEXT_BYTES && keep > 0 {
-                    break;
-                }
+            let fitting = slice.paragraphs.iter().take_while(|paragraph| {
                 used += paragraph.len();
-                keep += 1;
-            }
+                used <= MAX_TEXT_BYTES
+            });
+            // A first paragraph over the limit is cut rather than left out.
+            let keep = fitting.count().max(1);
             slice.paragraphs.truncate(keep);
-            if let Some(first) = slice.paragraphs.first_mut()
-                && first.len() > MAX_TEXT_BYTES
-            {
-                *first = cut(first, MAX_TEXT_BYTES).to_owned();
+            if let Some(first) = slice.paragraphs.first_mut() {
+                truncate_text(first, MAX_TEXT_BYTES);
             }
-            slice.truncated = slice.truncated
-                || slice.start_paragraph + slice.paragraphs.len() < slice.total_paragraphs;
-            Reply::Text(slice)
+            slice.truncated |=
+                slice.start_paragraph + slice.paragraphs.len() < slice.total_paragraphs;
         }
-        Reply::Selection(mut selection) => {
-            if selection.text.len() > MAX_TEXT_BYTES {
-                selection.text = cut(&selection.text, MAX_TEXT_BYTES).to_owned();
-                selection.truncated = true;
-            }
-            Reply::Selection(selection)
+        Reply::Selection(selection) => {
+            selection.truncated |= truncate_text(&mut selection.text, MAX_TEXT_BYTES);
         }
-        Reply::Search(mut results) => {
-            if results.matches.len() > MAX_MATCHES {
-                results.matches.truncate(MAX_MATCHES);
-                results.truncated = true;
-            }
+        Reply::Search(results) => {
+            results.truncated |= results.matches.len() > MAX_MATCHES;
+            results.matches.truncate(MAX_MATCHES);
             for found in &mut results.matches {
-                if found.context.len() > 400 {
-                    found.context = cut(&found.context, 400).to_owned();
-                }
+                truncate_text(&mut found.context, 400);
             }
-            Reply::Search(results)
         }
-        other => other,
+        _ => {}
     }
 }
 
@@ -1328,6 +1256,17 @@ mod tests {
         assert_eq!((section, part, which), (0, HfPart::Footer, HfWhich::First));
         assert_eq!(patch.text.as_deref(), Some("Page {page}"));
         assert_eq!(patch.align, Some(ParaAlign::Right));
+        // Sections count from 0, so the first can be named as well as left out.
+        for asked in [0, 1] {
+            let header = json!({ "section": asked, "part": "header", "text": "x" });
+            call(&fake, &who(), "set_header_footer", &args(header)).expect("ok");
+            assert!(
+                matches!(fake.last(), Request::SetHeaderFooter { section, .. } if section == asked)
+            );
+        }
+        // Counts still start at 1.
+        let none = call(&fake, &who(), "read_text", &args(json!({ "count": 0 })));
+        assert!(matches!(none, Err(ToolError::InvalidParams(_))));
         call(
             &fake,
             &who(),

@@ -1,7 +1,7 @@
 //! Running recipe macros from the tool runner window (`crate::macros` reads and checks them).
 //!
 //! A run is a small state machine. Steps that only touch the document run straight away on the
-//! app thread; a `call_tool` step hands the call to a worker and the run resumes when
+//! app thread. A `call_tool` step hands the call to a worker and the run resumes when
 //! `RunnerMsg::MacroCalled` arrives. Every edit a run makes is merged into one undo step when it
 //! ends, however it ends. A run stops, rather than carry on, when the writer edits the document,
 //! changes the selection it read, disconnects, or presses Stop.
@@ -23,7 +23,7 @@ fn short(text: &str) -> String {
 
 /// What one pass over the steps ended with.
 enum Pass {
-    /// Waiting for a tool; the task delivers its answer.
+    /// Waiting for a tool. The task delivers its answer.
     Waiting(Task<Message>),
     Finished,
     Failed(String),

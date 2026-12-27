@@ -7,7 +7,7 @@
 //!    paragraphs becomes one block of changes.
 //! 2. **Words.** Inside each such block the text is split into words, spaces and punctuation
 //!    (Unicode word boundaries) and compared again. Where a paragraph boundary lines up on
-//!    both sides the block is cut, so an edit to one paragraph is one [`Hunk`] of its own; a
+//!    both sides the block is cut, so an edit to one paragraph is one [`Hunk`] of its own. A
 //!    split or a merge keeps its paragraphs together in one hunk.
 //!
 //! Each hunk carries what the app needs to show it inline ([`ParaMarks`]: inserted byte
@@ -18,14 +18,14 @@
 //! compared slowly, and the word step stops refining at [`Options::deadline`] (the result is
 //! then still correct, only less tidy).
 //!
-//! Only top-level paragraphs are compared ([`paragraphs`]); tables and the generated table
+//! Only top-level paragraphs are compared ([`paragraphs`]). Tables and the generated table
 //! of contents are left out, because a revert could not rebuild their structure from text.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use libertum_model::{BlockId, Document};
-use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
+use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A paragraph of the current document: its id (so marks and reverts can name it) and text.
@@ -63,12 +63,11 @@ pub enum CompareError {
 
 impl std::fmt::Display for CompareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooLarge { bytes, limit } => write!(
-                f,
-                "the text is too long to compare ({bytes} bytes; the limit is {limit})"
-            ),
-        }
+        let Self::TooLarge { bytes, limit } = self;
+        write!(
+            f,
+            "the text is too long to compare ({bytes} bytes; the limit is {limit})"
+        )
     }
 }
 
@@ -123,7 +122,7 @@ pub enum Revert {
         edits: Vec<TextEdit>,
     },
     /// Remove the paragraphs `remove` (in document order) and put paragraphs with `texts`
-    /// in their place: after `after` (or, when `after` is `None`, before `before`; when both
+    /// in their place: after `after` (or, when `after` is `None`, before `before`, when both
     /// are `None` the compared slice is empty). The new paragraphs take body formatting.
     Replace {
         remove: Vec<BlockId>,
@@ -157,7 +156,7 @@ pub struct Hunk {
 
 impl Hunk {
     /// The edit that puts the posted text back. One paragraph against one paragraph is
-    /// edited in place (its formatting kept); anything else replaces whole paragraphs.
+    /// edited in place (its formatting kept). Anything else replaces whole paragraphs.
     pub fn revert(&self) -> Revert {
         if let (Some(edits), [block]) = (&self.text_edits, self.new_ids.as_slice()) {
             return Revert::EditText {
@@ -212,41 +211,14 @@ pub fn compare_with<S: AsRef<str>>(
     let mut hunks = Vec::new();
     let ops = capture_diff_slices_deadline(Algorithm::Patience, &old, &new_texts, deadline);
     for op in ops {
-        match op {
-            DiffOp::Equal { .. } => {}
-            DiffOp::Insert {
-                new_index, new_len, ..
-            } => hunks.push(whole(
-                HunkKind::Added,
-                &old,
-                new,
-                0..0,
-                new_index..new_index + new_len,
-            )),
-            DiffOp::Delete {
-                old_index,
-                old_len,
-                new_index,
-            } => hunks.push(whole(
-                HunkKind::Removed,
-                &old,
-                new,
-                old_index..old_index + old_len,
-                new_index..new_index,
-            )),
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => words(
-                &old,
-                new,
-                old_index..old_index + old_len,
-                new_index..new_index + new_len,
-                deadline,
-                &mut hunks,
-            ),
+        let (tag, old_range, new_range) = op.as_tag_tuple();
+        match tag {
+            DiffTag::Equal => {}
+            DiffTag::Insert => hunks.push(whole(HunkKind::Added, &old, new, 0..0, new_range)),
+            DiffTag::Delete => {
+                hunks.push(whole(HunkKind::Removed, &old, new, old_range, new_range));
+            }
+            DiffTag::Replace => words(&old, new, old_range, new_range, deadline, &mut hunks),
         }
     }
     Ok(Comparison { hunks })
@@ -277,17 +249,29 @@ pub fn posted_texts(document: &Document, blocks: Range<usize>) -> Vec<String> {
 
 // ------------------------------------------------------------------ building hunks
 
-fn neighbours(
+/// A hunk of the paragraphs `old_range` against `new_range`, with the marks and edits found.
+fn hunk(
+    kind: HunkKind,
+    old: &[&str],
     new: &[NewParagraph<'_>],
-    range: &Range<usize>,
-) -> (Option<BlockId>, Option<BlockId>) {
-    let after = range
-        .start
-        .checked_sub(1)
-        .and_then(|index| new.get(index))
-        .map(|para| para.id);
-    let before = new.get(range.end).map(|para| para.id);
-    (after, before)
+    old_range: Range<usize>,
+    new_range: Range<usize>,
+    marks: Vec<ParaMarks>,
+    text_edits: Option<Vec<TextEdit>>,
+) -> Hunk {
+    let id_at = |index: usize| new.get(index).map(|para| para.id);
+    let old_texts = old[old_range.clone()].iter().map(|s| (*s).to_owned());
+    Hunk {
+        kind,
+        old_texts: old_texts.collect(),
+        old_range,
+        new_ids: new[new_range.clone()].iter().map(|para| para.id).collect(),
+        after: new_range.start.checked_sub(1).and_then(id_at),
+        before: id_at(new_range.end),
+        new_range,
+        marks,
+        text_edits,
+    }
 }
 
 /// A hunk of whole paragraphs added or removed.
@@ -298,7 +282,6 @@ fn whole(
     old_range: Range<usize>,
     new_range: Range<usize>,
 ) -> Hunk {
-    let (after, before) = neighbours(new, &new_range);
     let marks = new[new_range.clone()]
         .iter()
         .filter(|para| !para.text.is_empty())
@@ -308,20 +291,7 @@ fn whole(
             deleted: Vec::new(),
         })
         .collect();
-    Hunk {
-        kind,
-        old_texts: old[old_range.clone()]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        old_range,
-        new_ids: new[new_range.clone()].iter().map(|para| para.id).collect(),
-        new_range,
-        after,
-        before,
-        marks,
-        text_edits: None,
-    }
+    hunk(kind, old, new, old_range, new_range, marks, None)
 }
 
 /// A word, a run of spaces or a punctuation mark inside paragraph `para` (relative to the
@@ -404,61 +374,29 @@ fn words(
     let (mut old_first, mut new_first) = (0usize, 0usize);
     let mut edits: Vec<Edit> = Vec::new();
     for op in ops {
-        match op {
-            DiffOp::Equal {
-                old_index,
-                new_index,
-                len,
-            } => {
-                for i in 0..len {
-                    let (o, n) = (old_tokens[old_index + i], new_tokens[new_index + i]);
-                    if o.key == Key::Break {
-                        // The paragraphs up to this break line up: close the piece.
-                        if let Some(hunk) =
-                            block.piece(old_first..o.para + 1, new_first..n.para + 1, &edits)
-                        {
-                            hunks.push(hunk);
-                        }
-                        edits.clear();
-                        old_first = o.para + 1;
-                        new_first = n.para + 1;
-                    }
-                }
+        let (tag, old_range, new_range) = op.as_tag_tuple();
+        if tag != DiffTag::Equal {
+            edits.push(Edit {
+                old: old_range,
+                new: new_range,
+            });
+            continue;
+        }
+        for (o, n) in old_tokens[old_range].iter().zip(&new_tokens[new_range]) {
+            if o.key == Key::Break {
+                // The paragraphs up to this break line up: close the piece.
+                hunks.extend(block.piece(old_first..o.para + 1, new_first..n.para + 1, &edits));
+                edits.clear();
+                old_first = o.para + 1;
+                new_first = n.para + 1;
             }
-            DiffOp::Delete {
-                old_index,
-                old_len,
-                new_index,
-            } => edits.push(Edit {
-                old: old_index..old_index + old_len,
-                new: new_index..new_index,
-            }),
-            DiffOp::Insert {
-                old_index,
-                new_index,
-                new_len,
-            } => edits.push(Edit {
-                old: old_index..old_index,
-                new: new_index..new_index + new_len,
-            }),
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => edits.push(Edit {
-                old: old_index..old_index + old_len,
-                new: new_index..new_index + new_len,
-            }),
         }
     }
-    if let Some(hunk) = block.piece(
+    hunks.extend(block.piece(
         old_first..old_block.len(),
         new_first..new_block.len(),
         &edits,
-    ) {
-        hunks.push(hunk);
-    }
+    ));
 }
 
 struct Block<'b, 'a> {
@@ -498,17 +436,16 @@ impl Block<'_, '_> {
     fn piece(&self, old_rel: Range<usize>, new_rel: Range<usize>, edits: &[Edit]) -> Option<Hunk> {
         let old_range = self.old_block.start + old_rel.start..self.old_block.start + old_rel.end;
         let new_range = self.new_block.start + new_rel.start..self.new_block.start + new_rel.end;
-        let old_texts: Vec<String> = self.old[old_range.clone()]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
+        let old_paras = &self.old[old_range.clone()];
         let new_paras = &self.new[new_range.clone()];
-        let unchanged = old_texts.len() == new_paras.len()
-            && old_texts.iter().zip(new_paras).all(|(o, n)| o == n.text);
-        if unchanged {
+        if new_paras
+            .iter()
+            .map(|para| para.text)
+            .eq(old_paras.iter().copied())
+        {
             return None;
         }
-        let kind = if old_texts.is_empty() {
+        let kind = if old_paras.is_empty() {
             HunkKind::Added
         } else if new_paras.is_empty() {
             HunkKind::Removed
@@ -525,26 +462,24 @@ impl Block<'_, '_> {
                 deleted: Vec::new(),
             })
             .collect();
-        if !new_paras.is_empty() {
-            for edit in edits {
-                if !edit.old.is_empty() {
-                    let (para, offset) = self.new_point(edit.new.start);
-                    if let Some(mark) = marks.get_mut(para.wrapping_sub(new_rel.start)) {
-                        mark.deleted.push(Deletion {
-                            offset,
-                            text: self.old_text(edit.old.clone()),
-                        });
-                    }
+        for edit in edits {
+            if !edit.old.is_empty() {
+                let (para, offset) = self.new_point(edit.new.start);
+                if let Some(mark) = marks.get_mut(para.wrapping_sub(new_rel.start)) {
+                    mark.deleted.push(Deletion {
+                        offset,
+                        text: self.old_text(edit.old.clone()),
+                    });
                 }
-                for token in &self.new_tokens[edit.new.clone()] {
-                    if token.key == Key::Break {
-                        continue;
-                    }
-                    if let Some(mark) = marks.get_mut(token.para.wrapping_sub(new_rel.start)) {
-                        match mark.inserted.last_mut() {
-                            Some(last) if last.end == token.start => last.end = token.end(),
-                            _ => mark.inserted.push(token.start..token.end()),
-                        }
+            }
+            for token in &self.new_tokens[edit.new.clone()] {
+                if token.key == Key::Break {
+                    continue;
+                }
+                if let Some(mark) = marks.get_mut(token.para.wrapping_sub(new_rel.start)) {
+                    match mark.inserted.last_mut() {
+                        Some(last) if last.end == token.start => last.end = token.end(),
+                        _ => mark.inserted.push(token.start..token.end()),
                     }
                 }
             }
@@ -552,7 +487,7 @@ impl Block<'_, '_> {
         marks.retain(|mark| !mark.inserted.is_empty() || !mark.deleted.is_empty());
 
         // One paragraph against one: in-place edits, newest offset first.
-        let text_edits = (old_texts.len() == 1 && new_paras.len() == 1).then(|| {
+        let text_edits = (old_paras.len() == 1 && new_paras.len() == 1).then(|| {
             let mut out: Vec<TextEdit> = edits
                 .iter()
                 .map(|edit| {
@@ -573,18 +508,9 @@ impl Block<'_, '_> {
             out
         });
 
-        let (after, before) = neighbours(self.new, &new_range);
-        Some(Hunk {
-            kind,
-            old_range,
-            old_texts,
-            new_ids: new_paras.iter().map(|para| para.id).collect(),
-            new_range,
-            after,
-            before,
-            marks,
-            text_edits,
-        })
+        Some(hunk(
+            kind, self.old, self.new, old_range, new_range, marks, text_edits,
+        ))
     }
 }
 

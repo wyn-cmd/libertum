@@ -31,7 +31,7 @@ pub trait Probe {
     fn run(&self, program: &str, args: &[&str]) -> Option<String>;
 }
 
-/// Whether the desktop says dark (`Some(true)`) or light (`Some(false)`); `None` if it cannot
+/// Whether the desktop says dark (`Some(true)`) or light (`Some(false)`). `None` if it cannot
 /// be told. Always `None` off Linux.
 pub fn detect() -> Option<bool> {
     #[cfg(target_os = "linux")]
@@ -320,7 +320,7 @@ mod tests {
     struct Fake {
         env: HashMap<&'static str, &'static str>,
         files: HashMap<&'static str, &'static str>,
-        /// `program arg arg...` to its output; absent means the program is missing or failed.
+        /// `program arg arg...` to its output. Absent means the program is missing or failed.
         commands: HashMap<&'static str, &'static str>,
     }
 

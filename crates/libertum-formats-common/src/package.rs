@@ -4,10 +4,12 @@
 //! back byte for byte.
 
 use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub struct ZipPackage {
-    entries: Vec<(String, Vec<u8>)>,
+    /// Parts are only ever replaced whole, so copies of the package share their bytes.
+    entries: Vec<(String, Arc<Vec<u8>>)>,
 }
 
 impl ZipPackage {
@@ -23,7 +25,7 @@ impl ZipPackage {
             let mut file = archive.by_name(&name)?;
             let mut buf = Vec::new();
             file.read_to_end(&mut buf)?;
-            entries.push((name, buf));
+            entries.push((name, Arc::new(buf)));
         }
         Ok(Self { entries })
     }
@@ -53,8 +55,8 @@ impl ZipPackage {
 
     pub fn set(&mut self, name: &str, bytes: Vec<u8>) {
         match self.entries.iter_mut().find(|(entry, _)| entry == name) {
-            Some(entry) => entry.1 = bytes,
-            None => self.entries.push((name.to_owned(), bytes)),
+            Some(entry) => entry.1 = Arc::new(bytes),
+            None => self.entries.push((name.to_owned(), Arc::new(bytes))),
         }
     }
 
@@ -77,26 +79,21 @@ impl ZipPackage {
         &self,
         prefix_stored: Option<(&str, &[u8])>,
     ) -> Result<Vec<u8>, zip::result::ZipError> {
-        let mut buffer = Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut buffer);
-            if let Some((stored_name, stored_bytes)) = prefix_stored {
-                let stored = zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Stored);
-                writer.start_file(stored_name, stored)?;
-                writer.write_all(stored_bytes)?;
-            }
-            let deflated = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            for (name, bytes) in &self.entries {
-                if prefix_stored.is_some_and(|(stored_name, _)| name == stored_name) {
-                    continue;
-                }
-                writer.start_file(name.as_str(), deflated)?;
-                writer.write_all(bytes)?;
-            }
-            writer.finish()?;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        if let Some((stored_name, stored_bytes)) = prefix_stored {
+            let stored = options.compression_method(zip::CompressionMethod::Stored);
+            writer.start_file(stored_name, stored)?;
+            writer.write_all(stored_bytes)?;
         }
-        Ok(buffer.into_inner())
+        let deflated = options.compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in &self.entries {
+            if prefix_stored.is_some_and(|(stored_name, _)| name == stored_name) {
+                continue;
+            }
+            writer.start_file(name.as_str(), deflated)?;
+            writer.write_all(bytes)?;
+        }
+        Ok(writer.finish()?.into_inner())
     }
 }

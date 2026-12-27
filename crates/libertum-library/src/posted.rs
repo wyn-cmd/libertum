@@ -1,5 +1,5 @@
 //! "Last posted" copies: the text of a chapter as it was when the writer last marked it
-//! posted to AO3 (AO3 plan, stage B2/B4). A local copy only; nothing is uploaded.
+//! posted to AO3 (AO3 plan, stage B2/B4). A local copy only. Nothing is uploaded.
 //!
 //! Copies live in a `posted` folder inside the document's history folder
 //! (`.libertum-history/<file name>/posted/`), so they travel with the document through a
@@ -9,7 +9,7 @@
 //!
 //! ## Why a chapter is keyed by its position *and* its title
 //!
-//! A position alone would hand chapter 3's copy to a new chapter inserted before it; a title
+//! A position alone would hand chapter 3's copy to a new chapter inserted before it. A title
 //! alone cannot tell apart chapters that share one ("Untitled chapter", or two "Interlude"s).
 //! So a copy is stored under both, and [`load_posted`] first looks for that exact pair. If
 //! there is none, it falls back to the one copy with the same title, which follows a chapter
@@ -25,11 +25,13 @@ use crate::{fnv1a, history_dir, save_atomic, seconds};
 /// The folder, inside a document's history folder, that holds its "last posted" copies.
 pub const POSTED_DIR: &str = "posted";
 
-/// The file format written; a newer format is not read.
+/// The file format written. A newer format is not read.
 const FORMAT: u32 = 1;
 
 /// Which chapter a copy belongs to.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ChapterKey {
     /// The chapter's position among the document's chapters, from 0.
     pub index: usize,
@@ -74,6 +76,18 @@ struct Stored {
     paragraphs: Vec<String>,
 }
 
+impl Stored {
+    /// The copy as callers see it, kept in the file `path`.
+    fn into_copy(self, path: PathBuf) -> PostedCopy {
+        PostedCopy {
+            key: self.key,
+            paragraphs: self.paragraphs,
+            saved_at: self.saved_at,
+            path,
+        }
+    }
+}
+
 /// The folder holding the "last posted" copies of the document at `path`.
 pub fn posted_dir(path: &Path) -> PathBuf {
     history_dir(path).join(POSTED_DIR)
@@ -97,30 +111,14 @@ pub fn save_posted(
         paragraphs: paragraphs.to_vec(),
     };
     let bytes = serde_json::to_vec_pretty(&stored).map_err(io::Error::other)?;
-    save_atomic(&target, |temporary| fs::write(temporary, &bytes)).map_err(
-        |error| match error {
-            crate::SaveError::Write(error)
-            | crate::SaveError::Permissions(error)
-            | crate::SaveError::Replace(error) => error,
-        },
-    )?;
-    Ok(PostedCopy {
-        key: stored.key,
-        paragraphs: stored.paragraphs,
-        saved_at: stored.saved_at,
-        path: target,
-    })
+    save_atomic(&target, |temporary| fs::write(temporary, &bytes))?;
+    Ok(stored.into_copy(target))
 }
 
 fn read(path: &Path) -> Option<PostedCopy> {
     let bytes = fs::read(path).ok()?;
     let stored: Stored = serde_json::from_slice(&bytes).ok()?;
-    (stored.format <= FORMAT).then(|| PostedCopy {
-        key: stored.key,
-        paragraphs: stored.paragraphs,
-        saved_at: stored.saved_at,
-        path: path.to_owned(),
-    })
+    (stored.format <= FORMAT).then(|| stored.into_copy(path.to_owned()))
 }
 
 /// Chapter `key`'s last posted copy: the one stored under exactly this key, or else the only
@@ -153,11 +151,6 @@ pub fn list_posted(path: &Path) -> Vec<PostedCopy> {
         .filter(|file| file.extension().is_some_and(|e| e == "json"))
         .filter_map(|file| read(&file))
         .collect();
-    copies.sort_by(|a, b| {
-        a.key
-            .index
-            .cmp(&b.key.index)
-            .then_with(|| a.key.title.cmp(&b.key.title))
-    });
+    copies.sort_by(|a, b| a.key.cmp(&b.key));
     copies
 }

@@ -45,7 +45,7 @@ pub fn is_typing(event: &keyboard::Event) -> bool {
         .is_some_and(|t| t.chars().any(|c| !c.is_control()))
 }
 
-/// Records a keyboard event; typing starts (or extends) the rejection window.
+/// Records a keyboard event. Typing starts (or extends) the rejection window.
 pub fn note_key(event: &keyboard::Event) {
     if is_typing(event) {
         note_typed(Instant::now());

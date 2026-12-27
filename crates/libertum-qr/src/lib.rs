@@ -3,8 +3,8 @@
 //! Three outputs come from one matrix:
 //!
 //! - a PNG for a document (black on white, the quiet zone included, whole pixels per module so
-//!   the edges are sharp), which DOCX, ODT, RTF and PDF carry like any picture;
-//! - the dark and light modules themselves, for the app to draw;
+//!   the edges are sharp), which DOCX, ODT, RTF and PDF carry like any picture,
+//! - the dark and light modules themselves, for the app to draw,
 //! - an address on a web service that draws the picture, for an AO3 chapter, where pictures
 //!   cannot be hosted: see [`Service`].
 //!
@@ -18,7 +18,7 @@ use qrcodegen::{QrCode, QrCodeEcc, QrSegment};
 pub const QUIET_ZONE: usize = 4;
 
 /// Quiet zone, in modules, of a service picture on AO3. Narrower than the standard asks for,
-/// to keep it small on a phone; the picture is on white, so scanners cope.
+/// to keep it small on a phone. The picture is on white, so scanners cope.
 pub const AO3_QUIET_ZONE: usize = 2;
 
 /// The most text a code holds (the standard's limit for one byte-mode code at the lowest
@@ -134,26 +134,26 @@ impl Qr {
             .collect()
     }
 
-    /// A grey PNG of the code with the standard quiet zone, `scale` pixels to a module.
-    pub fn png(&self, scale: usize) -> Vec<u8> {
+    /// Grey pixels of the code with the standard quiet zone, and the side in pixels.
+    fn grey(&self, scale: usize) -> (Vec<u8>, u32) {
         let scale = scale.max(1);
         let side = (self.size + 2 * QUIET_ZONE) * scale;
-        let mut pixels = vec![255u8; side * side];
-        for y in 0..self.size {
-            for x in 0..self.size {
-                if self.dark(x as isize, y as isize) {
-                    for row in 0..scale {
-                        let start =
-                            ((y + QUIET_ZONE) * scale + row) * side + (x + QUIET_ZONE) * scale;
-                        pixels[start..start + scale].fill(0);
-                    }
-                }
-            }
-        }
+        let module = |pixel: usize| (pixel / scale) as isize - QUIET_ZONE as isize;
+        let pixels = (0..side * side)
+            .map(|at| {
+                let dark = self.dark(module(at % side), module(at / side));
+                if dark { 0 } else { 255 }
+            })
+            .collect();
+        (pixels, side as u32)
+    }
+
+    /// A grey PNG of the code with the standard quiet zone, `scale` pixels to a module.
+    pub fn png(&self, scale: usize) -> Vec<u8> {
+        let (pixels, side) = self.grey(scale);
         let mut out = Vec::new();
-        let image = image::GrayImage::from_raw(side as u32, side as u32, pixels)
-            .expect("the buffer is side by side");
-        image
+        image::GrayImage::from_raw(side, side, pixels)
+            .expect("the buffer is side by side")
             .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
             .expect("writing a PNG to memory does not fail");
         out
@@ -166,18 +166,9 @@ impl Qr {
 
     /// RGBA pixels (black on white, quiet zone included) for drawing, and the side in pixels.
     pub fn rgba(&self, scale: usize) -> (Vec<u8>, u32) {
-        let scale = scale.max(1);
-        let side = (self.size + 2 * QUIET_ZONE) * scale;
-        let mut out = Vec::with_capacity(side * side * 4);
-        for py in 0..side {
-            for px in 0..side {
-                let x = (px / scale) as isize - QUIET_ZONE as isize;
-                let y = (py / scale) as isize - QUIET_ZONE as isize;
-                let v = if self.dark(x, y) { 0 } else { 255 };
-                out.extend_from_slice(&[v, v, v, 255]);
-            }
-        }
-        (out, side as u32)
+        let (pixels, side) = self.grey(scale);
+        let rgba = pixels.into_iter().flat_map(|v| [v, v, v, 255]).collect();
+        (rgba, side)
     }
 }
 

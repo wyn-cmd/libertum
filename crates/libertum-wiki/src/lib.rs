@@ -6,7 +6,7 @@
 //! on a manual action:
 //!
 //! - It reads a site's `robots.txt` first and does not touch a path the file disallows
-//!   ([`robots`], RFC 9309: a missing file allows everything; a server error or no answer allows
+//!   ([`robots`], RFC 9309: a missing file allows everything, a server error or no answer allows
 //!   nothing).
 //! - It uses the MediaWiki Action API (`api.php`), never page scraping, one request at a time with
 //!   a pause between them, a cap on how many it makes, and a User-Agent that says it is a bot.

@@ -120,7 +120,7 @@ fn a_program_that_is_not_an_mcp_server_fails_the_handshake() {
     }
 }
 
-/// Windows tools such as `npx` are `.cmd` files; naming them without the extension must work.
+/// Windows tools such as `npx` are `.cmd` files. Naming them without the extension must work.
 #[cfg(windows)]
 #[test]
 fn a_cmd_file_is_found_without_its_extension() {
@@ -143,7 +143,7 @@ fn a_cmd_file_is_found_without_its_extension() {
     assert_eq!(result.expect("start through the .cmd file"), "fixture");
 }
 
-/// Runs the fixture as an HTTP server and returns it with its port; dropping it kills the child.
+/// Runs the fixture as an HTTP server and returns it with its port. Dropping it kills the child.
 struct HttpFixture {
     child: std::process::Child,
     port: u16,

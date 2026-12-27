@@ -33,7 +33,7 @@ pub struct MusicDraft {
     /// The writer says they may keep a copy.
     pub permission: bool,
     pub copy: Option<AudioCopy>,
-    /// The link `copy` was made from; a copy of another link is not kept.
+    /// The link `copy` was made from. A copy of another link is not kept.
     pub copy_url: String,
     pub state: CopyState,
     pub cancel: Arc<AtomicBool>,

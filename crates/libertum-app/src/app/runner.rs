@@ -63,7 +63,7 @@ fn argument_error(error: &ArgumentError) -> String {
     format!("{label} {name}")
 }
 
-/// A server's own words can be long or hold odd characters; keep what the window shows short.
+/// A server's own words can be long or hold odd characters. Keep what the window shows short.
 fn shown(text: &str) -> String {
     crate::macros::one_line(text, 300)
 }

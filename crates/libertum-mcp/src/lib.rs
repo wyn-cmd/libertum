@@ -1,5 +1,5 @@
 //! MCP (Model Context Protocol) connectors for Libertum: a server that reads and, when the writer
-//! allows it, edits, and a client for other MCP programs; macros are planned in `docs/mcp-plan.md`.
+//! allows it, edits, and a client for other MCP programs. Macros are planned in `docs/mcp-plan.md`.
 //!
 //! This crate knows nothing about the editor or the UI. The application answers the server's
 //! questions through the [`Host`] trait.

@@ -1,5 +1,5 @@
 //! The characters tab of the Notes pane: the characters saved for the story, a search box, and
-//! Add. Each character can open the plot points they are linked to; they start closed.
+//! Add. Each character can open the plot points they are linked to. They start closed.
 
 use std::collections::HashSet;
 
@@ -17,7 +17,7 @@ use libertum_model::{Characters, Checklist};
 /// keeps the pane quick with the hundreds of names an import can bring in.
 pub const MAX_SHOWN: usize = 50;
 
-/// What the tab draws. The app owns all of it; this only borrows.
+/// What the tab draws. The app owns all of it. This only borrows.
 pub struct CharactersView<'a> {
     pub cast: &'a Characters,
     /// The story checklist, for the text of each linked plot point.

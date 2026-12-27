@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tags::{Tag, TagCategory};
 
-/// Most tags the library keeps; an import past it keeps the most used.
+/// Most tags the library keeps. An import past it keeps the most used.
 pub const MAX_CACHED_TAGS: usize = 20_000;
 
 /// The bundled starter list, as written in the repository.
@@ -134,13 +134,9 @@ impl TagCache {
     pub fn rankable(&self) -> Vec<Tag> {
         self.tags
             .iter()
-            .filter(|cached| {
-                matches!(
-                    cached.tag.category,
-                    TagCategory::Fandom | TagCategory::Freeform
-                )
-            })
-            .map(|cached| cached.tag.clone())
+            .map(|cached| &cached.tag)
+            .filter(|tag| matches!(tag.category, TagCategory::Fandom | TagCategory::Freeform))
+            .cloned()
             .collect()
     }
 }
@@ -186,8 +182,8 @@ fn category_named(word: &str) -> Option<TagCategory> {
 }
 
 /// An imported row while the most used are kept: (count, file order reversed, name,
-/// category code).
-type Ranked = (u64, Reverse<usize>, String, u8);
+/// category).
+type Ranked = (u64, Reverse<usize>, String, TagCategory);
 
 /// Splits one CSV line, honouring double-quoted fields with doubled quotes inside.
 fn csv_fields(line: &str) -> Vec<String> {
@@ -211,7 +207,7 @@ fn csv_fields(line: &str) -> Vec<String> {
 }
 
 /// Reads a tag file: a CSV with `name` and `type` (or `category`) columns, or one tag per
-/// line (`Category: Name`, or a bare name for an additional tag; `#` starts a comment).
+/// line (`Category: Name`, or a bare name for an additional tag, `#` starts a comment).
 /// Ratings, warnings and other kinds AO3 uses are skipped. At most [`MAX_CACHED_TAGS`] are
 /// returned: from a CSV with a count column (`cached_count`, `count`, `uses`), the most used.
 pub fn parse_tag_import(reader: impl BufRead) -> Vec<Tag> {
@@ -233,10 +229,10 @@ pub fn parse_tag_import(reader: impl BufRead) -> Vec<Tag> {
     let canonical_col = column(&["canonical"]);
     // Keep the most used: a min-heap of (count, order, tag) bounded at the cap.
     let mut heap: BinaryHeap<Reverse<Ranked>> = BinaryHeap::new();
-    let mut seen: HashSet<(u8, String)> = HashSet::new();
+    let mut seen: HashSet<(TagCategory, String)> = HashSet::new();
     for (order, line) in lines.enumerate() {
         let fields = csv_fields(&line);
-        let field = |i: usize| fields.get(i).map(|f| f.trim()).unwrap_or("");
+        let field = |i: usize| fields.get(i).map_or("", |f| f.trim());
         if canonical_col.is_some_and(|i| {
             !matches!(field(i).to_lowercase().as_str(), "true" | "t" | "1" | "yes")
         }) {
@@ -249,37 +245,21 @@ pub fn parse_tag_import(reader: impl BufRead) -> Vec<Tag> {
         if name.is_empty() || name.len() > 200 {
             continue;
         }
-        let code = category as u8;
-        if !seen.insert((code, name.to_lowercase())) {
+        if !seen.insert((category, name.to_lowercase())) {
             continue;
         }
         let count = count_col
             .and_then(|i| field(i).parse::<u64>().ok())
             .unwrap_or(0);
-        heap.push(Reverse((count, Reverse(order), name.to_owned(), code)));
+        heap.push(Reverse((count, Reverse(order), name.to_owned(), category)));
         if heap.len() > MAX_CACHED_TAGS {
             heap.pop();
         }
     }
-    let mut kept: Vec<(u64, usize, String, u8)> = heap
+    // Ascending order of the reversed rows: the most used first, then in file order.
+    heap.into_sorted_vec()
         .into_iter()
-        .map(|Reverse((count, Reverse(order), name, code))| (count, order, name, code))
-        .collect();
-    kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    kept.into_iter()
-        .filter_map(|(_, _, name, code)| {
-            let category = [
-                TagCategory::Rating,
-                TagCategory::Warning,
-                TagCategory::Fandom,
-                TagCategory::Relationship,
-                TagCategory::Character,
-                TagCategory::Freeform,
-            ]
-            .into_iter()
-            .find(|c| *c as u8 == code)?;
-            Some(Tag::new(name, category))
-        })
+        .map(|Reverse((_, _, name, category))| Tag::new(name, category))
         .collect()
 }
 
@@ -291,13 +271,10 @@ fn parse_lines(lines: impl Iterator<Item = String>) -> Vec<Tag> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (category, name) = match line.split_once(':') {
-            Some((prefix, rest)) => match category_named(prefix) {
-                Some(category) => (category, rest.trim()),
-                None => (TagCategory::Freeform, line),
-            },
-            None => (TagCategory::Freeform, line),
-        };
+        let (category, name) = line
+            .split_once(':')
+            .and_then(|(prefix, rest)| Some((category_named(prefix)?, rest.trim())))
+            .unwrap_or((TagCategory::Freeform, line));
         if name.is_empty() || name.len() > 200 || !seen.insert((category, name.to_lowercase())) {
             continue;
         }

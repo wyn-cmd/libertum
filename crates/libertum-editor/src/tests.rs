@@ -947,7 +947,7 @@ fn size_and_colour_patches_resolve_against_the_paragraph_style() {
 
 // ---------------------------------------------------------------- paragraph formatting
 
-/// Three body paragraphs; a selection from the middle of the first into the second.
+/// Three body paragraphs. A selection from the middle of the first into the second.
 fn three_paragraphs() -> Editor {
     let mut ed = Editor::new(Document::from_paragraphs(vec![
         Paragraph::new(BlockId(1), "First paragraph."),
@@ -1056,6 +1056,30 @@ fn applying_a_heading_style_adds_it_to_the_table_of_contents_and_undo_removes_it
     assert_eq!(toc(&ed).len(), entries + 1);
     ed.undo().expect("undo");
     assert_eq!(toc(&ed).len(), entries);
+}
+
+/// One heading more leaves the entries that did not change as they are, in order, also when a
+/// table stands between them.
+#[test]
+fn a_new_heading_adds_only_its_own_contents_entry() {
+    let mut ed = book();
+    let ids = |ed: &Editor| -> Vec<BlockId> {
+        let entries = ed.document().paragraphs();
+        let entries = entries.filter(|p| p.props.toc_target.is_some());
+        entries.map(|p| p.id).collect()
+    };
+    let before = ids(&ed);
+    assert!(before.len() > 1);
+    ed.set_caret(DocPosition::new(before[0], 0), false);
+    ed.insert_table(1, 1, 200.0).expect("table");
+    let end = ed.document().last_id().expect("end");
+    let offset = ed.document().paragraph(end).expect("end").len();
+    ed.set_caret(DocPosition::new(end, offset), false);
+    ed.insert_text("\nThe last chapter").expect("text");
+    ed.set_paragraph_style(StyleId::HEADING_1).expect("style");
+    let after = ids(&ed);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after[..before.len()], before[..], "kept, and in order");
 }
 
 #[test]
@@ -1921,11 +1945,6 @@ fn a_cross_reference_shows_the_bookmark_text_or_page_and_refreshes() {
             .expect("no-op")
             .is_empty()
     );
-    // Removing a reference keeps its text.
-    let (block, index, _) = ed.cross_refs()[0].clone();
-    ed.remove_cross_ref(block, index).expect("remove");
-    assert_eq!(ed.cross_refs().len(), 1);
-    assert!(text_at(&ed, 1).starts_with("See Chapter One"));
 }
 
 #[test]
@@ -2719,7 +2738,6 @@ fn the_toc_lists_every_heading_level_and_updates_with_the_document() {
             },
         )
         .expect("heading");
-        b.record(&mut History::default(), EditKind::Other, Instant::now());
     }
     let mut ed = Editor::new(doc);
     ed.set_caret(pos(&ed, 1, 0), false);
@@ -2777,8 +2795,7 @@ fn the_toc_lists_every_heading_level_and_updates_with_the_document() {
     )
     .expect("level");
     b.toc = true;
-    ed.commit(&mut b, EditKind::Other, Instant::now())
-        .expect("sync");
+    ed.commit(b).expect("sync");
     let promoted = ed
         .document()
         .paragraphs()
@@ -3633,4 +3650,87 @@ fn rows_columns_merging_and_table_styles_leave_a_box_as_it_is() {
     // The box can still be removed as a whole.
     ed.delete_table().unwrap();
     assert_eq!(body_shape(&ed), ["P:one", "P:"]);
+}
+
+/// The remembered formatting summaries follow every edit, undo, selection and pending toggle.
+#[test]
+fn formatting_summaries_are_never_out_of_date() {
+    let mut e = Editor::new(Document::from_paragraphs(
+        (1..=5)
+            .map(|i| Paragraph::new(BlockId(i), "some words here"))
+            .collect(),
+    ));
+    let check = |e: &Editor, bold: Option<bool>, what: &str| {
+        assert_eq!(e.char_summary().is_bold(), bold, "{what}");
+        assert_eq!(e.char_summary(), e.work_out_char_summary(), "{what}");
+        assert_eq!(e.para_summary(), e.work_out_para_summary(), "{what}");
+    };
+    check(&e, Some(false), "opened");
+    e.toggle_bold().unwrap();
+    check(&e, Some(true), "bold chosen for the next text");
+    e.select_all();
+    check(&e, Some(false), "select all");
+    e.toggle_bold().unwrap();
+    check(&e, Some(true), "bold");
+    e.undo().unwrap();
+    check(&e, Some(false), "undo");
+    e.redo().unwrap();
+    check(&e, Some(true), "redo");
+    e.set_caret(DocPosition::new(BlockId(2), 0), false);
+    e.set_caret(DocPosition::new(BlockId(3), 4), true);
+    e.toggle_bold().unwrap();
+    e.select_all();
+    check(&e, None, "mixed");
+}
+
+/// Positions among the document's blocks are not positions among its paragraphs once a table
+/// comes first: each of its cells holds a paragraph.
+#[test]
+fn what_is_inserted_below_a_table_goes_where_the_caret_is() {
+    let below_a_table = || {
+        let mut ed = editor(&["One", "Two", "Three"]);
+        ed.set_caret(pos(&ed, 0, 0), false);
+        ed.insert_table(2, 2, 300.0).unwrap();
+        let two = ed.document().body().id_at(2).unwrap();
+        ed.set_caret(DocPosition::new(two, 0), false);
+        (ed, two)
+    };
+    let blocks = |ed: &Editor| -> Vec<String> {
+        let shown = |b: &Block| match b.as_paragraph() {
+            Some(p) if !p.images().is_empty() => "[picture]".to_owned(),
+            Some(p) => p.text().to_owned(),
+            None => "[table]".to_owned(),
+        };
+        ed.document().body().iter().map(shown).collect()
+    };
+    let (mut ed, _) = below_a_table();
+    ed.insert_table_of_contents().unwrap();
+    assert_eq!(
+        blocks(&ed),
+        ["One", "[table]", "Contents", "", "Two", "Three"]
+    );
+
+    let (mut ed, two) = below_a_table();
+    ed.insert_qr(png(10, 10), 144.0, "x").unwrap();
+    assert_eq!(blocks(&ed), ["One", "[table]", "[picture]", "Two", "Three"]);
+    ed.undo().unwrap();
+    ed.set_caret(DocPosition::new(two, 1), false);
+    ed.insert_qr(png(10, 10), 144.0, "x").unwrap();
+    assert_eq!(
+        blocks(&ed),
+        ["One", "[table]", "T", "[picture]", "wo", "Three"]
+    );
+
+    let (mut ed, two) = below_a_table();
+    ed.replace_paragraphs(&[two], None, None, &["Deux".into()])
+        .unwrap();
+    assert_eq!(blocks(&ed), ["One", "[table]", "Deux", "Three"]);
+
+    // In a cell, the picture goes into the cell.
+    let (mut ed, _) = below_a_table();
+    let cell = ed.document().paragraph_at(2).unwrap().id;
+    ed.set_caret(DocPosition::new(cell, 0), false);
+    ed.insert_qr(png(10, 10), 144.0, "x").unwrap();
+    assert_eq!(blocks(&ed), ["One", "[table]", "Two", "Three"]);
+    assert_eq!(ed.document().paragraph(cell).unwrap().images().len(), 1);
 }

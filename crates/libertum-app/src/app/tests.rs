@@ -3,6 +3,7 @@
 use super::*;
 use crate::motion::{FLING_MIN_SPEED, SCROLL_GLIDE_RATE};
 use iced::keyboard;
+use std::path::Path;
 
 /// Test settings: centimetres, so paper, margins and stepper grids do not depend on the
 /// machine's locale (a US-locale CI runner would otherwise build Letter documents and
@@ -370,43 +371,23 @@ fn keyboard_is_ignored_until_the_canvas_is_clicked() {
 }
 
 #[test]
-fn caret_blinks_after_activity_then_stays_solid() {
+fn typing_restarts_the_caret_blink() {
     let mut app = app();
     app.canvas_focused = true;
+    let before = app.caret_activity;
     let _ = app.update(key_press(
         keyboard::Key::Character("a".into()),
         Some("a"),
         keyboard::Modifiers::default(),
     ));
-    let t0 = app.caret_activity;
-    assert!(app.caret_on && app.blinking(t0));
-    let _ = app.update(Message::BlinkTick(t0 + BLINK_INTERVAL));
-    assert!(!app.caret_on, "off half of the blink");
-    let _ = app.update(Message::BlinkTick(t0 + BLINK_INTERVAL * 2));
-    assert!(app.caret_on, "on again");
-    let _ = app.update(Message::BlinkTick(t0 + BLINK_INTERVAL * 3));
-    assert!(!app.caret_on);
-    // After the timeout the caret is solid and the timer is not subscribed.
-    let late = t0 + BLINK_TIMEOUT + BLINK_INTERVAL;
-    let _ = app.update(Message::BlinkTick(late));
-    assert!(app.caret_on);
-    assert!(!app.blinking(late));
-    // The next keystroke restarts it.
-    let _ = app.update(key_press(
-        keyboard::Key::Character("b".into()),
-        Some("b"),
-        keyboard::Modifiers::default(),
-    ));
-    assert!(app.blinking(app.caret_activity));
+    assert!(app.blinking_since().is_some_and(|since| since > before));
 }
 
 #[test]
-fn no_blink_timer_without_document_focus() {
+fn the_caret_is_solid_without_document_focus() {
     let mut app = app();
     app.canvas_focused = false;
-    assert!(!app.blinking(Instant::now()));
-    let home = home();
-    assert!(!home.blinking(Instant::now()));
+    assert_eq!(app.blinking_since(), None);
 }
 
 #[test]
@@ -1389,6 +1370,7 @@ fn notes_pane_edits_every_note() {
     let _ = app.update(Message::Insert(InsertAction::Footnote));
     let _ = app.update(Message::ToggleInspector(Inspector::Notes));
     assert!(app.state.sidebar_visible);
+    let _ = app.update(Message::NotesTab(NotesTab::Footnotes));
     assert_eq!(app.notes.len(), 2);
     let block = app.notes[1].block;
     let _ = app.update(Message::NoteText(block, 1, "Second note".into()));
@@ -1432,7 +1414,8 @@ fn title_shows_the_file_and_edit_state() {
     assert_eq!(app.title(), "Untitled.odt - Edited");
     let _ = app.update(Message::Saved {
         path: PathBuf::from("Book.docx"),
-        result: Ok(()),
+        written: Box::new(app.written()),
+        result: Ok(None),
     });
     assert_eq!(app.title(), "Book.docx - Saved");
 }
@@ -1689,7 +1672,8 @@ fn a_successful_save_clears_the_edited_state() {
     let path = PathBuf::from("Book.docx");
     let _ = app.update(Message::Saved {
         path: path.clone(),
-        result: Ok(()),
+        written: Box::new(app.written()),
+        result: Ok(None),
     });
     assert!(!app.dirty);
     assert_eq!(app.file.as_deref(), Some(path.as_path()));
@@ -3160,6 +3144,7 @@ fn a_failed_save_shows_an_error_prompt() {
     app.dirty = true;
     let _ = app.update(Message::Saved {
         path: PathBuf::from("x.docx"),
+        written: Box::new(app.written()),
         result: Err("disk full".into()),
     });
     assert!(matches!(app.modal, Some(Modal::Error(_))));
@@ -3189,6 +3174,7 @@ fn a_file_changed_on_disk_asks_before_it_is_overwritten() {
     // Untouched: the save goes ahead without a prompt.
     let _ = app.write_document(path.clone());
     assert!(app.modal.is_none(), "no change, no prompt");
+    app.saving = None;
     // Another device saves a different version.
     std::fs::write(&path, b"somebody else's version").expect("write");
     let _ = app.write_document(path.clone());
@@ -3475,11 +3461,11 @@ fn the_spell_timer_sleeps_until_a_check_is_due_and_ticks_once() {
 }
 
 #[test]
-fn an_unfocused_window_stops_the_blink_and_idle_autosave_timers() {
+fn an_unfocused_window_stops_the_blink_and_the_idle_autosave_timer() {
     let mut app = app();
     app.canvas_focused = true;
-    app.caret_activity = Instant::now();
-    assert!(app.blinking(Instant::now()));
+    let before = app.caret_activity;
+    assert_eq!(app.blinking_since(), Some(before));
     assert!(
         app.autosave_interval().is_none(),
         "no autosave tick while the document is clean"
@@ -3487,7 +3473,7 @@ fn an_unfocused_window_stops_the_blink_and_idle_autosave_timers() {
     app.dirty = true;
     assert!(app.autosave_interval().is_some());
     let _ = app.update(Message::WindowFocus(false));
-    assert!(!app.blinking(Instant::now()), "no blink while unfocused");
+    assert_eq!(app.blinking_since(), None, "no blink while unfocused");
     // Unsaved work keeps its autosave timer even when unfocused, until snapshotted.
     app.dirty = true;
     app.autosave_pending = None;
@@ -3499,8 +3485,10 @@ fn an_unfocused_window_stops_the_blink_and_idle_autosave_timers() {
         "no autosave tick while unfocused and clean"
     );
     let _ = app.update(Message::WindowFocus(true));
-    assert!(app.blinking(Instant::now()), "blinks again on return");
-    assert!(app.caret_on);
+    assert!(
+        app.blinking_since().is_some_and(|since| since > before),
+        "blinks again on return"
+    );
     assert!(
         app.autosave_interval().is_none(),
         "still no autosave tick after returning to a clean document"
@@ -6329,13 +6317,15 @@ fn saving_into_rtf_remembers_the_language_and_into_docx_does_not_need_to() {
     let rtf = language_temp("saved-as.rtf");
     let _ = app.update(Message::Saved {
         path: rtf.clone(),
-        result: Ok(()),
+        written: Box::new(app.written()),
+        result: Ok(None),
     });
     assert_eq!(app.settings.language_for(&rtf), Some(DocLanguage::American));
     let docx = language_temp("saved-as.docx");
     let _ = app.update(Message::Saved {
         path: docx.clone(),
-        result: Ok(()),
+        written: Box::new(app.written()),
+        result: Ok(None),
     });
     assert_eq!(
         app.settings.language_for(&docx),
@@ -7593,6 +7583,36 @@ fn keys_a_text_field_used_never_reach_the_document() {
 }
 
 #[test]
+fn subscriptions_hear_of_key_presses_and_close_requests_but_not_of_releases() {
+    use iced_winit::is_broadcast;
+    let key = keyboard::Key::Character("x".into());
+    let Message::Keyboard(press) = key_press(key.clone(), Some("x"), keyboard::Modifiers::empty())
+    else {
+        unreachable!()
+    };
+    let release = keyboard::Event::KeyReleased {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+    };
+    let modifiers = keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL);
+    assert!(is_broadcast(&Event::Keyboard(press)));
+    assert!(!is_broadcast(&Event::Keyboard(release)));
+    assert!(!is_broadcast(&Event::Keyboard(modifiers)));
+
+    let close = Event::Window(window::Event::CloseRequested);
+    assert!(is_broadcast(&close));
+    assert!(matches!(
+        key_event(close, event::Status::Ignored, window::Id::unique()),
+        Some(Message::CloseRequested)
+    ));
+}
+
+#[test]
 fn a_crashed_window_is_offered_over_a_document_opened_from_explorer() {
     let dir = std::env::temp_dir().join(format!("libertum-recover-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -8511,6 +8531,42 @@ fn focus_mode_redraws_the_pages_and_ends_with_the_document() {
     assert!(!crate::docview::lite());
 }
 
+/// Nothing but the clear fills the area behind the pages, so its colour has to follow the view.
+#[test]
+fn the_window_is_cleared_to_the_colour_behind_the_pages() {
+    let _lock = crate::docview::lock_previews_for_test();
+    let clear = |app: &App| {
+        let colour = app.style(&app.theme()).background_color;
+        assert_eq!(colour.a, 1.0, "partial redraws need an opaque background");
+        colour
+    };
+    let mut app = app();
+    for (preference, tokens) in [
+        (ThemePreference::Light, Tokens::LIGHT),
+        (ThemePreference::Dark, Tokens::DARK),
+    ] {
+        app.theme_preference = preference;
+        assert_eq!(clear(&app), tokens.canvas);
+    }
+    let mut start = home();
+    start.theme_preference = ThemePreference::Dark;
+    assert_eq!(clear(&start), Tokens::DARK.canvas);
+
+    // Focus mode reads on the paper itself, as the page theme and the document colour it.
+    let _ = app.update(Message::View(ViewAction::Focus));
+    assert_eq!(clear(&app), iced::Color::WHITE);
+    app.settings.page_theme = PageTheme::Sepia;
+    assert_eq!(clear(&app), iced::Color::from_rgb8(0xF4, 0xEC, 0xD8));
+    app.settings.page_theme = PageTheme::Document;
+    let _ = app.update(Message::Document(DocumentMsg::PageColour(Some([
+        200, 220, 240, 255,
+    ]))));
+    assert_eq!(clear(&app), iced::Color::from_rgb8(200, 220, 240));
+
+    let _ = app.update(Message::View(ViewAction::Focus));
+    assert_eq!(clear(&app), Tokens::DARK.canvas);
+}
+
 #[test]
 fn auto_is_held_to_60_on_battery_only_and_fixed_caps_never_are() {
     let mut app = app();
@@ -8529,6 +8585,64 @@ fn auto_is_held_to_60_on_battery_only_and_fixed_caps_never_are() {
         Some(120),
         "a fixed choice is respected"
     );
+}
+
+#[test]
+fn a_message_alone_does_not_have_the_interface_built() {
+    use iced_winit::needs_interfaces;
+    use iced_winit::runtime::{Action, window::Action as Window};
+    assert!(!needs_interfaces(&Action::Output(())));
+    assert!(!needs_interfaces(&Action::<()>::Window(Window::RedrawAll)));
+    // These look at the interface or change it, and would silently do nothing without one.
+    let focus = iced::advanced::widget::operation::focusable::focus_next::<()>();
+    for action in [
+        Action::<()>::widget(focus),
+        Action::Window(Window::RelayoutAll),
+        Action::Window(Window::Close(window::Id::unique())),
+        Action::Reload,
+    ] {
+        assert!(needs_interfaces(&action), "{action:?}");
+    }
+}
+
+#[test]
+fn finished_strips_ask_for_a_frame_and_send_no_message() {
+    use iced::futures::{StreamExt, channel::mpsc, executor::block_on};
+    use iced_winit::runtime::{Action, task::into_stream, window::Action as Window};
+    let (doc, _worker) = DocView::open(libertum_layout::spike::generate_model_document(1, 1));
+    let run = || {
+        let (tx, events) = mpsc::unbounded();
+        let pages = DocEvent::Pagination {
+            pages: 1,
+            complete: true,
+        };
+        for event in [DocEvent::PageReady, pages] {
+            tx.unbounded_send(event).expect("listening");
+        }
+        drop(tx);
+        let stream = into_stream(doc_events(Some(&doc), events)).expect("a stream");
+        block_on(stream.collect::<Vec<_>>())
+    };
+    let is_pagination = |action: &Action<Message>| {
+        matches!(
+            action,
+            Action::Output(Message::Doc(DocEvent::Pagination { .. }))
+        )
+    };
+
+    doc.source.request(&[0], 1.0);
+    let started = Instant::now();
+    while doc.source.frame_started() == 0 && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let actions = run();
+    assert!(matches!(actions[0], Action::Window(Window::RedrawAll)));
+    assert!(is_pagination(&actions[1]) && actions.len() == 2);
+
+    // A frame that already showed them needs no other.
+    doc.source.frame_drawn(u64::MAX);
+    let actions = run();
+    assert!(is_pagination(&actions[0]) && actions.len() == 1);
 }
 
 #[test]
@@ -8774,4 +8888,127 @@ fn a_dotted_line_follows_its_word_and_stays_with_its_document() {
     app.go_home();
     let _ = app.update(Message::CreateDocument(TemplateId::Blank));
     assert!(app.correction_rects().is_empty());
+}
+
+/// Writing a long document takes a while, and the writer may type on or open another meanwhile.
+#[test]
+fn what_is_typed_while_a_save_runs_is_not_taken_for_saved() {
+    let mut app = app();
+    app.canvas_focused = true;
+    let type_x = |app: &mut App| {
+        let key = keyboard::Key::Character("x".into());
+        let _ = app.update(key_press(key, Some("x"), keyboard::Modifiers::NONE));
+    };
+    let saved = |written: Written| Message::Saved {
+        path: PathBuf::from("Book.docx"),
+        written: Box::new(written),
+        result: Ok(None),
+    };
+    type_x(&mut app);
+    let written = app.written();
+    type_x(&mut app);
+    app.after_save = Some(Pending::Home);
+    let _ = app.update(saved(written));
+    assert!(app.dirty, "the second letter is in no file yet");
+    assert!(app.doc.is_some());
+    assert!(
+        matches!(app.modal, Some(Modal::Unsaved { .. })),
+        "asks again"
+    );
+    let _ = app.update(saved(app.written()));
+    assert!(!app.dirty);
+
+    let written = app.written();
+    app.go_home();
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    let _ = app.update(saved(written));
+    assert_eq!(app.file, None, "that file holds the other document");
+}
+
+#[test]
+fn a_file_opened_and_saved_again_keeps_its_text_in_every_format() {
+    let document = libertum_model::Document::from_paragraphs(vec![libertum_model::Paragraph::new(
+        libertum_model::BlockId(1),
+        "Kept to the last word.",
+    )]);
+    for extension in ["lbtd", "docx", "odt", "rtf", "md", "html"] {
+        let name = format!("libertum-reopen-{}.{extension}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        FileContext::new(Format::for_path(&path), document.clone())
+            .save_in_place(&path)
+            .expect("first save");
+        let (mut context, opened, _) = FileContext::open(&path).expect("opens");
+        context.set_document(opened);
+        context.save_in_place(&path).expect("second save");
+        let (_, again, _) = FileContext::open(&path).expect("opens again");
+        let text: Vec<_> = again.paragraphs().map(|p| p.text().to_owned()).collect();
+        assert_eq!(text, ["Kept to the last word."], "{extension}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Two saves at once would share a temporary file, and quitting cuts a running save short.
+#[test]
+fn saves_run_one_at_a_time_and_quitting_waits_for_them() {
+    let path = PathBuf::from("/nonexistent/Book.docx");
+    let done = |path: &Path, written: Written| Message::Saved {
+        path: path.to_owned(),
+        written: Box::new(written),
+        result: Ok(None),
+    };
+    let mut app = app();
+    app.file = Some(PathBuf::from("/nonexistent/Old.docx"));
+    app.dirty = true;
+    let _ = app.write_document(PathBuf::from("/nonexistent/Old.docx"));
+    let first = app.written();
+    assert!(app.saving.is_some());
+    // Save As while the old file is still being written: it waits, and has the last word.
+    let _ = app.write_document(path.clone());
+    assert!(app.save_next.is_some());
+    let _ = app.update(done(Path::new("/nonexistent/Old.docx"), first));
+    assert!(app.saving.is_some() && app.save_next.is_none());
+    let _ = app.update(done(&path, app.written()));
+    assert_eq!(app.file, Some(path.clone()));
+    assert!(app.saving.is_none() && !app.dirty);
+
+    // Closing an unchanged document waits for its copy to be written; asking twice does not.
+    let _ = app.write_document(path.clone());
+    let _ = app.update(Message::CloseRequested);
+    assert!(app.exit_after_save.is_some() && app.modal.is_none());
+    assert!(!app.quits_after_save(), "a second request quits at once");
+    let _ = app.update(done(&path, app.written()));
+    assert!(app.exit_after_save.is_none());
+
+    // A question asked while the save ran is answered by it; other windows stay open.
+    app.dirty = true;
+    let _ = app.write_document(path.clone());
+    app.modal = Some(Modal::Unsaved {
+        pending: Pending::Home,
+    });
+    let _ = app.update(done(&path, app.written()));
+    assert!(app.modal.is_none() && app.doc.is_none(), "went home");
+    let _ = app.update(Message::CreateDocument(TemplateId::Blank));
+    let _ = app.write_document(path.clone());
+    app.modal = Some(Modal::Stitch);
+    let _ = app.update(done(&path, app.written()));
+    assert!(matches!(app.modal, Some(Modal::Stitch)));
+}
+
+#[test]
+fn a_save_that_ends_while_the_reader_is_open_still_counts() {
+    let mut app = app();
+    app.dirty = true;
+    let path = PathBuf::from("/nonexistent/Book.docx");
+    let _ = app.write_document(path.clone());
+    let written = app.written();
+    let _ = app.update(Message::OpenBeta);
+    assert!(app.beta.is_some());
+    let _ = app.update(Message::Saved {
+        path: path.clone(),
+        written: Box::new(written),
+        result: Ok(None),
+    });
+    assert!(app.beta.is_some(), "the reader stays open");
+    assert!(!app.dirty && app.saving.is_none());
+    assert_eq!(app.file, Some(path));
 }

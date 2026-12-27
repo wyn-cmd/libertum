@@ -570,7 +570,7 @@ fn rich_document() -> Document {
 
 /// What a reader sees: per paragraph, its text, resolved paragraph formatting, the resolved
 /// formatting of each character, list kind and level, heading level, images, notes and
-/// bookmarks; plus the page and tables.
+/// bookmarks. Plus the page and tables.
 fn snapshot(doc: &Document) -> Vec<String> {
     fn para_lines(doc: &Document, p: &Paragraph, out: &mut Vec<String>) {
         let r = doc.styles.resolve_props(&p.props);

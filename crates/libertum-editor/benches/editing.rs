@@ -2,7 +2,7 @@
 //! deterministic 1,000-page model document (`spike::generate_model_document(1000, 42)`).
 //!
 //! - `editing/type_char_mid_1000_pages`: one `Editor::insert_text` of a single character in
-//!   the middle of a paragraph near the middle of the document. Only the insert is timed;
+//!   the middle of a paragraph near the middle of the document. Only the insert is timed,
 //!   it is undone outside the timed region so every iteration starts from the same state.
 //! - `editing/type_1000_then_undo_1000`: 1,000 single-character inserts, each recorded as its
 //!   own undo step (the clock passed to `insert_text_at` advances past the typing pause), then

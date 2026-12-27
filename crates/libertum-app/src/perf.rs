@@ -23,7 +23,7 @@ const SLOW_FRAME_MS: f64 = 33.0;
 struct Ev {
     /// When it ended.
     at: Instant,
-    /// `update`, `view` and `draw` run on the UI thread; `raster` runs on the render worker;
+    /// `update`, `view` and `draw` run on the UI thread. `raster` runs on the render worker,
     /// `stall` is the watchdog thread noticing that the whole process was not scheduled.
     kind: &'static str,
     ms: f64,

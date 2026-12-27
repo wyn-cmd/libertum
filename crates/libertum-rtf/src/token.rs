@@ -6,7 +6,7 @@
 //! holding the document twice.
 //!
 //! Control-word names are ASCII letters by definition, so they are borrowed as `&str` without
-//! allocation. Parameters are signed 32-bit values; an overflowing or malformed parameter is a
+//! allocation. Parameters are signed 32-bit values. An overflowing or malformed parameter is a
 //! typed error rather than a panic or a silently truncated number.
 
 use crate::RtfError;
@@ -29,6 +29,7 @@ pub(crate) enum Token<'a> {
 }
 
 /// A cursor over an RTF byte stream.
+#[derive(Default)]
 pub(crate) struct Tokenizer<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -36,11 +37,12 @@ pub(crate) struct Tokenizer<'a> {
 
 impl<'a> Tokenizer<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let mut pos = 0usize;
         // A UTF-8 BOM in front of an RTF stream is not meaningful, but some writers add one.
-        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            pos = 3;
-        }
+        let pos = if bytes.starts_with(b"\xEF\xBB\xBF") {
+            3
+        } else {
+            0
+        };
         Self { bytes, pos }
     }
 
@@ -62,8 +64,7 @@ impl<'a> Tokenizer<'a> {
         // Callers record the cursor before asking for the next token, so `start` may point at
         // CR/LF (which the tokeniser skips) rather than at the brace itself.
         let mut start = start.min(self.bytes.len());
-        while start < self.bytes.len() && matches!(self.bytes[start], b' ' | b'\t' | b'\r' | b'\n')
-        {
+        while let Some(b' ' | b'\t' | b'\r' | b'\n') = self.bytes.get(start) {
             start += 1;
         }
         let end = self.raw_group_end(start)?;
@@ -72,7 +73,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// The end offset (one past the closing `}`) of the group beginning at `start`.
-    pub(crate) fn raw_group_end(&self, start: usize) -> Result<usize, RtfError> {
+    fn raw_group_end(&self, start: usize) -> Result<usize, RtfError> {
         if self.bytes.get(start) != Some(&b'{') {
             return Err(RtfError::parse(start, "expected a group"));
         }
@@ -119,34 +120,27 @@ impl<'a> Tokenizer<'a> {
     }
 
     pub(crate) fn next_token(&mut self) -> Result<Option<Token<'a>>, RtfError> {
-        loop {
-            if self.pos >= self.bytes.len() {
-                return Ok(None);
-            }
-            match self.bytes[self.pos] {
-                b'\r' | b'\n' => {
-                    self.pos += 1;
-                }
-                b'{' => {
-                    self.pos += 1;
-                    return Ok(Some(Token::GroupStart));
-                }
-                b'}' => {
-                    self.pos += 1;
-                    return Ok(Some(Token::GroupEnd));
-                }
-                b'\\' => return self.read_escape().map(Some),
-                _ => {
-                    let start = self.pos;
-                    while self.pos < self.bytes.len()
-                        && !matches!(self.bytes[self.pos], b'\\' | b'{' | b'}' | b'\r' | b'\n')
-                    {
-                        self.pos += 1;
-                    }
-                    return Ok(Some(Token::Text(&self.bytes[start..self.pos])));
-                }
-            }
+        while let Some(b'\r' | b'\n') = self.bytes.get(self.pos) {
+            self.pos += 1;
         }
+        let start = self.pos;
+        let token = match self.bytes.get(start) {
+            None => return Ok(None),
+            Some(b'\\') => return self.read_escape().map(Some),
+            Some(b'{') => Token::GroupStart,
+            Some(b'}') => Token::GroupEnd,
+            Some(_) => {
+                let text = &self.bytes[start..];
+                let len = text
+                    .iter()
+                    .position(|byte| matches!(byte, b'\\' | b'{' | b'}' | b'\r' | b'\n'))
+                    .unwrap_or(text.len());
+                self.pos += len;
+                return Ok(Some(Token::Text(&text[..len])));
+            }
+        };
+        self.pos += 1;
+        Ok(Some(token))
     }
 
     fn read_escape(&mut self) -> Result<Token<'a>, RtfError> {
@@ -171,18 +165,10 @@ impl<'a> Tokenizer<'a> {
         }
         self.pos += 1;
         if first == b'\'' {
-            let hi = self
-                .bytes
-                .get(self.pos)
-                .copied()
-                .and_then(hex_value)
-                .ok_or_else(|| RtfError::parse(self.pos, "\\' needs two hex digits"))?;
-            let lo = self
-                .bytes
-                .get(self.pos + 1)
-                .copied()
-                .and_then(hex_value)
-                .ok_or_else(|| RtfError::parse(self.pos, "\\' needs two hex digits"))?;
+            let digit = |at: usize| self.bytes.get(at).copied().and_then(hex_value);
+            let (Some(hi), Some(lo)) = (digit(self.pos), digit(self.pos + 1)) else {
+                return Err(RtfError::parse(self.pos, "\\' needs two hex digits"));
+            };
             self.pos += 2;
             return Ok(Token::HexByte((hi << 4) | lo));
         }
@@ -193,42 +179,20 @@ impl<'a> Tokenizer<'a> {
     /// a digit is not a parameter (it belongs to the following text).
     fn read_parameter(&mut self) -> Result<Option<i32>, RtfError> {
         let start = self.pos;
-        let mut negative = false;
-        if self.bytes.get(self.pos) == Some(&b'-') {
-            if !self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit) {
-                return Ok(None);
-            }
-            negative = true;
-            self.pos += 1;
-        }
-        let digits_start = self.pos;
-        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-            self.pos += 1;
-        }
-        if self.pos == digits_start {
-            self.pos = start;
+        let sign = usize::from(self.bytes.get(start) == Some(&b'-'));
+        let digits = self.bytes[start + sign..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 {
             return Ok(None);
         }
-        let mut value: i64 = 0;
-        for &digit in &self.bytes[digits_start..self.pos] {
-            value = value * 10 + i64::from(digit - b'0');
-            if value > i64::from(i32::MAX) + 1 {
-                return Err(RtfError::parse(
-                    start,
-                    "control-word parameter is too large",
-                ));
-            }
-        }
-        if negative {
-            value = -value;
-        }
-        if value < i64::from(i32::MIN) || value > i64::from(i32::MAX) {
-            return Err(RtfError::parse(
-                start,
-                "control-word parameter is too large",
-            ));
-        }
-        Ok(Some(value as i32))
+        self.pos = start + sign + digits;
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()
+            .and_then(|number| number.parse().ok())
+            .map(Some)
+            .ok_or_else(|| RtfError::parse(start, "control-word parameter is too large"))
     }
 }
 
@@ -258,13 +222,9 @@ fn binary_payload_end(bytes: &[u8], at: usize) -> Option<usize> {
     Some(pos.saturating_add(len).min(bytes.len()))
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+/// The value of a hex digit in either case.
+pub(crate) fn hex_value(byte: u8) -> Option<u8> {
+    char::from(byte).to_digit(16).map(|digit| digit as u8)
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ pub enum Shortcut {
     Superscript,
     Subscript,
     /// Ctrl+L, E, R, J (Windows and Linux, as Word) or Cmd+{, |, } (macOS, as Pages and
-    /// TextEdit; macOS has no standard justify binding): paragraph alignment.
+    /// TextEdit, macOS has no standard justify binding): paragraph alignment.
     AlignLeft,
     AlignCentre,
     AlignRight,
@@ -39,7 +39,7 @@ pub enum Shortcut {
     Settings,
     /// Cmd/Ctrl+W: back to the home screen (closing the document).
     CloseDocument,
-    /// Cmd/Ctrl+Alt+1 to 4: Heading 1 to 4 on the selected paragraphs; Cmd/Ctrl+Alt+0: body text.
+    /// Cmd/Ctrl+Alt+1 to 4: Heading 1 to 4 on the selected paragraphs. Cmd/Ctrl+Alt+0: body text.
     Heading(u8),
     /// Cmd/Ctrl+N: the home screen, to pick a template for a new document.
     NewDocument,

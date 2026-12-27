@@ -6,6 +6,7 @@
 //! silently dropping it on the next save.
 
 mod headers;
+mod names;
 mod package;
 mod read;
 mod toc;
@@ -13,9 +14,10 @@ mod watermark;
 mod write;
 mod xml;
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use libertum_model::Document;
+use libertum_model::{BlockId, Document};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DocxError {
@@ -33,13 +35,11 @@ pub enum DocxError {
     Io(#[from] std::io::Error),
 }
 
-/// Section-level XML Libertum does not model (header/footer references, page-number format,
-/// grid) kept as element name plus attributes, and written back unchanged.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SectionExtras {
-    pub elements: Vec<(String, Vec<(String, String)>)>,
-}
+/// Section-level elements Libertum does not model (header/footer references, page-number format,
+/// grid), whose names and attributes are written back unchanged.
+pub(crate) type SectionExtras = Vec<xml::XmlNode>;
 
+/// The [`SectionExtras`] of each section.
 pub(crate) type Extras = Vec<SectionExtras>;
 
 /// A DOCX document together with the package it was read from.
@@ -50,27 +50,19 @@ pub struct Docx {
     origin: Option<package::Package>,
     warnings: Vec<String>,
     /// The page each table-of-contents entry's heading is on, by the heading's block id, for
-    /// the page numbers written beside the entries. The layout knows them; the model does not.
-    toc_pages: std::collections::HashMap<libertum_model::BlockId, u32>,
+    /// the page numbers written beside the entries. The layout knows them. The model does not.
+    toc_pages: HashMap<BlockId, u32>,
 }
 
 impl Docx {
     /// Reads a package from memory.
     pub fn parse(bytes: &[u8]) -> Result<Self, DocxError> {
-        let parsed = read::read(bytes)?;
-        Ok(Self {
-            document: parsed.document,
-            extras: parsed.extras,
-            origin: Some(parsed.package),
-            warnings: parsed.warnings,
-            toc_pages: Default::default(),
-        })
+        read::read(bytes)
     }
 
     /// Reads a file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DocxError> {
-        let bytes = std::fs::read(path)?;
-        Self::parse(&bytes)
+        Self::parse(&std::fs::read(path)?)
     }
 
     /// Wraps a document for export. The first save writes a complete minimal package.
@@ -80,7 +72,7 @@ impl Docx {
             extras: Vec::new(),
             origin: None,
             warnings: Vec::new(),
-            toc_pages: Default::default(),
+            toc_pages: HashMap::new(),
         }
     }
 
@@ -88,10 +80,7 @@ impl Docx {
     /// (keyed by the heading's block id), so the entries are saved with their page numbers
     /// and Word shows them before the field is next updated. Without them the entries are
     /// still saved, links and all, but with no page numbers until Word updates the field.
-    pub fn set_toc_pages(
-        &mut self,
-        pages: std::collections::HashMap<libertum_model::BlockId, u32>,
-    ) {
+    pub fn set_toc_pages(&mut self, pages: HashMap<BlockId, u32>) {
         self.toc_pages = pages;
     }
 
@@ -121,8 +110,8 @@ impl Docx {
             &self.extras,
             self.origin.as_ref(),
             &self.toc_pages,
-        )?;
-        package.write()
+        );
+        Ok(package.write(None)?)
     }
 
     /// Writes the document to a file.

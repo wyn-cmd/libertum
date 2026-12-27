@@ -90,7 +90,7 @@ pub fn export(document: &Document, archival: bool, title: &str) -> Result<Vec<u8
 
 /// The viewer's bookmark panel: one entry per heading (not the generated contents title or
 /// its entries), in reading order, each pointing at the page the heading starts on. The
-/// contents entries themselves are not links; the bookmarks are the way to jump.
+/// contents entries themselves are not links. The bookmarks are the way to jump.
 fn add_outline(pdf: &mut PdfDocument, document: &Document, layout: &LayoutState) {
     let paragraphs: Vec<_> = document.paragraphs().collect();
     for (index, paragraph) in paragraphs.iter().enumerate() {
@@ -734,7 +734,7 @@ impl Exporter<'_> {
     }
 
     /// Draws a run's glyphs as filled vector shapes, for a font the PDF cannot embed as text.
-    /// The page looks the same; the text of such a run cannot be selected or searched.
+    /// The page looks the same. The text of such a run cannot be selected or searched.
     fn glyph_shapes(
         &mut self,
         run: &ShapeRun<'_>,

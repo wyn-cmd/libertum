@@ -139,7 +139,7 @@ pub fn upright_number_ranges(text: &str) -> Vec<Range<usize>> {
 }
 
 /// The locale layout hands the font selector for a document language tag, when the tag names
-/// a language written with ideographs; `None` for every other tag (including English).
+/// a language written with ideographs. `None` for every other tag (including English).
 pub fn locale_for_tag(tag: &str) -> Option<&'static str> {
     let lower = tag.to_ascii_lowercase().replace('_', "-");
     let mut parts = lower.split('-');

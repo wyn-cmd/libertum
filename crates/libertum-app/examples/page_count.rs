@@ -3,7 +3,7 @@
 //!
 //! `cargo run --release -p libertum-app --example page_count -- tests/fixtures/odt/rich.odt`
 //!
-//! The count is the only thing written to stdout, so a shell job can read it directly;
+//! The count is the only thing written to stdout, so a shell job can read it directly,
 //! anything that goes wrong is written to stderr with a non-zero exit.
 
 use std::path::{Path, PathBuf};

@@ -9,20 +9,21 @@
 //! tracked changes, fields outside a page number, drawings and frames) makes the import fail
 //! rather than being silently dropped on the next save.
 
-mod package;
 mod read;
 mod style;
 mod write;
-mod xml;
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use libertum_model::Document;
+use libertum_formats_common::package::ZipPackage;
+use libertum_formats_common::xml::XmlError;
+use libertum_model::{BlockId, Document};
 
 /// The ODF media type of a text document, the contents of the `mimetype` entry.
 pub const MIME_TEXT: &str = "application/vnd.oasis.opendocument.text";
 
-/// The ODF version Libertum writes. 1.3 files open in LibreOffice, Word and Pages; there is
+/// The ODF version Libertum writes. 1.3 files open in LibreOffice, Word and Pages. There is
 /// no feature here that needs a newer one.
 pub const ODF_VERSION: &str = "1.3";
 
@@ -44,32 +45,36 @@ pub enum OdtError {
     Io(#[from] std::io::Error),
 }
 
+impl From<XmlError> for OdtError {
+    fn from(error: XmlError) -> Self {
+        match error {
+            XmlError::Xml { part, message } => OdtError::Xml { part, message },
+            XmlError::Content { part, message } => OdtError::Content { part, message },
+        }
+    }
+}
+
 /// An ODT document together with the package it was read from.
 #[derive(Clone)]
 pub struct Odt {
     document: Document,
-    origin: Option<package::Package>,
+    /// Every part of the package, in its original order. Parts the importer does not
+    /// understand stay in it and are written back on save, byte for byte.
+    origin: Option<ZipPackage>,
     warnings: Vec<String>,
     /// The page each table-of-contents heading is on (see [`Odt::set_toc_pages`]).
-    toc_pages: std::collections::HashMap<libertum_model::BlockId, u32>,
+    toc_pages: HashMap<BlockId, u32>,
 }
 
 impl Odt {
     /// Reads a package from memory.
     pub fn parse(bytes: &[u8]) -> Result<Self, OdtError> {
-        let parsed = read::read(bytes)?;
-        Ok(Self {
-            document: parsed.document,
-            origin: Some(parsed.package),
-            warnings: parsed.warnings,
-            toc_pages: Default::default(),
-        })
+        read::read(bytes)
     }
 
     /// Reads a file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, OdtError> {
-        let bytes = std::fs::read(path)?;
-        Self::parse(&bytes)
+        Self::parse(&std::fs::read(path)?)
     }
 
     /// Wraps a document for export. The first save writes a complete minimal package.
@@ -78,7 +83,7 @@ impl Odt {
             document,
             origin: None,
             warnings: Vec::new(),
-            toc_pages: Default::default(),
+            toc_pages: HashMap::new(),
         }
     }
 
@@ -86,10 +91,7 @@ impl Odt {
     /// (keyed by the heading's block id), so the entries are saved with their page numbers
     /// until LibreOffice next updates the index. Without them the entries are saved without
     /// page numbers.
-    pub fn set_toc_pages(
-        &mut self,
-        pages: std::collections::HashMap<libertum_model::BlockId, u32>,
-    ) {
+    pub fn set_toc_pages(&mut self, pages: HashMap<BlockId, u32>) {
         self.toc_pages = pages;
     }
 
@@ -114,8 +116,10 @@ impl Odt {
 
     /// Writes the document as an ODT package.
     pub fn to_bytes(&self) -> Result<Vec<u8>, OdtError> {
-        let package = write::build(&self.document, self.origin.as_ref(), &self.toc_pages)?;
-        package.write_odf()
+        let package = write::build(&self.document, self.origin.as_ref(), &self.toc_pages);
+        // ODF wants the `mimetype` entry first and stored without compression, even for a
+        // package that arrived with it compressed or in the wrong place.
+        Ok(package.write(Some(("mimetype", MIME_TEXT.as_bytes())))?)
     }
 
     /// Writes the document to a file.

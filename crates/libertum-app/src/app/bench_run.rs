@@ -16,7 +16,7 @@ use crate::widgets::controls;
 
 /// Settling time once pagination has finished, before scrolling.
 const SETTLE: Duration = Duration::from_millis(600);
-/// Give up on a document that has not paginated by then; the step counts as a miss.
+/// Give up on a document that has not paginated by then. The step counts as a miss.
 const LAYOUT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long each step scrolls for.
 const SCROLL_TIME: Duration = Duration::from_secs(4);
@@ -94,7 +94,7 @@ impl Run {
 }
 
 /// Whether a message may be handled while a benchmark runs. Only what the run itself needs
-/// and what keeps the window correct; everything else is dropped.
+/// and what keeps the window correct. Everything else is dropped.
 pub(super) fn allows(message: &Message) -> bool {
     matches!(
         message,
@@ -128,7 +128,7 @@ pub(super) fn start_requested() -> bool {
     std::env::var("LIBERTUM_BENCHMARK").is_ok_and(|v| v != "0" && !v.is_empty())
 }
 
-/// `LIBERTUM_BENCHMARK=1` also logs the report and exits when it finishes; `=show` leaves the
+/// `LIBERTUM_BENCHMARK=1` also logs the report and exits when it finishes. `=show` leaves the
 /// results window open instead (for screenshots).
 pub(super) fn auto_exit() -> bool {
     std::env::var("LIBERTUM_BENCHMARK").is_ok_and(|v| v == "1")
@@ -238,7 +238,7 @@ impl App {
             ready_since: None,
         };
         self.refresh_view();
-        Task::run(events, Message::Doc)
+        doc_events(self.doc.as_ref(), events)
     }
 
     /// One window frame of a run.
@@ -420,7 +420,7 @@ impl App {
     }
 
     /// Times a save of the current document and stores the step's figures. Returns true when
-    /// the step missed 60 fps for the first time and should be measured again (`may_retry`);
+    /// the step missed 60 fps for the first time and should be measured again (`may_retry`),
     /// the better of the two attempts is the one kept.
     fn bench_record(
         &mut self,

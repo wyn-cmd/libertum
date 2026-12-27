@@ -107,7 +107,7 @@ pub struct CellDraw {
     pub fill: Option<[u8; 4]>,
     /// The line along the top of the cell is drawn.
     pub top: bool,
-    /// The line at the cell's left edge is drawn (an inner line; never for the first cell).
+    /// The line at the cell's left edge is drawn (an inner line, never for the first cell).
     pub left: bool,
 }
 
@@ -204,7 +204,7 @@ pub struct WatermarkDraw {
     pub centre_x: f32,
     pub centre_y: f32,
     pub angle_deg: f32,
-    /// Straight RGBA; the alpha is how faint the watermark is.
+    /// Straight RGBA. The alpha is how faint the watermark is.
     pub colour: [u8; 4],
 }
 
@@ -222,7 +222,7 @@ pub struct PageItem {
     /// Top and bottom of the area it may ink, page points (padded for overhang).
     pub top: f32,
     pub bottom: f32,
-    /// Hash of what is drawn and where; changes whenever its pixels would.
+    /// Hash of what is drawn and where. Changes whenever its pixels would.
     pub key: u64,
 }
 
@@ -304,7 +304,7 @@ pub fn column_layout(content_width: f32, count: u8, gutter: f32) -> (usize, f32,
     (n, width, gutter)
 }
 
-/// True when two section lists ask for the same columns and gutters; a change needs a full
+/// True when two section lists ask for the same columns and gutters. A change needs a full
 /// re-pagination, because every line moves.
 fn same_columns(a: &[Section], b: &[Section]) -> bool {
     let default = [Section::default()];
@@ -316,7 +316,7 @@ fn same_columns(a: &[Section], b: &[Section]) -> bool {
         })
 }
 
-/// Layout id of a measured header or footer; furniture ids sit below this (see
+/// Layout id of a measured header or footer. Furniture ids sit below this (see
 /// `LayoutState::furniture_id`) and well above paragraph ids.
 const FURNITURE_ID_BASE: u64 = u64::MAX - 1024;
 
@@ -339,7 +339,7 @@ pub struct LayoutState {
     geometries: Vec<PageGeometry>,
     /// The page setup's own geometry, before header and footer insets.
     base_geometry: PageGeometry,
-    /// Section settings (page numbering, headers and footers); section `n` starts at the
+    /// Section settings (page numbering, headers and footers). Section `n` starts at the
     /// `n`-th section start.
     sections: Vec<Section>,
     paragraphs: Vec<ParagraphSnapshot>,
@@ -369,8 +369,9 @@ pub struct LayoutState {
     pageless: bool,
     /// Whole-document page numbering (show, position, start page and number).
     numbering: PageNumbering,
-    /// Whether the document-end endnote page has been appended.
-    endnotes_emitted: bool,
+    /// Whether the pages show every note as it is now: the footnotes of pages kept from before
+    /// an edit, and the page of endnotes at the end.
+    notes_current: bool,
     /// Lazy paragraph id -> flat index map, cleared when paragraphs are added or removed.
     para_index_cache: Mutex<Option<HashMap<u64, usize>>>,
     engine: Mutex<Engine>,
@@ -392,7 +393,7 @@ const PREWARM_MIN_MISSES: usize = 48;
 const PREWARM_REFILL: usize = 32;
 
 impl LayoutState {
-    /// Creates a state with no pages yet; call [`paginate_until`](Self::paginate_until) or
+    /// Creates a state with no pages yet. Call [`paginate_until`](Self::paginate_until) or
     /// [`paginate_all`](Self::paginate_all).
     pub fn new(
         geometry: PageGeometry,
@@ -421,7 +422,7 @@ impl LayoutState {
             ignore_section_margins: false,
             pageless: false,
             numbering: PageNumbering::default(),
-            endnotes_emitted: false,
+            notes_current: false,
             para_index_cache: Mutex::new(None),
             engine: Mutex::new(Engine::new(options)),
         };
@@ -463,7 +464,7 @@ impl LayoutState {
         self.geometries.get(index).copied().unwrap_or(self.geometry)
     }
 
-    /// The geometry of one laid-out page. This is what the renderer and the canvas must use;
+    /// The geometry of one laid-out page. This is what the renderer and the canvas must use,
     /// sections may have different paper sizes.
     pub fn page_geometry(&self, page: usize) -> PageGeometry {
         self.pages
@@ -520,16 +521,61 @@ impl LayoutState {
         true
     }
 
-    /// Whether the pages are drawn as one endless column.
-    pub fn is_pageless(&self) -> bool {
-        self.pageless
-    }
-
     /// Replaces the table structure used by pagination. Cell paragraph indices must be the
-    /// layout's paragraph indices; call after the paragraph list is up to date. Structural
+    /// layout's paragraph indices. Call after the paragraph list is up to date. Structural
     /// table edits drop the pages and paginate again.
     pub fn set_tables(&mut self, tables: Vec<TableSnapshot>) {
         self.tables = tables;
+        self.index_tables();
+        self.invalidate_pages();
+        self.refresh_upright();
+    }
+
+    /// Where the first table that differs from `tables` starts in the paragraph list, or `None`
+    /// when they are the same tables. Cells are compared by the ids of their paragraphs
+    /// (`id_at` gives those of the new list): text that comes or goes above a table moves it, but
+    /// does not change it.
+    pub fn first_changed_table(
+        &self,
+        tables: &[TableSnapshot],
+        id_at: impl Fn(usize) -> Option<u64>,
+    ) -> Option<usize> {
+        let mut at = 0;
+        while let (Some(old), Some(new)) = (self.tables.get(at), tables.get(at)) {
+            if !same_table(old, new, |i| Some(self.paragraphs.get(i)?.id), &id_at) {
+                break;
+            }
+            at += 1;
+        }
+        let start =
+            |table: &TableSnapshot| Some(*table.rows.first()?.cells.first()?.paragraphs.first()?);
+        let (old, new) = (self.tables.get(at), tables.get(at));
+        (old.is_some() || new.is_some()).then(|| {
+            let starts = [old, new]
+                .into_iter()
+                .flatten()
+                .map(|t| start(t).unwrap_or(0));
+            starts.min().unwrap_or(0)
+        })
+    }
+
+    /// Moves the tables' places in the paragraph list after a paragraph outside them came or went.
+    fn shift_tables(&mut self, from: usize, moved: impl Fn(usize) -> usize) {
+        if self.cell_at.keys().all(|&p| p < from) {
+            return;
+        }
+        let rows = self.tables.iter_mut().flat_map(|table| &mut table.rows);
+        let cells = rows.flat_map(|row| &mut row.cells);
+        for p in cells
+            .flat_map(|cell| &mut cell.paragraphs)
+            .filter(|p| **p >= from)
+        {
+            *p = moved(*p);
+        }
+        self.index_tables();
+    }
+
+    fn index_tables(&mut self) {
         self.row_at.clear();
         self.cell_at.clear();
         self.row_first_of.clear();
@@ -555,8 +601,6 @@ impl LayoutState {
                 }
             }
         }
-        self.invalidate_pages();
-        self.refresh_upright();
     }
 
     pub fn tables(&self) -> &[TableSnapshot] {
@@ -669,17 +713,6 @@ impl LayoutState {
         column
     }
 
-    /// Columns actually used by `section` (a request for more than fit is reduced).
-    pub fn column_count(&self, section: usize) -> usize {
-        let s = self.section(section);
-        column_layout(
-            self.geometry_for_section(section).content_width(),
-            s.columns,
-            s.column_gutter_pt,
-        )
-        .0
-    }
-
     /// Width of one column in `section`, points.
     pub fn column_width(&self, section: usize) -> f32 {
         let s = self.section(section);
@@ -750,6 +783,7 @@ impl LayoutState {
     fn renumber_notes(&mut self) {
         let mut footnotes = 0u32;
         let mut endnotes = 0u32;
+        self.notes_current = false;
         for paragraph in &mut self.paragraphs {
             for note in &mut paragraph.notes {
                 match note.kind {
@@ -766,12 +800,12 @@ impl LayoutState {
         }
     }
 
-    /// Replaces the section settings. Page breaks do not move; headers and footers that are
+    /// Replaces the section settings. Page breaks do not move. Headers and footers that are
     /// taller than the margins can push the body inwards, and a change to columns or their
     /// gutter changes where every line goes, so either re-paginates every page.
     ///
     /// Returns `true` when the geometry changed and the caller must paginate again (the pages
-    /// are dropped); `false` keeps the existing pages and only recounts page numbers.
+    /// are dropped). `false` keeps the existing pages and only recounts page numbers.
     pub fn set_sections(&mut self, sections: Vec<Section>) -> bool {
         let columns_changed = !same_columns(&self.sections, &sections);
         self.sections = if sections.is_empty() {
@@ -805,7 +839,7 @@ impl LayoutState {
     }
 
     /// Replaces the whole-document page numbering. Page layout does not change, so only the
-    /// numbers and their decorations are recomputed; returns whether it changed.
+    /// numbers and their decorations are recomputed. Returns whether it changed.
     pub fn set_numbering(&mut self, numbering: PageNumbering) -> bool {
         let numbering = numbering.clamped();
         if self.numbering == numbering {
@@ -824,7 +858,7 @@ impl LayoutState {
     /// Drops every paginated page so the next pass starts at the top of the document.
     fn invalidate_pages(&mut self) {
         self.pages.clear();
-        self.endnotes_emitted = false;
+        self.notes_current = false;
         self.resume = Some(FlowPos::default());
         self.complete = self.paragraphs.is_empty();
     }
@@ -833,7 +867,7 @@ impl LayoutState {
     /// document out again at the new size. Returns false (and does nothing) when unchanged.
     ///
     /// A page-setup change is an explicit document action, so re-flowing the whole document is
-    /// acceptable (PLAN §4.2); the caller paginates the first screenful synchronously and the
+    /// acceptable (PLAN §4.2). The caller paginates the first screenful synchronously and the
     /// rest in the background. Paragraph layouts are cached by content width, so old-width
     /// entries are simply not reused and fall out of the LRU.
     pub fn set_geometry(&mut self, geometry: PageGeometry) -> bool {
@@ -959,8 +993,10 @@ impl LayoutState {
     /// text keeps its rows top to bottom and its text horizontal (Word and InDesign turn
     /// tables back the same way). Cells with pictures, list items, borders or contents
     /// entries turn with the page instead, as their extras are only drawn turned. Cell
-    /// paragraphs of an upright table are laid out as horizontal text.
-    fn refresh_upright(&mut self) {
+    /// paragraphs of an upright table are laid out as horizontal text. Returns the first
+    /// paragraph that was turned.
+    fn refresh_upright(&mut self) -> Option<usize> {
+        let mut turned = None;
         let vertical = self.is_vertical();
         let flags: Vec<bool> = self
             .tables
@@ -991,12 +1027,14 @@ impl LayoutState {
                             p.upright = *upright;
                             // The cached layout was made the other way up.
                             p.version = p.version.wrapping_add(1);
+                            turned = turned.or(Some(i));
                         }
                     }
                 }
             }
         }
         self.upright_tables = flags;
+        turned
     }
 
     fn refresh_furniture_geometry(&mut self) -> bool {
@@ -1155,35 +1193,7 @@ impl LayoutState {
         index: usize,
         snapshot: ParagraphSnapshot,
     ) -> Option<PaginationStats> {
-        let p = self.paragraphs.get_mut(index)?;
-        let id_changed = p.id != snapshot.id;
-        let mut snapshot = snapshot;
-        snapshot.upright = p.upright;
-        let old_notes = p.notes.clone();
-        let flow_changed = p.forces_new_page() != snapshot.forces_new_page()
-            || p.space_before_pt != snapshot.space_before_pt
-            || p.keep_with_next != snapshot.keep_with_next
-            || p.keep_together != snapshot.keep_together
-            || p.widow_control != snapshot.widow_control;
-        let notes_compatible = old_notes.len() == snapshot.notes.len()
-            && old_notes
-                .iter()
-                .zip(&snapshot.notes)
-                .all(|(old, new)| old.kind == new.kind);
-        *p = snapshot;
-        if notes_compatible {
-            for (note, old) in p.notes.iter_mut().zip(old_notes) {
-                note.number = old.number;
-            }
-        } else {
-            self.renumber_notes();
-        }
-        if id_changed {
-            self.invalidate_para_index();
-        }
-        // A paragraph kept with this one may move back or forward with it.
-        let kept = index > 0 && self.paragraphs[index - 1].keep_with_next;
-        Some(self.repaginate_from(index, index, flow_changed || kept))
+        self.replace_paragraphs(vec![(index, snapshot)])
     }
 
     /// Swaps in `items` while preserving each paragraph's `upright` flag, invalidating the id
@@ -1205,8 +1215,13 @@ impl LayoutState {
                         .zip(&snapshot.notes)
                         .all(|(old, new)| old.kind == new.kind);
                 if compatible {
-                    for (new_note, old_note) in snapshot.notes.iter_mut().zip(&p.notes) {
-                        new_note.number = old_note.number;
+                    for (new, old) in snapshot.notes.iter_mut().zip(&p.notes) {
+                        new.number = old.number;
+                        if new.kind == libertum_model::NoteKind::Endnote
+                            && (new.text != old.text || new.spans != old.spans)
+                        {
+                            self.notes_current = false;
+                        }
                     }
                 } else {
                     notes_changed = true;
@@ -1232,7 +1247,7 @@ impl LayoutState {
         items: Vec<(usize, ParagraphSnapshot)>,
     ) -> Option<PaginationStats> {
         let (first, last) = self.swap_paragraphs(items)?;
-        Some(self.repaginate_from(first, last, true))
+        Some(self.repaginate_from(first, last))
     }
 
     /// Like [`replace_paragraphs`](Self::replace_paragraphs), but does not re-paginate: the
@@ -1245,25 +1260,44 @@ impl LayoutState {
         let Some((first, _)) = self.swap_paragraphs(items) else {
             return false;
         };
-        if self.pages.is_empty() {
+        let Some(first_page) = self.restart_page(first) else {
             return false;
+        };
+        self.drop_pages_from(first_page);
+        true
+    }
+
+    /// Puts `new` in the place of the paragraphs `range` and takes over `tables`, for an edit that
+    /// added or removed many paragraphs or changed a table, without re-paginating: pages from
+    /// paragraph `first` on are dropped, to be rebuilt as after
+    /// [`replace_paragraphs_deferred`](Self::replace_paragraphs_deferred).
+    pub fn splice_deferred(
+        &mut self,
+        range: std::ops::Range<usize>,
+        new: Vec<ParagraphSnapshot>,
+        tables: Vec<TableSnapshot>,
+        first: usize,
+    ) {
+        self.paragraphs.splice(range, new);
+        self.invalidate_para_index();
+        self.tables = tables;
+        self.index_tables();
+        let turned = self.refresh_upright();
+        let first = turned.map_or(first, |turned| turned.min(first));
+        self.renumber_notes();
+        if self.pages.is_empty() || self.paragraphs.is_empty() {
+            self.invalidate_pages();
+        } else if let Some(first_page) = self.restart_page(first) {
+            self.drop_pages_from(first_page);
         }
-        if let Some(resume) = self.resume
-            && (FlowPos {
-                para: first,
-                line: 0,
-            }) >= resume
-        {
-            // Everything changed lies beyond the paginated prefix.
-            return false;
-        }
-        // One page earlier, as `replace_paragraphs` does: the paragraph may move back.
-        let first_page = self.page_of_para(first).saturating_sub(1);
+    }
+
+    /// Drops the pages from `first_page` on, for the next pass to lay out again.
+    fn drop_pages_from(&mut self, first_page: usize) {
         let old_tail = self.pages.split_off(first_page);
         self.resume = Some(old_tail.first().map_or(FlowPos::default(), |p| p.start));
         self.complete = false;
-        self.endnotes_emitted = false;
-        true
+        self.notes_current = false;
     }
 
     /// Applies an edit to paragraph `index`, bumps its version, and re-paginates
@@ -1281,37 +1315,62 @@ impl LayoutState {
         let p = self.paragraphs.get_mut(index)?;
         edit(p);
         p.version += 1;
-        Some(self.repaginate_from(index, index, false))
+        self.notes_current &= p.notes.is_empty();
+        Some(self.repaginate_from(index, index))
     }
 
-    /// Re-paginates after paragraphs `index..=last` changed. `flow_changed` (a page break,
-    /// space before or keep option changed) starts one page earlier, where the paragraph may
-    /// now move back to. Early convergence is only allowed after `last`.
-    fn repaginate_from(
-        &mut self,
-        index: usize,
-        last: usize,
-        flow_changed: bool,
-    ) -> PaginationStats {
-        if self.pages.is_empty() {
-            return PaginationStats::default();
+    /// The first page to lay out again after paragraph `index` changed, came or went. `None`
+    /// when it lies beyond the pages laid out so far. Pages may still count the paragraphs from
+    /// `index` on as they were before.
+    fn restart_page(&self, index: usize) -> Option<usize> {
+        let index = self.row_first_of.get(&index).copied().unwrap_or(index);
+        let at = FlowPos {
+            para: index,
+            line: 0,
+        };
+        let mut page = self.page_of_para(index);
+        let mut start = self.pages.get(page)?.start;
+        if let Some(resume) = self.resume
+            && at >= resume
+        {
+            (page, start) = (self.pages.len(), resume);
         }
-        if let Some(resume) = self.resume {
-            let at = FlowPos {
-                para: index,
-                line: 0,
-            };
-            if at >= resume {
-                return PaginationStats {
-                    total_pages: self.pages.len(),
-                    ..Default::default()
-                };
+        // What opens a page did not fit on the one before, and may now. Paragraphs kept with it
+        // come along; when they fill a page on their own, that page is in between.
+        for _ in 0..2 {
+            let opens = start.line == 0
+                && start.para <= index
+                && (start.para..index)
+                    .all(|i| self.paragraphs.get(i).is_some_and(|p| p.keep_with_next));
+            if page == 0 || !opens {
+                break;
             }
+            page -= 1;
+            start = self.pages[page].start;
         }
-        let mut first = self.page_of_para(index);
-        if flow_changed {
-            first = first.saturating_sub(1);
+        // Notes push text on to the next page, so a page with notes depends on more of it.
+        let noted = |page: usize| self.pages.get(page).is_some_and(|p| !p.notes.is_empty());
+        if page > 0 && (noted(page) || noted(page - 1)) {
+            page -= 1;
         }
+        (page < self.pages.len()).then_some(page)
+    }
+
+    /// What an edit beyond the pages laid out so far reports.
+    fn nothing_rebuilt(&self) -> PaginationStats {
+        PaginationStats {
+            first_page: self.pages.len(),
+            total_pages: self.pages.len(),
+            ..Default::default()
+        }
+    }
+
+    /// Re-paginates after paragraphs `index..=last` changed. Early convergence is only allowed
+    /// after `last`.
+    fn repaginate_from(&mut self, index: usize, last: usize) -> PaginationStats {
+        let Some(first) = self.restart_page(index) else {
+            return self.nothing_rebuilt();
+        };
         let old_tail = self.pages.split_off(first);
         let start = old_tail.first().map_or(FlowPos::default(), |p| p.start);
         self.run(
@@ -1327,8 +1386,7 @@ impl LayoutState {
 
     /// Inserts a paragraph (a split, or a new block) and re-paginates from its page.
     ///
-    /// When no table follows `index` and the inserted paragraph adds no notes, old page
-    /// breaks from `index + 1` onward are shifted by `+1` so re-pagination converges early
+    /// Old page breaks from `index + 1` onward are shifted by `+1` so re-pagination converges early
     /// instead of re-laying out the rest of the document.
     pub fn insert_paragraph(
         &mut self,
@@ -1338,88 +1396,44 @@ impl LayoutState {
         let index = index.min(self.paragraphs.len());
         let old_resume = self.resume;
         let mut new_resume = old_resume;
+        // A paragraph inserted right where pagination stopped is the next to be laid out.
         if let Some(r) = &mut new_resume
-            && r.para >= index
+            && (r.para > index || (r.para == index && r.line > 0))
         {
             r.para += 1;
         }
         let has_notes = !snapshot.notes.is_empty();
         self.paragraphs.insert(index, snapshot);
         self.invalidate_para_index();
+        self.shift_tables(index, |p| p + 1);
         if has_notes {
             self.renumber_notes();
         }
         self.resume = new_resume;
-        if self.pages.is_empty() {
-            return PaginationStats::default();
-        }
-        // The new paragraph is beyond the paginated prefix: nothing to repaginate.
-        if let Some(r) = new_resume
-            && index >= r.para
-        {
-            return PaginationStats {
-                total_pages: self.pages.len(),
-                ..Default::default()
-            };
-        }
-        let mut first = self.page_of_para(index);
-        if index > 0 && self.paragraphs[index - 1].keep_with_next {
-            first = first.min(self.page_of_para(index - 1));
-        }
+        let Some(first) = self.restart_page(index) else {
+            return self.nothing_rebuilt();
+        };
         let mut old_tail = self.pages.split_off(first);
         let start = old_tail.first().map_or(FlowPos::default(), |p| p.start);
-        let no_trailing_tables = self.cell_at.keys().all(|&p| p < index);
-        if !has_notes && no_trailing_tables {
-            for p in &mut old_tail {
-                if p.start.para >= index {
-                    p.start.para += 1;
-                }
-                for s in &mut p.slices {
-                    if s.para >= index {
-                        s.para += 1;
-                    }
+        for p in &mut old_tail {
+            if p.start.para >= index {
+                p.start.para += 1;
+            }
+            for s in &mut p.slices {
+                if s.para >= index {
+                    s.para += 1;
                 }
             }
-            self.run(
-                first,
-                start,
-                None,
-                old_tail,
-                Some(index + 1),
-                new_resume,
-                new_resume,
-            )
-        } else {
-            self.run(first, start, None, Vec::new(), None, new_resume, None)
         }
-    }
-
-    /// Inserts a paragraph without re-paginating: every page is dropped, to be laid out again by
-    /// `paginate_until` and `paginate_all`. For an edit that changes the table structure, where
-    /// `set_tables` drops every page anyway, so re-paginating after each insert (several for a
-    /// new row, each one from its page to the end of the document) is work thrown away.
-    pub fn insert_paragraph_unpaginated(&mut self, index: usize, snapshot: ParagraphSnapshot) {
-        let index = index.min(self.paragraphs.len());
-        let has_notes = !snapshot.notes.is_empty();
-        self.paragraphs.insert(index, snapshot);
-        self.invalidate_para_index();
-        if has_notes {
-            self.renumber_notes();
-        }
-        self.invalidate_pages();
-    }
-
-    /// Removes a paragraph without re-paginating; see
-    /// [`insert_paragraph_unpaginated`](Self::insert_paragraph_unpaginated).
-    pub fn remove_paragraph_unpaginated(&mut self, index: usize) {
-        if index < self.paragraphs.len() {
-            let removed = self.paragraphs.remove(index);
-            self.invalidate_para_index();
-            if !removed.notes.is_empty() {
-                self.renumber_notes();
-            }
-            self.invalidate_pages();
-        }
+        self.run(
+            first,
+            start,
+            None,
+            old_tail,
+            Some(index + 1),
+            new_resume,
+            new_resume,
+        )
     }
 
     /// Removes a paragraph (a merge) and re-paginates from its page.
@@ -1429,8 +1443,8 @@ impl LayoutState {
         }
         let removed = self.paragraphs.remove(index);
         self.invalidate_para_index();
-        let note_removed = !removed.notes.is_empty();
-        if note_removed {
+        self.shift_tables(index + 1, |p| p - 1);
+        if !removed.notes.is_empty() {
             self.renumber_notes();
         }
         let old_resume = self.resume;
@@ -1452,49 +1466,30 @@ impl LayoutState {
             self.complete = true;
             return Some(PaginationStats::default());
         }
-        if self.pages.is_empty() {
-            return Some(PaginationStats::default());
-        }
-        // The removed paragraph was beyond the paginated prefix: nothing to repaginate.
-        if let Some(o) = old_resume
-            && index >= o.para
-        {
-            return Some(PaginationStats {
-                total_pages: self.pages.len(),
-                ..Default::default()
-            });
-        }
-        let mut first = self.page_of_para(index);
-        if index > 0 && self.paragraphs[index - 1].keep_with_next {
-            first = first.min(self.page_of_para(index - 1));
-        }
-        let old_tail = self.pages.split_off(first);
+        let Some(first) = self.restart_page(index) else {
+            return Some(self.nothing_rebuilt());
+        };
+        let mut old_tail = self.pages.split_off(first);
         let start = old_tail.first().map_or(FlowPos::default(), |p| p.start);
-        let no_trailing_tables = self.cell_at.keys().all(|&p| p < index);
-        if !note_removed && no_trailing_tables {
-            let mut converge_tail = Vec::new();
-            for mut p in old_tail {
-                if p.start.para > index {
-                    p.start.para -= 1;
-                    for s in &mut p.slices {
-                        s.para -= 1;
-                    }
-                    converge_tail.push(p);
-                }
-            }
-            if !converge_tail.is_empty() {
-                return Some(self.run(
-                    first,
-                    start,
-                    None,
-                    converge_tail,
-                    Some(index),
-                    new_resume,
-                    new_resume,
-                ));
+        old_tail.retain(|p| p.start.para > index);
+        for p in &mut old_tail {
+            p.start.para -= 1;
+            for s in &mut p.slices {
+                s.para -= 1;
             }
         }
-        Some(self.run(first, start, None, Vec::new(), None, new_resume, None))
+        if old_tail.is_empty() {
+            return Some(self.run(first, start, None, old_tail, None, new_resume, None));
+        }
+        Some(self.run(
+            first,
+            start,
+            None,
+            old_tail,
+            Some(index),
+            new_resume,
+            new_resume,
+        ))
     }
 
     /// Index of the page on which paragraph `para` begins (its first line).
@@ -1515,7 +1510,7 @@ impl LayoutState {
         first_page: usize,
         start: FlowPos,
         limit_pages: Option<usize>,
-        old_tail: Vec<PageLayout>,
+        mut old_tail: Vec<PageLayout>,
         converge_from: Option<usize>,
         stop_at: Option<FlowPos>,
         resume_after: Option<FlowPos>,
@@ -1530,6 +1525,10 @@ impl LayoutState {
         let mut reused = 0usize;
         let mut converged = false;
         self.pages.truncate(first_page);
+        // The page of endnotes follows whatever page turns out to be the last.
+        let endnotes = old_tail
+            .pop_if(|p| p.endnotes)
+            .or_else(|| self.pages.pop_if(|p| p.endnotes));
         // Paragraphs below this index have been looked at for pre-shaping (see `prewarm`).
         let mut warmed_to = pos.para;
         loop {
@@ -1643,83 +1642,81 @@ impl LayoutState {
                     && let Ok(j) = old_tail.binary_search_by(|p| p.start.cmp(&next))
                 {
                     reused = old_tail.len() - j;
-                    let from = self.pages.len();
                     self.pages.extend(old_tail.into_iter().skip(j));
                     converged = true;
                     self.complete = was_complete;
                     self.resume = resume_after;
-                    drop(eng);
-                    // The reused pages keep their numbers unless a page was added or
-                    // removed before them; renumbering stops at the first correct one.
-                    self.renumber_from(from);
-                    return PaginationStats {
-                        first_page,
-                        pages_rebuilt: rebuilt,
-                        pages_reused: reused,
-                        converged,
-                        paragraphs_laid_out: lock(&self.engine).stats().layouts_built
-                            - built_before,
-                        total_pages: self.pages.len(),
-                    };
+                    break;
                 }
             }
             pos = next;
         }
-        if self.complete && !self.endnotes_emitted {
-            let mut notes = Vec::new();
-            for paragraph in &self.paragraphs {
-                for note in paragraph
-                    .notes
-                    .iter()
-                    .filter(|note| note.kind == libertum_model::NoteKind::Endnote)
-                {
-                    notes.push(PageNote {
-                        number: note.number,
-                        text: note.text.clone(),
-                        spans: note.spans.clone(),
-                    });
+        let laid_out = eng.stats().layouts_built - built_before;
+        if self.complete && !converged {
+            eng.retire_workers();
+        }
+        drop(eng);
+        if converged {
+            // The reused pages keep their numbers unless a page was added or removed before
+            // them; renumbering stops at the first correct one.
+            let from = self.pages.len() - reused;
+            if !self.notes_current {
+                for page in &mut self.pages[from..] {
+                    page.notes = notes_on_page(&page.slices, &self.paragraphs);
                 }
             }
-            if !notes.is_empty() {
-                let (section, geometry) = self.pages.last().map_or((0, self.geometry), |last| {
-                    (last.section, self.geometry_for_section(last.section))
-                });
-                let (number, number_shown) = self.numbering.number_on(self.pages.len() as u32 + 1);
-                self.pages.push(PageLayout {
-                    start: FlowPos {
-                        para: self.paragraphs.len(),
-                        line: 0,
-                    },
-                    geometry,
-                    slices: Vec::new(),
-                    endnotes: true,
-                    notes,
-                    used_height: 0.0,
-                    section,
-                    number,
-                    number_shown,
-                    first_in_section: false,
-                    tables: Vec::new(),
-                });
-            }
-            self.endnotes_emitted = true;
+            self.renumber_from(from);
         }
         if self.complete {
-            eng.retire_workers();
+            self.push_endnotes(endnotes.map(|page| page.notes));
         }
         PaginationStats {
             first_page,
             pages_rebuilt: rebuilt,
             pages_reused: reused,
             converged,
-            paragraphs_laid_out: eng.stats().layouts_built - built_before,
+            paragraphs_laid_out: laid_out,
             total_pages: self.pages.len(),
         }
     }
 
+    /// Ends the complete document with its page of endnotes, if it has any. `shown` is what
+    /// that page held before, which still stands while no note has changed.
+    fn push_endnotes(&mut self, shown: Option<Vec<PageNote>>) {
+        let notes = if self.notes_current {
+            shown.unwrap_or_default()
+        } else {
+            notes_of(&self.paragraphs, libertum_model::NoteKind::Endnote)
+        };
+        self.notes_current = true;
+        if notes.is_empty() {
+            return;
+        }
+        let (section, geometry) = self.pages.last().map_or((0, self.geometry), |last| {
+            (last.section, self.geometry_for_section(last.section))
+        });
+        let (number, number_shown) = self.numbering.number_on(self.pages.len() as u32 + 1);
+        self.pages.push(PageLayout {
+            start: FlowPos {
+                para: self.paragraphs.len(),
+                line: 0,
+            },
+            geometry,
+            slices: Vec::new(),
+            endnotes: true,
+            notes,
+            used_height: 0.0,
+            section,
+            number,
+            number_shown,
+            first_in_section: false,
+            tables: Vec::new(),
+        });
+    }
+
     /// True when any page's content depends on the final page count or on another page's
     /// number: a `{pages}` header/footer, or a table-of-contents entry. The app then re-hashes
-    /// the whole document after an edit; otherwise it can start at the first changed page.
+    /// the whole document after an edit. Otherwise it can start at the first changed page.
     pub fn has_final_page_fields(&self) -> bool {
         self.paragraphs.iter().any(|p| p.toc_target.is_some())
             || self.sections.iter().any(|section| {
@@ -1769,7 +1766,7 @@ impl LayoutState {
         section.columns.hash(&mut h);
         section.column_gutter_pt.to_bits().hash(&mut h);
         for s in &pg.slices {
-            s.para.hash(&mut h);
+            // Not the paragraph's place in the list: text added above does not repaint a page.
             s.line_start.hash(&mut h);
             s.line_end.hash(&mut h);
             s.y.to_bits().hash(&mut h);
@@ -2465,15 +2462,7 @@ impl LayoutState {
     ) -> Arc<ParagraphLayout> {
         let mut snap = self.furniture_snapshot(id, text, Align::Start, &CharFormat::default());
         snap.base = Some(style);
-        snap.version = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            text.hash(&mut h);
-            if !spans.is_empty() {
-                format!("{spans:?}").hash(&mut h);
-            }
-            h.finish()
-        };
+        snap.version = text_version(text, &spans);
         snap.spans = spans;
         lock(&self.engine).full(&snap, width)
     }
@@ -2644,7 +2633,7 @@ impl LayoutState {
     }
 
     /// Maps a point on a page (points, origin at the page's top-left) to a paragraph and
-    /// byte offset. Points outside the text snap to the nearest line; a point in a gutter
+    /// byte offset. Points outside the text snap to the nearest line. A point in a gutter
     /// snaps to the nearer column.
     pub fn hit_test(&self, page: usize, x_pt: f32, y_pt: f32) -> Option<HitResult> {
         let pg = self.pages.get(page)?;
@@ -3108,12 +3097,12 @@ fn line_ink_end(line: &parley::layout::Line<'_, crate::engine::Brush>) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// Builds one page starting at `start`; returns it and the start of the next page
+/// Builds one page starting at `start`. Returns it and the start of the next page
 /// (`para == paras.len()` when the document ends).
 ///
 /// Pagination rules, as in Word: a paragraph with *keep together* moves whole to the next
-/// column rather than split; *widow control* never leaves its first line alone at the bottom
-/// of a column or its last line alone at the top of the next; *keep with next* moves a
+/// column rather than split. *widow control* never leaves its first line alone at the bottom
+/// of a column or its last line alone at the top of the next. *keep with next* moves a
 /// paragraph (a heading, typically) to the next column when the paragraph after it does not
 /// start in this one. A page break or section break always starts a new page, even when the
 /// section has several columns. Every rule gives way when obeying it would leave the column
@@ -3182,6 +3171,29 @@ pub fn table_snapshots(doc: &Document) -> Vec<TableSnapshot> {
         .collect()
 }
 
+/// Whether two tables are built alike, their paragraphs told apart by id.
+fn same_table(
+    old: &TableSnapshot,
+    new: &TableSnapshot,
+    old_id: impl Fn(usize) -> Option<u64>,
+    new_id: impl Fn(usize) -> Option<u64>,
+) -> bool {
+    let same_cell = |(a, b): (&CellSnapshot, &CellSnapshot)| {
+        let ids = a.paragraphs.iter().map(|&i| old_id(i));
+        (a.col, a.span, a.fill, a.merged_above) == (b.col, b.span, b.fill, b.merged_above)
+            && ids.eq(b.paragraphs.iter().map(|&i| new_id(i)))
+    };
+    let same_row = |(a, b): (&RowSnapshot, &RowSnapshot)| {
+        (a.min_height_pt, a.can_split) == (b.min_height_pt, b.can_split)
+            && a.cells.len() == b.cells.len()
+            && a.cells.iter().zip(&b.cells).all(same_cell)
+    };
+    (old.id, old.header_rows, old.borders) == (new.id, new.header_rows, new.borders)
+        && old.widths_pt == new.widths_pt
+        && old.rows.len() == new.rows.len()
+        && old.rows.iter().zip(&new.rows).all(same_row)
+}
+
 /// One row (or one piece of a split row) laid out for placement.
 struct LaidRow {
     height: f32,
@@ -3222,7 +3234,7 @@ struct CellLine {
 ///
 /// `consumed` is how much of the row's content earlier pieces placed (0 for a fresh row).
 /// With `room: None` everything left is placed. With `room: Some(height)` only the lines
-/// that fit in that height are, and `rest` says where the next piece continues; `force`
+/// that fit in that height are, and `rest` says where the next piece continues. `force`
 /// places at least one line when nothing fits (an empty column must take something).
 #[allow(clippy::too_many_arguments)]
 fn layout_table_row(
@@ -3417,7 +3429,7 @@ fn layout_table_row(
 /// the bottom line of the piece. `draws` are the pieces of one column in order.
 ///
 /// A row's top line is the table's outer line on its first row and wherever the table starts
-/// a column (a continuation page); otherwise it is an inner line, left out above a cell that
+/// a column (a continuation page). Otherwise it is an inner line, left out above a cell that
 /// continues the cell above it. The bottom line closes the table's last row and the last
 /// piece in the column.
 fn finish_table_lines(draws: &mut [TableDraw], tables: &[TableSnapshot]) {
@@ -3450,28 +3462,29 @@ fn finish_table_lines(draws: &mut [TableDraw], tables: &[TableSnapshot]) {
     }
 }
 
+/// The footnotes of the paragraphs that begin on a page.
 fn notes_on_page(slices: &[ParaSlice], paras: &[ParagraphSnapshot]) -> Vec<PageNote> {
-    let mut notes = Vec::new();
-    for slice in slices {
-        if slice.line_start != 0 {
-            continue;
-        }
-        let Some(paragraph) = paras.get(slice.para) else {
-            continue;
-        };
-        for note in paragraph
-            .notes
-            .iter()
-            .filter(|note| note.kind == libertum_model::NoteKind::Footnote)
-        {
-            notes.push(PageNote {
-                number: note.number,
-                text: note.text.clone(),
-                spans: note.spans.clone(),
-            });
-        }
-    }
-    notes
+    let begun = slices
+        .iter()
+        .filter(|slice| slice.line_start == 0)
+        .filter_map(|slice| paras.get(slice.para));
+    notes_of(begun, libertum_model::NoteKind::Footnote)
+}
+
+fn notes_of<'a>(
+    paragraphs: impl IntoIterator<Item = &'a ParagraphSnapshot>,
+    kind: libertum_model::NoteKind,
+) -> Vec<PageNote> {
+    paragraphs
+        .into_iter()
+        .flat_map(|paragraph| &paragraph.notes)
+        .filter(|note| note.kind == kind)
+        .map(|note| PageNote {
+            number: note.number,
+            text: note.text.clone(),
+            spans: note.spans.clone(),
+        })
+        .collect()
 }
 
 /// A note as set on the page: its number, a full stop and a space, then the body, with the
@@ -3487,14 +3500,28 @@ fn note_line(note: &PageNote) -> (String, Vec<(std::ops::Range<usize>, SpanStyle
     (format!("{prefix}{}", note.text), spans)
 }
 
+/// The version of a text that is not a paragraph of the document: a hash of what it shows, so
+/// the layout cache tells two texts under one id apart.
+fn text_version(text: &str, spans: &[(std::ops::Range<usize>, SpanStyle)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    if !spans.is_empty() {
+        format!("{spans:?}").hash(&mut h);
+    }
+    h.finish()
+}
+
 fn note_block_height(eng: &mut Engine, notes: &[PageNote], width: f32) -> f32 {
     if notes.is_empty() {
         return 0.0;
     }
     let mut height = 4.0;
-    for (index, note) in notes.iter().enumerate() {
+    for note in notes {
         let (text, spans) = note_line(note);
-        let mut snap = ParagraphSnapshot::new(8_000_000 + index as u64, text);
+        let version = text_version(&text, &spans);
+        let mut snap = ParagraphSnapshot::new(8_000_000 + u64::from(note.number), text);
+        snap.version = version;
         snap.base = Some(SpanStyle::new(9.0));
         snap.spans = spans;
         let metrics = eng.metrics(&snap, width);

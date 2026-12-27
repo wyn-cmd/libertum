@@ -212,7 +212,7 @@ fn place(position: Position) -> String {
 }
 
 /// Make an edit a client asked for, as one undo step. The caller has already checked that edits
-/// are allowed and that the writer approved this client; this only validates and applies. A
+/// are allowed and that the writer approved this client. This only validates and applies. A
 /// bad range or style is an error and leaves the document untouched.
 pub fn apply_edit(request: &Request, view: Option<&mut DocView>) -> HostResult {
     let view = view.ok_or(HostError::NoDocument)?;
@@ -701,7 +701,7 @@ fn context_around(text: &str, start: usize, end: usize) -> String {
     text[from..to].to_owned()
 }
 
-/// One question from a client, handed to the UI thread. Cloneable because Iced messages are;
+/// One question from a client, handed to the UI thread. Cloneable because Iced messages are,
 /// only the first `take` gets it.
 #[derive(Clone)]
 pub struct McpRequest(Arc<Mutex<Option<Pending>>>);

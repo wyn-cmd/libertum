@@ -1,7 +1,7 @@
 //! Tags hidden for one work: the ones the writer already copied (they are on the work now)
 //! and the ones they removed with the – button as unrelated. Neither is suggested again in
 //! any chapter of that document until Show Again clears the list. Kept beside the document
-//! in its history folder (`ao3-tags.json`); a document with no file keeps them in memory and
+//! in its history folder (`ao3-tags.json`). A document with no file keeps them in memory and
 //! writes them on its first save.
 
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ fn people(name: &str) -> Vec<String> {
     people
 }
 
-/// Whether two tags are the same for hiding: same category and name ignoring case; for
+/// Whether two tags are the same for hiding: same category and name ignoring case. For
 /// pairings, the same people in any order and either way of writing them.
 fn same(a: &Tag, b: &Tag) -> bool {
     if a.category != b.category {

@@ -3,9 +3,10 @@
 //! The spine's files are joined into one body (each wrapped in a `div` that remembers its
 //! folder, so relative image paths resolve) and read once. Reading them as one tree lets an
 //! AO3 EPUB, whose preface, chapters and afterword may sit in different files, get the same
-//! rules as an AO3 HTML download. Images come from the EPUB itself; nothing is fetched.
+//! rules as an AO3 HTML download. Images come from the EPUB itself. Nothing is fetched.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -15,6 +16,7 @@ use libertum_model::Document;
 use crate::HtmlError;
 use crate::dom::Dom;
 use crate::read::{self, MAX_IMAGE_BYTES};
+use crate::util::{escape_attr, percent_decode};
 
 /// Largest EPUB entry read, bytes.
 const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
@@ -72,16 +74,14 @@ pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Document, Vec<String>), HtmlEr
         if !(media_type.contains("html") || media_type.is_empty()) {
             continue;
         }
-        let path = join(&opf_dir, &crate::util::percent_decode(href));
+        let path = join(opf_dir, &percent_decode(href));
         let Some(source) = text(&path) else {
             warnings.push(format!("the chapter file {path} is missing"));
             continue;
         };
-        let body = body_inner(&source);
-        joined.push_str("<div data-libertum-base=\"");
-        crate::util::escape_attr(&parent_dir(&path), &mut joined);
-        joined.push_str("\">");
-        joined.push_str(body);
+        let folder = escape_attr(parent_dir(&path));
+        let _ = write!(joined, "<div data-libertum-base=\"{folder}\">");
+        joined.push_str(body_inner(&source));
         joined.push_str("</div>");
         files += 1;
     }
@@ -90,49 +90,37 @@ pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Document, Vec<String>), HtmlEr
         return Err(HtmlError::Epub("the book has no readable chapters".into()));
     }
     let dom = Dom::parse(&joined);
-    let resolve = |src: &str| -> Result<Vec<u8>, String> {
-        let bytes = entries
-            .get(src)
-            .ok_or_else(|| "it is not in the book".to_owned())?;
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err("the file is larger than 32 MiB".to_owned());
+    let resolve = |src: &str| match entries.get(src) {
+        None => Err("it is not in the book".to_owned()),
+        Some(bytes) if bytes.len() > MAX_IMAGE_BYTES => {
+            Err("the file is larger than 32 MiB".to_owned())
         }
-        Ok(bytes.clone())
+        Some(bytes) => Ok(bytes.clone()),
     };
     let result = read::read(&dom, Some(&resolve), true);
     warnings.extend(result.warnings);
     Ok((result.document, warnings))
 }
 
-/// The manifest (id to href and media type) and the spine's item ids, in order.
-fn package(opf: &str) -> (HashMap<String, (String, String)>, Vec<String>) {
-    let mut manifest = HashMap::new();
+/// A package's files: item id to href and media type.
+type Manifest = HashMap<String, (String, String)>;
+
+/// The manifest and the spine's item ids, in order.
+fn package(opf: &str) -> (Manifest, Vec<String>) {
+    let mut manifest = Manifest::new();
     let mut spine = Vec::new();
     let Ok(root) = parse_xml(opf, "package.opf") else {
         return (manifest, spine);
     };
-    fn walk(
-        node: &XmlNode,
-        manifest: &mut HashMap<String, (String, String)>,
-        spine: &mut Vec<String>,
-    ) {
+    fn walk(node: &XmlNode, manifest: &mut Manifest, spine: &mut Vec<String>) {
         match node.name.as_str() {
             "item" => {
                 if let (Some(id), Some(href)) = (node.attr("id"), node.attr("href")) {
-                    manifest.insert(
-                        id.to_owned(),
-                        (
-                            href.to_owned(),
-                            node.attr("media-type").unwrap_or_default().to_owned(),
-                        ),
-                    );
+                    let media_type = node.attr("media-type").unwrap_or_default();
+                    manifest.insert(id.to_owned(), (href.to_owned(), media_type.to_owned()));
                 }
             }
-            "itemref" => {
-                if let Some(id) = node.attr("idref") {
-                    spine.push(id.to_owned());
-                }
-            }
+            "itemref" => spine.extend(node.attr("idref").map(str::to_owned)),
             _ => {}
         }
         for child in node.elements() {
@@ -172,11 +160,8 @@ fn body_inner(source: &str) -> &str {
 }
 
 /// The folder part of a zip path, with a trailing slash (empty at the top).
-fn parent_dir(path: &str) -> String {
-    match path.rfind('/') {
-        Some(i) => path[..=i].to_owned(),
-        None => String::new(),
-    }
+fn parent_dir(path: &str) -> &str {
+    path.rfind('/').map_or("", |i| &path[..=i])
 }
 
 /// Joins `dir` (ending in `/` or empty) and a relative `href`, resolving `.` and `..`.

@@ -1,5 +1,5 @@
 //! Mark as Posted in the AO3 chapter window: keeps the chapter's text as its "last posted"
-//! copy for Compare with Posted. Libertum never connects to AO3; the writer copies the HTML,
+//! copy for Compare with Posted. Libertum never connects to AO3. The writer copies the HTML,
 //! title and tags from the chapter window and pastes them into AO3 themselves.
 
 use std::time::SystemTime;

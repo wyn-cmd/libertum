@@ -16,6 +16,7 @@ use libertum_docx::Docx;
 use libertum_export::{SUGGESTION_LIMIT, Tag, TagCategory, TagSuggestion};
 use libertum_html::{Html, HtmlFlavour};
 use libertum_layout::PageGeometry;
+use libertum_library::DiskStamp;
 use libertum_markdown::Markdown;
 use libertum_model::{
     Align, BlockId, CharFormat, DateTimeContent, DateTimeFormat, DateTimeSource, Document, HfKind,
@@ -136,14 +137,14 @@ pub enum FormatMsg {
 
 #[derive(Debug, Clone)]
 pub enum DocumentMsg {
-    /// Watermark text being typed; applied with `WatermarkApply`.
+    /// Watermark text being typed. Applied with `WatermarkApply`.
     WatermarkText(String),
     WatermarkApply,
     WatermarkDiagonal(bool),
     WatermarkRemove,
     /// Sets the page colour (`None` is white paper).
     PageColour(Option<[u8; 4]>),
-    /// Page colour hex being typed; applied with `PageColourHexApply`.
+    /// Page colour hex being typed. Applied with `PageColourHexApply`.
     PageColourHex(String),
     PageColourHexApply,
     PageSize(PageSize),
@@ -228,7 +229,7 @@ impl Format {
     }
 
     /// Whether a file of this format stores the page colour (Libertum, Word, OpenDocument
-    /// and HTML do; RTF and Markdown do not).
+    /// and HTML do, RTF and Markdown do not).
     fn keeps_page_colour(self) -> bool {
         matches!(
             self,
@@ -236,7 +237,7 @@ impl Format {
         )
     }
 
-    /// Whether a file of this format stores the document's language. RTF and Markdown do not;
+    /// Whether a file of this format stores the document's language. RTF and Markdown do not,
     /// the app remembers theirs by path instead (`Settings::document_languages`).
     fn keeps_language(self) -> bool {
         matches!(
@@ -277,6 +278,16 @@ impl Format {
     }
 }
 
+/// What a save wrote, to tell whether the document has been edited since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The document's id and its revision.
+    doc: Option<(u64, u64)>,
+    checklist: libertum_model::Checklist,
+    characters: libertum_model::Characters,
+    music: libertum_model::Soundtrack,
+}
+
 /// The open document's own package, so a save keeps the parts Libertum does not model.
 #[derive(Clone)]
 enum FileContext {
@@ -292,59 +303,59 @@ impl FileContext {
     /// Opens `path` as the format its extension names and returns the package, its warnings
     /// and the parsed document.
     fn open(path: &std::path::Path) -> Result<(Self, Document, Vec<String>), String> {
-        match Format::for_path(path) {
+        let (mut context, document, warnings) = match Format::for_path(path) {
             Format::Docx => {
                 let docx = Docx::open(path).map_err(|error| error.to_string())?;
                 let document = docx.document().clone();
                 let warnings = docx.warnings().to_vec();
-                Ok((Self::Docx(docx), document, warnings))
+                (Self::Docx(docx), document, warnings)
             }
             Format::Odt => {
                 let odt = Odt::open(path).map_err(|error| error.to_string())?;
                 let document = odt.document().clone();
                 let warnings = odt.warnings().to_vec();
-                Ok((Self::Odt(odt), document, warnings))
+                (Self::Odt(odt), document, warnings)
             }
             Format::Markdown => {
                 let markdown = Markdown::open(path).map_err(|error| error.to_string())?;
                 let document = markdown.document().clone();
                 let warnings = markdown.warnings().to_vec();
-                Ok((Self::Markdown(markdown), document, warnings))
+                (Self::Markdown(markdown), document, warnings)
             }
             Format::Rtf => {
                 let rtf = Rtf::open(path).map_err(|error| error.to_string())?;
                 let document = rtf.document().clone();
                 let warnings = rtf.warnings().to_vec();
-                Ok((Self::Rtf(rtf), document, warnings))
+                (Self::Rtf(rtf), document, warnings)
             }
             Format::Native => {
                 let native = Native::open(path).map_err(|error| error.to_string())?;
                 let document = native.document().clone();
-                Ok((Self::Native(native), document, Vec::new()))
+                (Self::Native(native), document, Vec::new())
             }
             Format::Html => {
                 let html = Html::open(path).map_err(|error| error.to_string())?;
                 let document = html.document().clone();
                 let warnings = html.warnings().to_vec();
-                Ok((Self::Html(html), document, warnings))
+                (Self::Html(html), document, warnings)
             }
             Format::Epub => {
                 let (document, warnings) =
                     libertum_html::import_epub(path).map_err(|error| error.to_string())?;
-                Ok((Self::Html(Html::new(document.clone())), document, warnings))
+                (Self::Html(Html::new(Document::new())), document, warnings)
             }
             Format::Doc => {
                 let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
                 let imported = libertum_doc::import(&bytes).map_err(|error| error.to_string())?;
-                let document = imported.document;
                 // Held as Word so it opens paged; it is never written back (see `imported`).
-                Ok((
-                    Self::Docx(Docx::new(document.clone())),
-                    document,
-                    imported.warnings,
-                ))
+                let context = Self::Docx(Docx::new(Document::new()));
+                (context, imported.document, imported.warnings)
             }
-        }
+        };
+        // The editor has the text from here on. A save hands its own copy to `set_document`, so
+        // the package does not hold on to the one it was opened with.
+        context.set_document(Document::new());
+        Ok((context, document, warnings))
     }
 
     /// An AO3 download (HTML), which opens as a new document so the download is never
@@ -376,7 +387,7 @@ impl FileContext {
     }
 
     /// Hands the writer the page each table-of-contents heading is on, for the page numbers
-    /// saved beside the entries (DOCX and ODT; the other formats keep none).
+    /// saved beside the entries (DOCX and ODT. The other formats keep none).
     fn set_toc_pages(&mut self, pages: HashMap<libertum_model::BlockId, u32>) {
         match self {
             Self::Docx(docx) => docx.set_toc_pages(pages),
@@ -440,7 +451,7 @@ impl FileContext {
         }
     }
 
-    /// Records the view state before a native save; a no-op for the other formats.
+    /// Records the view state before a native save. A no-op for the other formats.
     fn set_view(&mut self, view: ViewState) {
         if let Self::Native(native) = self {
             native.set_view(view);
@@ -515,7 +526,7 @@ impl FileContext {
 /// The sidecar the checklist of a non-native document is kept in.
 const CHECKLIST_SIDECAR: &str = "checklist.json";
 
-/// The checklist kept beside the document at `path`; empty when there is none or it is damaged.
+/// The checklist kept beside the document at `path`. Empty when there is none or it is damaged.
 fn read_checklist_sidecar(path: &std::path::Path) -> libertum_model::Checklist {
     libertum_library::load_sidecar(path, CHECKLIST_SIDECAR)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -536,7 +547,7 @@ fn write_checklist_sidecar(path: &std::path::Path, checklist: &libertum_model::C
 /// The sidecar the characters of a non-native document are kept in.
 const CHARACTERS_SIDECAR: &str = "characters.json";
 
-/// The characters kept beside the document at `path`; empty when there are none or the file is
+/// The characters kept beside the document at `path`. Empty when there are none or the file is
 /// damaged.
 fn read_characters_sidecar(path: &std::path::Path) -> libertum_model::Characters {
     libertum_library::load_sidecar(path, CHARACTERS_SIDECAR)
@@ -641,37 +652,37 @@ enum UpdateStage {
     Ask,
     /// Downloading and checking.
     Working,
-    /// The automatic route failed; the release page is the way on.
+    /// The automatic route failed. The release page is the way on.
     Failed(String),
-    /// A package was downloaded; the writer runs `command` in a terminal.
+    /// A package was downloaded. The writer runs `command` in a terminal.
     Command { command: String, file: PathBuf },
 }
 
 /// A prompt over the document.
 #[derive(Debug, Clone)]
 enum Modal {
-    /// An MCP client wants to edit. The request itself waits in `App::mcp_approvals`; this
+    /// An MCP client wants to edit. The request itself waits in `App::mcp_approvals`. This
     /// holds what the prompt shows.
     McpApproval {
         client: String,
         action: String,
         detail: String,
     },
-    /// The document has unsaved changes; `pending` runs after Save or Don't Save.
+    /// The document has unsaved changes. `pending` runs after Save or Don't Save.
     Unsaved { pending: Pending },
     /// An open or save failed. The message is already user-facing.
     Error(String),
-    /// Something the writer should know about a document that did open; OK acknowledges it.
+    /// Something the writer should know about a document that did open. OK acknowledges it.
     Notice { title: String, detail: String },
-    /// A newer release exists; the prompt follows it through the download.
+    /// A newer release exists. The prompt follows it through the download.
     UpdateAvailable {
         release: crate::update::Release,
         stage: UpdateStage,
     },
-    /// The file at `path` changed on disk since it was opened (another device, a sync service);
+    /// The file at `path` changed on disk since it was opened (another device, a sync service),
     /// Overwrite saves anyway, Save a Copy asks for another name.
     ChangedOnDisk { path: PathBuf },
-    /// Saving `path` as Markdown would drop the listed formatting; Save writes it anyway.
+    /// Saving `path` as Markdown would drop the listed formatting. Save writes it anyway.
     MarkdownLoss {
         path: PathBuf,
         losses: Vec<String>,
@@ -686,7 +697,7 @@ enum Modal {
     Library {
         entries: Vec<libertum_library::LibraryEntry>,
     },
-    /// The earlier versions of the document at `path`; `from_library` returns to the Library.
+    /// The earlier versions of the document at `path`. `from_library` returns to the Library.
     History {
         path: PathBuf,
         versions: Vec<libertum_library::Version>,
@@ -719,7 +730,7 @@ enum Modal {
     },
     /// Insert > Link: make the selected text, or new text, open an address.
     Link {
-        /// The text to show; used only when nothing was selected.
+        /// The text to show. Used only when nothing was selected.
         text: String,
         /// The link covers selected text, so the text cannot be changed here.
         has_text: bool,
@@ -874,7 +885,7 @@ pub enum Message {
     LinkedVideo(bool),
     LinkedPreview(bool),
     LinkedInsert,
-    /// The preview for a new link arrived (or failed); the link is inserted either way.
+    /// The preview for a new link arrived (or failed). The link is inserted either way.
     LinkedInserted {
         link: libertum_model::MediaLink,
         alt: String,
@@ -935,7 +946,7 @@ pub enum Message {
     SetCorrects(corrections::Kind, bool),
     /// Give a word corrected while typing its own spelling back.
     CorrectionUndo(Correction),
-    /// A client of the MCP server asked a question (dev mode); answer it from the open document.
+    /// A client of the MCP server asked a question (dev mode). Answer it from the open document.
     McpRequest(mcp::McpRequest),
     /// Copy the MCP server's token to the clipboard (Settings).
     CopyMcpToken,
@@ -945,9 +956,9 @@ pub enum Message {
     ResetMcpToken,
     /// Developer mode on or off (Settings). Turning it off also turns MCP off.
     SetDevMode(bool),
-    /// MCP connectors on or off (Settings); only reachable while developer mode is on.
+    /// MCP connectors on or off (Settings). Only reachable while developer mode is on.
     SetMcpEnabled(bool),
-    /// Allow MCP clients to edit, or not (Settings); only reachable while MCP is on.
+    /// Allow MCP clients to edit, or not (Settings). Only reachable while MCP is on.
     SetMcpAllowEdits(bool),
     /// "Forget approved tools" in Settings: every client asks again.
     ForgetMcpClients,
@@ -960,7 +971,7 @@ pub enum Message {
     CheckForUpdatesNow,
     /// The background update check finished.
     UpdateChecked {
-        /// True when the writer asked for it in Settings; false for the daily check.
+        /// True when the writer asked for it in Settings. False for the daily check.
         manual: bool,
         result: Result<Option<crate::update::Release>, String>,
     },
@@ -985,7 +996,7 @@ pub enum Message {
     FpsFrame(Instant),
     /// The screenshot hook's delay is over: capture the window.
     ScreenshotDue,
-    /// The captured window; save it and exit.
+    /// The captured window. Save it and exit.
     Screenshot(window::Screenshot),
     /// The autosave timer fired.
     AutosaveTick,
@@ -1216,7 +1227,9 @@ pub enum Message {
     /// A background save finished.
     Saved {
         path: PathBuf,
-        result: Result<(), String>,
+        written: Box<Written>,
+        /// What the file looked like once written.
+        result: Result<Option<DiskStamp>, String>,
     },
     /// Export a copy in another format (never changes the open file).
     Export(ExportFormat),
@@ -1281,8 +1294,6 @@ pub enum Message {
     /// The operating system gave the window focus (`true`) or took it away (`false`).
     WindowFocus(bool),
     Frame(Instant),
-    /// Caret blink timer (only runs for [`BLINK_TIMEOUT`] after caret activity).
-    BlinkTick(Instant),
     // The macOS merged title bar: empty toolbar space drags, double-click maximises.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     DragWindow,
@@ -1352,132 +1363,12 @@ fn initial_zoom() -> Zoom {
     }
 }
 
-/// Caret blink half-period (on, then off). 530 ms is the long-standing Windows default.
-const BLINK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(530);
-/// The caret blinks this long after the last keystroke, click or edit, then stays solid and
-/// the timer stops, so an idle document costs no CPU (PLAN §2; the Windows caret does the
-/// same). Agreed 2026-11-09.
 /// An autosave tick that falls within this long of the last keystroke or click waits for the
 /// next tick (once), so a snapshot is not taken mid-sentence.
 const AUTOSAVE_QUIET: Duration = Duration::from_secs(2);
 const AUTOSAVE_QUIET_LARGE: Duration = Duration::from_secs(8);
 const AUTOSAVE_DEFOCUS_COOLDOWN_LARGE: Duration = Duration::from_secs(30);
 const LARGE_DOC_BATTERY_AUTOSAVE_MIN_SECS: u64 = 120;
-const BLINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// When the caret blink timer should wake next. One thread sleeps on `wake` until a blink
-/// transition is actually due, and parks indefinitely once [`BLINK_TIMEOUT`] passes after
-/// the last keystroke, click or edit.
-struct BlinkTimer {
-    deadline: std::sync::Mutex<Option<Instant>>,
-    activity: std::sync::Mutex<Instant>,
-    wake: std::sync::Condvar,
-    epoch: std::sync::atomic::AtomicU64,
-}
-
-fn blink_timer() -> &'static BlinkTimer {
-    static TIMER: std::sync::OnceLock<BlinkTimer> = std::sync::OnceLock::new();
-    TIMER.get_or_init(|| BlinkTimer {
-        deadline: std::sync::Mutex::new(None),
-        activity: std::sync::Mutex::new(Instant::now()),
-        wake: std::sync::Condvar::new(),
-        epoch: std::sync::atomic::AtomicU64::new(0),
-    })
-}
-
-fn note_caret_activity(now: Instant) {
-    let timer = blink_timer();
-    {
-        let mut activity = timer
-            .activity
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *activity = now;
-    }
-    let due = now + BLINK_INTERVAL;
-    let mut deadline = timer
-        .deadline
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let was_idle = deadline.is_none();
-    if deadline.is_none_or(|existing| due < existing) {
-        *deadline = Some(due);
-    }
-    drop(deadline);
-    if was_idle {
-        timer.wake.notify_all();
-    }
-}
-
-/// A stream of caret blink ticks from a single condvar-backed thread. While typing, it
-/// sleeps past the quiet window instead of waking the UI every half second to keep the caret
-/// solid, and parks with zero wake-ups once [`BLINK_TIMEOUT`] expires.
-fn blink_ticks() -> UnboundedReceiver<Instant> {
-    use std::sync::atomic::Ordering;
-    let timer = blink_timer();
-    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
-    let epoch = timer.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-    timer.wake.notify_all();
-    let spawned = std::thread::Builder::new()
-        .name("libertum-blink".into())
-        .spawn(move || {
-            loop {
-                let mut deadline = timer
-                    .deadline
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let now = loop {
-                    if timer.epoch.load(Ordering::SeqCst) != epoch {
-                        return;
-                    }
-                    match *deadline {
-                        None => {
-                            deadline = timer
-                                .wake
-                                .wait(deadline)
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        }
-                        Some(due) => {
-                            let now = Instant::now();
-                            if now >= due {
-                                let last_activity = *timer
-                                    .activity
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                let since = now.saturating_duration_since(last_activity);
-                                if since >= BLINK_TIMEOUT {
-                                    *deadline = None;
-                                    // One last tick, so a caret that had just blinked off
-                                    // comes back before the timer parks.
-                                    break now;
-                                }
-                                if since < BLINK_INTERVAL {
-                                    *deadline = Some(last_activity + BLINK_INTERVAL);
-                                    continue;
-                                }
-                                *deadline = Some(now + BLINK_INTERVAL);
-                                break now;
-                            }
-                            deadline = timer
-                                .wake
-                                .wait_timeout(deadline, due - now)
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .0;
-                        }
-                    }
-                };
-                drop(deadline);
-                if tx.unbounded_send(now).is_err() {
-                    return;
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        // The caret simply stays solid.
-        tracing::warn!(%error, "could not start the caret blink timer");
-    }
-    rx
-}
 
 /// One tick, 550 ms after typing deferred a thumbnail refresh while spellcheck is off.
 fn thumb_ticks() -> UnboundedReceiver<()> {
@@ -1533,7 +1424,7 @@ const SPELL_RETRY: Duration = Duration::from_secs(2);
 struct SpellTimer {
     deadline: std::sync::Mutex<Option<Instant>>,
     wake: std::sync::Condvar,
-    /// The newest timer thread's number; an older thread that finds it changed ends.
+    /// The newest timer thread's number. An older thread that finds it changed ends.
     epoch: std::sync::atomic::AtomicU64,
 }
 
@@ -1553,7 +1444,7 @@ impl SpellTimer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Sets the deadline; `sooner_only` keeps an earlier one that is already waiting. The
+    /// Sets the deadline. `sooner_only` keeps an earlier one that is already waiting. The
     /// thread is only woken when it was idle: otherwise it is already sleeping towards an
     /// earlier deadline and re-reads the new one when that passes, so a scroll or a burst
     /// of typing costs no extra wake-ups.
@@ -1657,8 +1548,8 @@ fn spell_ticks_for(timer: &'static SpellTimer) -> UnboundedReceiver<()> {
     rx
 }
 
-/// One tick every `seconds` on a small thread, for the autosave timer (the same shape as the
-/// caret blink timer, because no async runtime feature is linked).
+/// One tick every `seconds` on a small thread, for the autosave timer (no async runtime feature
+/// is linked).
 fn autosave_ticks(seconds: &u64) -> UnboundedReceiver<()> {
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
     let period = Duration::from_secs((*seconds).max(1));
@@ -1685,7 +1576,7 @@ const AUTOSCROLL_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 ///
 /// Scoring is split so typing stays cheap: the chapter is summarised into a word profile only
 /// when the document or the caret's chapter changed (and, while typing, at most once per
-/// [`CHECKLIST_QUIET`]); ranking the list against that profile is a handful of lookups and runs
+/// [`CHECKLIST_QUIET`]). Ranking the list against that profile is a handful of lookups and runs
 /// whenever the list, the order or the profile changes.
 #[derive(Default)]
 struct ChecklistPane {
@@ -1737,7 +1628,7 @@ struct MusicPane {
 }
 
 /// How often the players redraw while one plays (1 Hz on battery, since the clock shows whole
-/// seconds; 2 Hz when plugged in).
+/// seconds. 2 Hz when plugged in).
 const MUSIC_TICK: Duration = Duration::from_millis(500);
 const MUSIC_TICK_BATTERY: Duration = Duration::from_millis(1000);
 
@@ -1823,7 +1714,7 @@ pub struct App {
     window_width: f32,
     /// Window height in logical pixels (sizes the scrollable Settings card).
     window_height: f32,
-    /// The open document; `None` while the home screen (template chooser) is shown.
+    /// The open document. `None` while the home screen (template chooser) is shown.
     doc: Option<DocView>,
     /// The template selected on the home screen.
     home_selection: TemplateId,
@@ -1843,7 +1734,7 @@ pub struct App {
     /// Compare mode, while it is on (the document view is then read-only).
     compare: Option<compare::CompareMode>,
     /// The writer's tag library: learned and imported tags (`tag-library.json` in the data
-    /// folder; in memory only when settings are not persisted).
+    /// folder, in memory only when settings are not persisted).
     tag_cache: libertum_export::TagCache,
     tag_cache_path: Option<PathBuf>,
     /// What the tag library last did (an import's result), shown in the vocabulary window.
@@ -1866,7 +1757,7 @@ pub struct App {
     correction_rect_cache: std::sync::Mutex<Option<WordRectCache>>,
     /// Per-paragraph spellcheck cache shared with the worker thread.
     spell_para_cache: std::sync::Arc<std::sync::Mutex<SpellParaCache>>,
-    /// Bumped for every check; a slower, older result must not replace a newer one.
+    /// Bumped for every check. A slower, older result must not replace a newer one.
     spell_generation: u64,
     /// Fingerprint of what the last check covered, so a tick with nothing new does no work.
     spell_signature: Option<u64>,
@@ -1874,7 +1765,7 @@ pub struct App {
     spell_personal: HashSet<String>,
     /// Single occurrences ignored for this session.
     spell_ignored_once: HashSet<(BlockId, usize, usize, String)>,
-    /// Where the personal list lives; `None` in tests that do not use a file.
+    /// Where the personal list lives. `None` in tests that do not use a file.
     spell_path: Option<PathBuf>,
     /// Scroll offset of the page strip, physical pixels.
     scroll: (f32, f32),
@@ -1882,10 +1773,10 @@ pub struct App {
     viewport: Option<Size>,
     /// Page-strip metrics for the viewport size, shared by the update path.
     metrics_cache: canvas::MetricsCache,
-    /// Page-strip metrics for the canvas widget's own bounds; the widget caches them between
+    /// Page-strip metrics for the canvas widget's own bounds. The widget caches them between
     /// draws and pointer events.
     canvas_metrics_cache: std::sync::Arc<canvas::MetricsCache>,
-    /// Bumped by every change to the Find query; a pending search-as-you-type runs only if
+    /// Bumped by every change to the Find query. A pending search-as-you-type runs only if
     /// the query has not changed since it was scheduled.
     find_generation: u64,
     /// Rendered page thumbnails by page index: the page's content hash and the image.
@@ -1905,7 +1796,7 @@ pub struct App {
     /// Window scale factor (device pixels per logical pixel).
     scale_factor: f32,
     scale_factor_known: bool,
-    /// The canvas last received a click; inspector controls do not take document keystrokes.
+    /// The canvas last received a click. Inspector controls do not take document keystrokes.
     canvas_focused: bool,
     /// What was last copied inside Libertum, with its formatting. Pasted in place of the
     /// clipboard's plain text while that text is still what this clip wrote there.
@@ -1924,7 +1815,7 @@ pub struct App {
     )>,
     /// The story's full character names (a scan of the whole document's text), kept with the
     /// document id and revision they were read at. The AO3 chapter window asks for tag
-    /// suggestions on every click and every re-rank; this scan does not depend on the chapter,
+    /// suggestions on every click and every re-rank. This scan does not depend on the chapter,
     /// so it is redone only when the text changes. Behind a mutex because the suggestions are
     /// built through `&self`.
     name_book_cache: std::sync::Mutex<Option<(u64, u64, libertum_export::NameBook)>>,
@@ -1934,13 +1825,11 @@ pub struct App {
     /// method reports, which would otherwise clear it.
     preedit_hook: Option<String>,
     autoscroll: Option<AutoScroll>,
-    /// Last keystroke, click or edit: the caret blinks for [`BLINK_TIMEOUT`] after it.
+    /// Last keystroke, click or edit: the canvas blinks the caret for a few seconds after it.
     caret_activity: Instant,
     /// The last autosave tick fell while the writer was typing and was put off to the next one.
     /// A second tick saves regardless, so nonstop typing still gets a snapshot every two periods.
     autosave_deferred: bool,
-    /// Caret drawn in this blink phase.
-    caret_on: bool,
     /// File the document was opened from or last saved to.
     file: Option<PathBuf>,
     /// The package the open document came from, so a save keeps parts Libertum does not
@@ -1957,7 +1846,7 @@ pub struct App {
     mcp: Option<mcp::McpService>,
     /// Why the server could not start, shown in Settings.
     mcp_error: Option<String>,
-    /// Edit requests waiting for the writer's answer; the first is the one the prompt shows.
+    /// Edit requests waiting for the writer's answer. The first is the one the prompt shows.
     mcp_approvals: std::collections::VecDeque<libertum_mcp::Pending>,
     /// Clients the writer allowed "this session": gone when Libertum closes.
     mcp_session_trusted: HashSet<String>,
@@ -1967,6 +1856,14 @@ pub struct App {
     modal: Option<Modal>,
     /// What to do when a save finishes (close the window, open another file).
     after_save: Option<Pending>,
+    /// The view the save now running is writing. Saves run one at a time: two at once would share
+    /// a temporary file, and the older one could land last.
+    saving: Option<ViewState>,
+    /// A save asked for while another ran, and the document it is of.
+    save_next: Option<(PathBuf, u64)>,
+    /// Quit once the running save is done, if the document is still as it was when asked:
+    /// quitting does not wait for the task, so the file would be cut short.
+    exit_after_save: Option<Written>,
     /// Cached headings for the Headers pane (refreshed while that pane is visible).
     headings: Vec<HeadingEntry>,
     /// Headings whose children are folded in the Headers pane.
@@ -1989,15 +1886,15 @@ pub struct App {
     /// Cached chapter and contents target block ids `(doc_id, outline_epoch, style_epoch, levels, ids)`
     /// so `update_pins` skips walking every paragraph on plain body edits.
     chapter_ids_cache: Option<(u64, u64, u64, libertum_export::ChapterLevels, HashSet<u64>)>,
-    /// A bookmark name being typed in the pane; committed on Return.
+    /// A bookmark name being typed in the pane. Committed on Return.
     bookmark_draft: Option<(libertum_model::BlockId, usize, String)>,
-    /// Where autosave snapshots live (the platform data directory; tests point it elsewhere).
+    /// Where autosave snapshots live (the platform data directory, tests point it elsewhere).
     recovery_dir: PathBuf,
     /// What the open file looked like when it was opened or last saved, to notice a change made
     /// by another device or program (a synced folder).
-    disk_stamp: Option<libertum_library::DiskStamp>,
+    disk_stamp: Option<DiskStamp>,
     /// How the open `.lbtd` file says it was last read (pageless or not, and zoom). A view
-    /// that differs when the document is left is written back quietly; see
+    /// that differs when the document is left is written back quietly. See
     /// [`App::persist_view`].
     saved_view: Option<ViewState>,
     /// The caret was restored on opening and the view has yet to scroll to it.
@@ -2047,7 +1944,7 @@ pub struct App {
     /// motion, which carries the page on after the events stop, and when the last trackpad
     /// event arrived.
     fling: (f32, f32),
-    /// The fling has been launched (it passed the flick-speed check) and is easing out; it
+    /// The fling has been launched (it passed the flick-speed check) and is easing out. It
     /// then runs on until it is nearly still instead of being judged against the flick speed
     /// again, which would stop it dead while still moving.
     fling_gliding: bool,
@@ -2183,7 +2080,6 @@ impl App {
             autoscroll: AutoScroll::from_env(),
             caret_activity: Instant::now(),
             autosave_deferred: false,
-            caret_on: true,
             file: None,
             file_context: None,
             dirty: false,
@@ -2197,6 +2093,9 @@ impl App {
             runner: None,
             modal: None,
             after_save: None,
+            saving: None,
+            save_next: None,
+            exit_after_save: None,
             headings: Vec::new(),
             collapsed_headings: HashSet::new(),
             notes: Vec::new(),
@@ -2524,7 +2423,7 @@ impl App {
                             DocView::open(document)
                         }
                     };
-                    tasks.push(Task::run(events, Message::Doc));
+                    tasks.push(doc_events(Some(&doc), events));
                     let restored = Self::restore_caret(&mut doc, view.as_ref());
                     let mut app = Self::with_doc(settings, path, Some(doc));
                     app.reveal_caret_pending = restored;
@@ -2567,7 +2466,7 @@ impl App {
         }
         let doc = if demo_requested() {
             let (doc, events): (DocView, UnboundedReceiver<DocEvent>) = DocView::open_demo();
-            tasks.push(Task::run(events, Message::Doc));
+            tasks.push(doc_events(Some(&doc), events));
             Some(doc)
         } else {
             None
@@ -2860,7 +2759,7 @@ impl App {
         self.refresh_document();
         self.refresh_view();
         self.refresh_format();
-        Task::run(events, Message::Doc)
+        doc_events(self.doc.as_ref(), events)
     }
 
     /// Creates a new unsaved document from one of the writer's added templates.
@@ -3182,7 +3081,7 @@ impl App {
     }
 
     /// Reads an image file and inserts it at the caret, fitted to the text column. PNG and
-    /// JPEG are kept as they are; GIF and BMP are converted to PNG. A file that cannot be
+    /// JPEG are kept as they are. GIF and BMP are converted to PNG. A file that cannot be
     /// read or decoded shows the error prompt and changes nothing.
     fn insert_image_from(&mut self, path: &std::path::Path) -> Task<Message> {
         let media = std::fs::read(path)
@@ -3520,7 +3419,7 @@ impl App {
     /// refreshes the status bar and asks the render worker for the visible pages plus one
     /// page either side (PLAN §4.4).
     /// Every heading in document order, for the Headers pane. Scanning is O(paragraphs), so
-    /// it is only done while that pane is visible; page numbers come from the layout cache.
+    /// it is only done while that pane is visible. Page numbers come from the layout cache.
     pub fn headings(&self) -> Vec<HeadingEntry> {
         let Some(doc) = &self.doc else {
             return Vec::new();
@@ -3679,7 +3578,7 @@ impl App {
     }
 
     /// A character linked to a point lends it their name as a keyword, so the list is scored
-    /// as a copy that carries those names; the writer's own list is not changed.
+    /// as a copy that carries those names. The writer's own list is not changed.
     fn rank_checklist(&mut self) {
         let scored = self.characters.list.lend_names(&self.checklist.list);
         let pane = &mut self.checklist;
@@ -4023,6 +3922,35 @@ impl App {
         }
     }
 
+    /// Brings the list the sidebar shows up to date: reading every paragraph for one nobody sees
+    /// would cost each keystroke of a long document. The lists only change with the text or the
+    /// pagination, never with a scroll.
+    fn refresh_panes(&mut self) {
+        if self.state.focus || !self.state.sidebar_visible {
+            return;
+        }
+        let stamp = self.pane_stamp();
+        match self.state.inspector {
+            Inspector::Headers if self.pane_stamps[0] != stamp => {
+                self.headings = self.headings();
+                self.pane_stamps[0] = stamp;
+            }
+            Inspector::Notes => {
+                let listed = matches!(self.checklist.tab, NotesTab::Footnotes | NotesTab::Endnotes);
+                if listed && self.pane_stamps[1] != stamp {
+                    self.notes = self.notes();
+                    self.pane_stamps[1] = stamp;
+                }
+                self.refresh_checklist(false);
+            }
+            Inspector::Bookmarks if self.pane_stamps[2] != stamp => {
+                self.bookmarks = self.bookmarks();
+                self.pane_stamps[2] = stamp;
+            }
+            _ => {}
+        }
+    }
+
     fn refresh_view(&mut self) {
         if self.doc.is_none() {
             return;
@@ -4036,30 +3964,7 @@ impl App {
         self.state.selection_words =
             perf::timed("refresh.selection_words", || self.selection_word_count());
         perf::timed("refresh.thumbnails", || self.refresh_thumbnails());
-        // The lists only change with the text or the pagination, never with a scroll.
-        let stamp = self.pane_stamp();
-        // Focus mode has no sidebar, so there is nothing to keep up to date; leaving it catches up.
-        let sidebar_lists = !self.state.focus;
-        perf::timed("refresh.panes", || {
-            if !sidebar_lists {
-                return;
-            }
-            if self.state.inspector == Inspector::Headers && self.pane_stamps[0] != stamp {
-                self.headings = self.headings();
-                self.pane_stamps[0] = stamp;
-            }
-            if self.state.inspector == Inspector::Notes {
-                if self.pane_stamps[1] != stamp {
-                    self.notes = self.notes();
-                    self.pane_stamps[1] = stamp;
-                }
-                self.refresh_checklist(false);
-            }
-            if self.state.inspector == Inspector::Bookmarks && self.pane_stamps[2] != stamp {
-                self.bookmarks = self.bookmarks();
-                self.pane_stamps[2] = stamp;
-            }
-        });
+        perf::timed("refresh.panes", || self.refresh_panes());
         self.state.page_count = self.doc.as_ref().map_or(0, DocView::page_total);
         perf::timed("refresh.clamp_scroll", || self.clamp_scroll());
         let m = perf::timed("refresh.metrics", || self.metrics());
@@ -4106,6 +4011,7 @@ impl App {
                     } else {
                         crate::quality::raster_scale(m.scale)
                     },
+                    (m.page_w * m.page_h) as usize * 4,
                 )
             });
         }
@@ -4897,7 +4803,7 @@ impl App {
                 self.refresh_view();
                 self.reveal_restored_caret(complete);
             }
-            DocEvent::PageReady => {} // the canvas draws from the shared cache
+            DocEvent::PageReady => {} // `doc_events` asks for a frame instead
         }
         Task::none()
     }
@@ -5426,7 +5332,7 @@ impl App {
         task
     }
 
-    /// Reads `path` and replaces the open document with it. Parsing runs on the UI thread;
+    /// Reads `path` and replaces the open document with it. Parsing runs on the UI thread,
     /// an ODT or DOCX opens in well under a second (the budget is in PLAN §2) and the dialog
     /// is already modal.
     fn open_path(&mut self, path: PathBuf) -> Task<Message> {
@@ -5480,7 +5386,7 @@ impl App {
         self.doc = Some(doc);
         self.reveal_caret_pending = restored;
         self.remember_recent(&path);
-        self.disk_stamp = libertum_library::DiskStamp::of(&path).ok().flatten();
+        self.disk_stamp = DiskStamp::of(&path).ok().flatten();
         let checklist = context.checklist(&path);
         let characters = context.characters(&path);
         let audio = context.audio(&path);
@@ -5525,7 +5431,7 @@ impl App {
         self.refresh_document();
         self.refresh_view();
         self.refresh_format();
-        Task::run(events, Message::Doc)
+        doc_events(self.doc.as_ref(), events)
     }
 
     // ------------------------------------------------------------ scrolling and going home
@@ -5683,7 +5589,7 @@ impl App {
         self.refresh_document();
         self.refresh_view();
         self.refresh_format();
-        Task::run(events, Message::Doc)
+        doc_events(self.doc.as_ref(), events)
     }
 
     // ------------------------------------------------------------ autosave and recovery
@@ -5774,7 +5680,7 @@ impl App {
         self.refresh_document();
         self.refresh_view();
         self.refresh_format();
-        Task::run(events, Message::Doc)
+        doc_events(self.doc.as_ref(), events)
     }
 
     fn discard_recovery(&mut self) {
@@ -6086,6 +5992,10 @@ impl App {
     /// Writes the document to `path`, unless the file on disk has changed since it was opened or
     /// last saved here (another device, a sync service): then the user chooses first.
     fn write_document(&mut self, path: PathBuf) -> Task<Message> {
+        if self.saving.is_some() {
+            self.save_next = self.doc.as_ref().map(|doc| (path, doc.id()));
+            return Task::none();
+        }
         let changed = self.file.as_ref() == Some(&path)
             && self
                 .disk_stamp
@@ -6098,7 +6008,7 @@ impl App {
     }
 
     /// The page each heading the table of contents lists is on, as the layout has it now.
-    /// Headings past where pagination has reached have no number yet and are left out; the
+    /// Headings past where pagination has reached have no number yet and are left out. The
     /// writer then saves those entries without one.
     fn toc_pages(&self) -> HashMap<libertum_model::BlockId, u32> {
         let Some(doc) = self.doc.as_ref() else {
@@ -6114,6 +6024,9 @@ impl App {
 
     /// Writes the document to `path` on a background task, in the format its extension names.
     fn write_document_forced(&mut self, path: PathBuf) -> Task<Message> {
+        if self.saving.is_some() {
+            return self.write_document(path);
+        }
         // An "updated date and time" field shows this save, and the save time itself is part
         // of what a native document keeps.
         let now = now_seconds();
@@ -6136,6 +6049,7 @@ impl App {
         let Some(doc) = self.doc.as_ref() else {
             return Task::none();
         };
+        let written = Box::new(self.written());
         // Clone now: the write runs after this message, on a task.
         let document = doc.document().clone();
         let target = Format::for_path(&path);
@@ -6156,14 +6070,17 @@ impl App {
         }
         writer.set_audio(audio.clone());
         // A native save also records how the document was being read.
-        writer.set_view(ViewState {
+        let view = ViewState {
             pageless: self.state.pageless,
             zoom_percent: self.metrics().percent(),
             caret: self.current_caret(),
-        });
+        };
+        writer.set_view(view.clone());
+        self.saving = Some(view);
         Task::perform(
             async move {
                 let result = writer.save(&path);
+                let result = result.map(|()| DiskStamp::of(&path).ok().flatten());
                 if result.is_ok() && target != Format::Native {
                     write_checklist_sidecar(&path, &checklist);
                     write_characters_sidecar(&path, &characters);
@@ -6171,13 +6088,42 @@ impl App {
                 }
                 (path, result)
             },
-            |(path, result)| Message::Saved { path, result },
+            move |(path, result)| Message::Saved {
+                path,
+                written: written.clone(),
+                result,
+            },
         )
     }
 
-    fn on_saved(&mut self, path: PathBuf, result: Result<(), String>) -> Task<Message> {
+    /// What a save of the open document as it is now would write.
+    fn written(&self) -> Written {
+        let doc = self.doc.as_ref();
+        Written {
+            doc: doc.map(|doc| (doc.id(), doc.document().revision())),
+            checklist: self.checklist.list.clone(),
+            characters: self.characters.list.clone(),
+            music: self.music.list.clone(),
+        }
+    }
+
+    fn on_saved(
+        &mut self,
+        path: PathBuf,
+        written: Written,
+        result: Result<Option<DiskStamp>, String>,
+    ) -> Task<Message> {
+        let view = self.saving.take();
+        let exit = self.exit_after_save.take();
+        let open = self.doc.as_ref().map(DocView::id);
+        let next = self.save_next.take().filter(|(_, id)| Some(*id) == open);
+        // Writing a long document takes a moment, in which the writer can go on typing.
+        let mut edited = true;
         match result {
-            Ok(()) => {
+            // The document that was saved has been closed since; this one is not in that file.
+            Ok(_) if written.doc.map(|(id, _)| id) != open => {}
+            Ok(stamp) => {
+                edited = written != self.written();
                 let format = Format::for_path(&path);
                 let same_format = self
                     .file_context
@@ -6186,38 +6132,67 @@ impl App {
                 if !same_format {
                     // A new document, or a Save As into the other format: from here on the
                     // document keeps a package of its own for future saves.
-                    let document = self
-                        .doc
-                        .as_ref()
-                        .map(|doc| doc.document().clone())
-                        .unwrap_or_default();
-                    self.file_context = Some(FileContext::new(format, document));
+                    self.file_context = Some(FileContext::new(format, Document::new()));
                 }
                 self.remember_recent(&path);
                 self.remember_language_for_path(&path);
-                self.disk_stamp = libertum_library::DiskStamp::of(&path).ok().flatten();
-                // The view a native save recorded is the one being used now.
-                self.saved_view = (format == Format::Native).then(|| self.current_view());
+                self.disk_stamp = stamp;
+                self.saved_view =
+                    (format == Format::Native).then(|| view.unwrap_or_else(|| self.current_view()));
                 self.file = Some(path);
-                self.dirty = false;
+                self.dirty = edited;
                 self.autosave_pending = None;
                 self.autosave_done = None;
                 self.last_autosave_at = None;
-                self.modal = None;
-                // The document is safe on disk, so the snapshot is no longer needed.
-                recovery::clear(&self.recovery_dir);
-                match self.after_save.take() {
-                    Some(pending) => self.perform(pending),
-                    None => Task::none(),
+                if !edited {
+                    // The document is safe on disk, so the snapshot is no longer needed.
+                    recovery::clear(&self.recovery_dir);
+                    // So is a question about unsaved changes asked while it was being written.
+                    if let Some(Modal::Unsaved { pending }) = &self.modal {
+                        self.after_save = Some(pending.clone());
+                        self.modal = None;
+                    }
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "could not save the document");
-                self.after_save = None;
-                self.modal = Some(Modal::Error(format!("{} {error}", s::SAVE_FAILED)));
-                Task::none()
+                if next.is_none() {
+                    self.after_save = None;
+                    self.modal = Some(Modal::Error(format!("{} {error}", s::SAVE_FAILED)));
+                    return Task::none();
+                }
             }
         }
+        if let Some((path, _)) = next
+            && (edited || self.file.as_ref() != Some(&path))
+        {
+            let task = self.write_document(path);
+            // Not when it stopped to ask about a file changed on disk.
+            self.exit_after_save = exit.filter(|_| self.saving.is_some());
+            return task;
+        }
+        if let Some(asked) = exit {
+            if asked == self.written() {
+                return self.perform(Pending::Close);
+            }
+            self.after_save = Some(Pending::Close);
+        } else if written.doc.map(|(id, _)| id) != open {
+            return Task::none();
+        }
+        match self.after_save.take() {
+            Some(pending) if edited => {
+                self.modal = Some(Modal::Unsaved { pending });
+                Task::none()
+            }
+            Some(pending) => self.perform(pending),
+            None => Task::none(),
+        }
+    }
+
+    /// Whether to put off quitting until the running save is done. Asking again quits at once,
+    /// so a drive that has stopped answering cannot keep the window open.
+    fn quits_after_save(&mut self) -> bool {
+        self.saving.is_some() && self.exit_after_save.replace(self.written()).is_none()
     }
 
     fn on_close_request(&mut self) -> Task<Message> {
@@ -6225,6 +6200,9 @@ impl App {
             self.modal = Some(Modal::Unsaved {
                 pending: Pending::Close,
             });
+            return Task::none();
+        }
+        if self.quits_after_save() {
             return Task::none();
         }
         recovery::clear(&self.recovery_dir);
@@ -6323,7 +6301,7 @@ impl App {
     /// file changed on disk since it was opened, or if there are unsaved edits (a save writes
     /// the view too, and Don't Save means Don't Save).
     fn persist_view(&mut self) {
-        if self.doc.is_none() || self.dirty {
+        if self.doc.is_none() || self.dirty || self.saving.is_some() {
             return;
         }
         let Some(path) = self.file.clone() else {
@@ -6342,12 +6320,14 @@ impl App {
         {
             return;
         }
-        let result = Native::open(&path)
+        let result = std::fs::read(&path)
             .map_err(|error| error.to_string())
-            .and_then(|mut native| {
-                native.set_view(view.clone());
+            .and_then(|bytes| {
+                Native::replace_view(&bytes, &view).map_err(|error| error.to_string())
+            })
+            .and_then(|bytes| {
                 libertum_library::save_atomic(&path, |temporary| {
-                    native.save(temporary).map_err(|error| error.to_string())
+                    std::fs::write(temporary, &bytes).map_err(|error| error.to_string())
                 })
                 .map_err(|error| match error {
                     libertum_library::SaveError::Write(message) => message,
@@ -6357,7 +6337,7 @@ impl App {
             });
         match result {
             Ok(()) => {
-                self.disk_stamp = libertum_library::DiskStamp::of(&path).ok().flatten();
+                self.disk_stamp = DiskStamp::of(&path).ok().flatten();
                 self.saved_view = Some(view);
             }
             Err(error) => {
@@ -6458,6 +6438,10 @@ impl App {
     fn perform(&mut self, pending: Pending) -> Task<Message> {
         match pending {
             Pending::Close => {
+                self.save_next = None;
+                if self.quits_after_save() {
+                    return Task::none();
+                }
                 recovery::clear(&self.recovery_dir);
                 self.exit_app()
             }
@@ -6520,19 +6504,35 @@ impl App {
         look::app_theme(self.scheme())
     }
 
+    /// Every frame starts by clearing the window to one colour, so that is the colour behind the
+    /// pages and no view fills the same area again. In focus mode it is the paper itself, so the
+    /// words sit on one surface instead of on a page over a separate background. It has to stay
+    /// opaque: a see-through window is always redrawn whole.
+    pub fn style(&self, theme: &Theme) -> iced::theme::Style {
+        let background_color = match &self.doc {
+            Some(doc) if self.state.focus && self.beta.is_none() => {
+                crate::pagetheme::paper(self.settings.page_theme, doc.editor().page_colour())
+                    .map_or(iced::Color::WHITE, |[r, g, b, _]| {
+                        iced::Color::from_rgb8(r, g, b)
+                    })
+            }
+            _ => Tokens::of(self.scheme()).canvas,
+        };
+        iced::theme::Style {
+            background_color,
+            ..iced::theme::default(theme)
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             event::listen_with(key_event),
             iced::system::theme_changes().map(Message::SystemTheme),
-            window::close_requests().map(|_| Message::CloseRequested),
         ];
         let autoscrolling = self.autoscroll.as_ref().is_some_and(AutoScroll::active);
         let needs_frames = autoscrolling || self.bench.is_some() || self.state.sidebar_animating();
         if needs_frames {
             subs.push(window::frames().map(Message::Frame));
-        }
-        if self.blinking(Instant::now()) {
-            subs.push(Subscription::run(blink_ticks).map(Message::BlinkTick));
         }
         // The performance overlay measures real frames: pause it when unfocused so a hidden
         // window does not burn battery redrawing continuously.
@@ -6587,38 +6587,15 @@ impl App {
         Subscription::batch(subs)
     }
 
-    /// The blink timer runs while a document has keyboard focus and caret activity was
-    /// recent; otherwise the caret is solid and nothing ticks.
-    fn blinking(&self, now: Instant) -> bool {
-        self.doc.is_some()
-            && self.canvas_focused
-            && self.window_focused
-            && now.saturating_duration_since(self.caret_activity) < BLINK_TIMEOUT
-    }
-
-    fn on_blink_tick(&mut self, now: Instant) {
-        let was = self.caret_on;
-        if !self.blinking(now)
-            || now.saturating_duration_since(self.caret_activity) < BLINK_INTERVAL
-        {
-            self.caret_on = true;
-            if was {
-                self.skip_this_update = true;
-            }
-            return;
-        }
-        self.caret_on = !self.caret_on;
+    /// The activity the caret blinks after, while the document has the keyboard. Without focus
+    /// the caret is solid and nothing asks for frames.
+    fn blinking_since(&self) -> Option<Instant> {
+        (self.canvas_focused && self.window_focused).then_some(self.caret_activity)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let is_outer = self.update_depth == 0;
         self.update_depth += 1;
-        // Strips the last frame already showed need no second frame.
-        let already_drawn = matches!(message, Message::Doc(DocEvent::PageReady))
-            && self
-                .doc
-                .as_ref()
-                .is_some_and(|doc| doc.source.ready_strips_are_drawn());
         let revision = |app: &Self| app.doc.as_ref().map(|d| (d.id(), d.document().revision()));
         let before = revision(self);
         if is_outer {
@@ -6631,9 +6608,7 @@ impl App {
         if is_outer {
             self.live_scroll.publish(self.motion());
             iced_winit::pointer::set_broadcast_moves(self.state.sidebar_dragging);
-            if already_drawn {
-                self.skip_this_update = true;
-            } else if !self.skip_this_update
+            if !self.skip_this_update
                 && before.is_some()
                 && revision(self) != before
                 && self.visible_strips_pending()
@@ -6717,6 +6692,25 @@ impl App {
                     }
                     return Task::none();
                 }
+                // A save that was running when the reader opened is of the writer's document.
+                Message::Saved { .. } => {
+                    if self.after_save.is_some()
+                        || self.exit_after_save.is_some()
+                        || self.save_next.is_some()
+                    {
+                        self.beta_close();
+                    } else if let Message::Saved {
+                        path,
+                        written,
+                        result,
+                    } = message
+                    {
+                        self.swap_reader();
+                        let task = self.on_saved(path, *written, result);
+                        self.swap_reader();
+                        return task;
+                    }
+                }
                 other if !beta_allows(other) => return Task::none(),
                 _ => {}
             }
@@ -6735,8 +6729,6 @@ impl App {
         ) {
             // Typing, clicking or editing shows the caret and restarts the blink window.
             self.caret_activity = started;
-            self.caret_on = true;
-            note_caret_activity(started);
         }
         // Messages that can move the selection or change the text it covers refresh the
         // inspector's character formatting afterwards.
@@ -6807,7 +6799,6 @@ impl App {
                 | Message::PasteText(_)
                 | Message::PasteTextPlain(_)
                 | Message::Frame(_)
-                | Message::BlinkTick(_)
                 | Message::SpellTick
                 | Message::ChecklistTick
                 | Message::SpellChecked { .. }
@@ -6912,20 +6903,8 @@ impl App {
             Message::ToggleInspector(kind) => {
                 self.state.open_menu = None;
                 self.state.toggle_inspector(kind);
-                let stamp = self.pane_stamp();
-                if self.state.inspector == Inspector::Headers && self.state.sidebar_visible {
-                    self.headings = self.headings();
-                    self.pane_stamps[0] = stamp;
-                }
-                if self.state.inspector == Inspector::Notes && self.state.sidebar_visible {
-                    self.notes = self.notes();
-                    self.pane_stamps[1] = stamp;
-                    self.refresh_checklist(true);
-                }
-                if self.state.inspector == Inspector::Bookmarks && self.state.sidebar_visible {
-                    self.bookmarks = self.bookmarks();
-                    self.pane_stamps[2] = stamp;
-                }
+                self.refresh_checklist(true);
+                self.refresh_panes();
                 if self.format_dirty {
                     self.refresh_format();
                 }
@@ -8425,7 +8404,11 @@ impl App {
                 self.settings.chapter_headings = levels;
                 self.save_settings();
             }
-            Message::Saved { path, result } => return self.on_saved(path, result),
+            Message::Saved {
+                path,
+                written,
+                result,
+            } => return self.on_saved(path, *written, result),
             Message::CloseRequested => return self.on_close_request(),
             Message::ModalChoice(choice) => return self.on_modal_choice(choice),
             Message::CreateDocument(id) => {
@@ -8688,7 +8671,6 @@ impl App {
                 self.window_width = size.width;
                 self.window_height = size.height;
             }
-            Message::BlinkTick(now) => self.on_blink_tick(now),
             Message::WindowFocus(focused) => {
                 let changed = self.window_focused != focused;
                 self.window_focused = focused;
@@ -8697,22 +8679,14 @@ impl App {
                 iced_winit::frame_cap::set_background(
                     !focused && self.bench.is_none() && self.autoscroll.is_none(),
                 );
-                if focused && self.system_mode == theme::Mode::None {
-                    // No live signal from the system: look again, as the user may have switched
-                    // the desktop's theme while Libertum was behind other windows.
-                    let detect = Self::detect_fallback_theme();
-                    self.caret_on = true;
-                    let now = Instant::now();
-                    self.caret_activity = now;
-                    note_caret_activity(now);
-                    return detect;
-                }
                 if focused {
-                    // Back in front: a solid caret that blinks for the usual few seconds.
-                    self.caret_on = true;
-                    let now = Instant::now();
-                    self.caret_activity = now;
-                    note_caret_activity(now);
+                    // Back in front: the caret blinks for the usual few seconds.
+                    self.caret_activity = Instant::now();
+                    if self.system_mode == theme::Mode::None {
+                        // No live signal from the system: look again, as the user may have
+                        // switched the desktop's theme while Libertum was behind other windows.
+                        return Self::detect_fallback_theme();
+                    }
                 } else if self.dirty {
                     // Leaving the window is when work is most at risk: snapshot it now
                     // (rate-limited on large docs to prevent rapid Alt-Tab thrashing).
@@ -8953,6 +8927,7 @@ impl App {
                     self.refresh_checklist(true);
                     return self.scroll_timeline_later();
                 }
+                self.refresh_panes();
             }
             Message::ChecklistDraft(text) => self.checklist.draft = text,
             Message::ChecklistAdd => {
@@ -9515,6 +9490,7 @@ impl App {
         self.state.toggle_sidebar();
         // A sidebar that was hidden did not follow the document: catch up on showing it.
         self.refresh_checklist(true);
+        self.refresh_panes();
         if self.format_dirty {
             self.refresh_format();
         }
@@ -9580,8 +9556,8 @@ impl App {
     }
 
     /// Format inspector controls. Character and paragraph formatting act on the document's
-    /// selection; without a document (the home screen, some tests) only the inspector state
-    /// changes. Ligatures are bound here per selection; the document-wide switches live in
+    /// selection. Without a document (the home screen, some tests) only the inspector state
+    /// changes. Ligatures are bound here per selection. The document-wide switches live in
     /// [`apply_document`].
     fn apply_format(&mut self, msg: FormatMsg) {
         if matches!(msg, FormatMsg::ToggleFontAdvanced) {
@@ -9983,7 +9959,7 @@ impl App {
     }
 
     /// Shows the selection's character formatting in the inspector (uniform values, or the
-    /// mixed state). O(1) for a caret; O(selected runs) for a selection.
+    /// mixed state). O(1) for a caret. O(selected runs) for a selection.
     /// The format a save would use: the file's, else the Settings default (an imported EPUB
     /// is never written back, so it is saved like a new document).
     fn save_format(&self) -> Format {
@@ -10709,7 +10685,6 @@ impl App {
         let (compare_added, compare_removed) = self.compare_rects();
         // The canvas uses the geometry the document is laid out with, so a page-setup change
         // resizes the pages as soon as `DocView` has re-paginated.
-        let caret_rect = doc.caret_rect();
         let (geometries, used_heights) = doc.page_views();
         let canvas = canvas::view(
             CanvasProps {
@@ -10728,10 +10703,10 @@ impl App {
                     },
                     doc.editor().page_colour(),
                 ),
-                caret: caret_rect.filter(|_| self.caret_on),
+                caret: doc.caret_rect(),
+                caret_activity: self.blinking_since(),
                 ime_enabled: self.canvas_focused && self.state.editing.is_none(),
                 caret_style: doc.caret_style(),
-                ime_caret: caret_rect,
                 vertical_text: doc.is_vertical(),
                 composition_vertical: doc.is_vertical() && !doc.caret_in_upright_cell(),
                 selection: doc.selection_rects_on(self.pages_near_view()),
@@ -10756,24 +10731,7 @@ impl App {
             },
             Message::Canvas,
         );
-        // In focus mode the window behind the text is the paper itself, so the words sit on one
-        // surface instead of on a page over a separate background.
-        let canvas_colour = if focus {
-            crate::pagetheme::paper(self.settings.page_theme, doc.editor().page_colour())
-                .map_or(iced::Color::WHITE, |[r, g, b, _]| {
-                    iced::Color::from_rgb8(r, g, b)
-                })
-        } else {
-            t.canvas
-        };
-        let mut canvas_stack = stack![
-            container(canvas)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_| container::background(canvas_colour))
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let mut canvas_stack = stack![canvas].width(Length::Fill).height(Length::Fill);
         if self.state.show_word_count && self.beta.is_none() && !focus {
             canvas_stack = canvas_stack.push(self.word_count_pill(t));
         }
@@ -10846,21 +10804,15 @@ impl App {
             main = main.push(sidebar);
         }
 
-        let page = if self.beta.is_some() {
-            column![self.beta_bar(t), main]
+        let bar = if self.beta.is_some() {
+            self.beta_bar(t)
         } else if focus {
-            column![crate::focus::bar(&self.state, t), main]
+            crate::focus::bar(&self.state, t)
         } else {
-            column![
-                toolbar::view(&self.state, self.metrics().percent(), t),
-                main,
-            ]
+            toolbar::view(&self.state, self.metrics().percent(), t)
         };
-        let base: Element<'_, Message> = container(page)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::background(t.chrome))
-            .into();
+        // The bar and the panels paint their own background; the rest is the window's (`style`).
+        let base: Element<'_, Message> = column![bar, main].into();
 
         let base: Element<'_, Message> = match self.state.open_menu {
             None => base,
@@ -12306,7 +12258,7 @@ impl App {
     }
 
     /// The full names the story itself uses, from the whole document's text. Cached for the
-    /// open document at its current revision; a document that is not the open one (or a
+    /// open document at its current revision. A document that is not the open one (or a
     /// revision not seen before) is scanned afresh, so the answer is always what a fresh scan
     /// gives.
     fn story_names(&self, document: &Document) -> libertum_export::NameBook {
@@ -12335,9 +12287,9 @@ impl App {
     }
 
     /// The tags suggested for one chapter, in this order: the writer's vocabulary ranked
-    /// against it; then (when the setting is on) pairings remembered from earlier use, and the
+    /// against it. Then (when the setting is on) pairings remembered from earlier use, and the
     /// characters, pairings and phrases found in its own text, with names resolved to the full
-    /// names the whole document (or the library) uses; then library and starter-list tags whose
+    /// names the whole document (or the library) uses. Then library and starter-list tags whose
     /// words the chapter keeps using. A tag is never offered twice.
     fn chapter_suggestions(
         &self,
@@ -13644,7 +13596,7 @@ fn tier_pill_colours(tier: crate::quality::Tier) -> (iced::Color, iced::Color) {
     }
 }
 
-/// Appends the fallback format's extension when the user typed one the app does not write;
+/// Appends the fallback format's extension when the user typed one the app does not write,
 /// an existing `.docx`, `.odt`, `.md` or `.rtf` is kept.
 /// Whether a path has one of the extensions the app opens (used for drag and drop, where
 /// the user may drop anything).
@@ -13846,6 +13798,20 @@ fn cursor_position() -> (f32, f32) {
     iced_winit::pointer::position()
 }
 
+/// Listens to the worker threads of `doc`.
+///
+/// Finished strips only ask for a frame, as the canvas draws them from the shared cache: a message
+/// would have the whole window built again. Strips the last frame already showed need no frame.
+fn doc_events(doc: Option<&DocView>, events: UnboundedReceiver<DocEvent>) -> Task<Message> {
+    use iced_winit::runtime::{Action, task, window::Action::RedrawAll};
+    let drawn = doc.map(|doc| doc.source.ready_strips_are_drawn());
+    Task::stream(events).then(move |event| match event {
+        DocEvent::PageReady if drawn.as_ref().is_some_and(|drawn| drawn()) => Task::none(),
+        DocEvent::PageReady => task::effect(Action::Window(RedrawAll)),
+        event => Task::done(Message::Doc(event)),
+    })
+}
+
 /// The pointer while the sidebar's edge is held: where it is, and when it is let go.
 fn sidebar_drag_event(
     event: Event,
@@ -13865,14 +13831,9 @@ fn sidebar_drag_event(
 
 fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
     match event {
-        Event::Keyboard(key) => {
+        // Key releases and modifier changes do not get here (`iced_winit::is_broadcast`).
+        Event::Keyboard(key @ keyboard::Event::KeyPressed { .. }) => {
             crate::palm::note_key(&key);
-            // `on_keyboard` and `shortcuts::from_event` only act on `KeyPressed`; forwarding
-            // `KeyReleased` or `ModifiersChanged` would only wake `update`, run `refresh_format`
-            // and trigger a redundant UI + GPU redraw for every keystroke.
-            if !matches!(key, keyboard::Event::KeyPressed { .. }) {
-                return None;
-            }
             let shortcut = shortcuts::from_event(&key);
             // A text field (the Find bar, an inspector field) used this key: typing, Enter,
             // Backspace, the arrows, or Ctrl/Cmd+A, C, X and V. It is not for the document,
@@ -13883,9 +13844,11 @@ fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option
                     .filter(|shortcut| *shortcut == Shortcut::CloseMenu)
                     .map(Message::Shortcut);
             }
-            Some(shortcut.map_or(Message::Keyboard(key.clone()), Message::Shortcut))
+            Some(shortcut.map_or(Message::Keyboard(key), Message::Shortcut))
         }
         Event::InputMethod(event) => Some(Message::Ime(event)),
+        // Here and not in a subscription of its own, which every key would wake too.
+        Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
         Event::Window(window::Event::Rescaled(sf)) => Some(Message::ScaleFactor(sf)),
         Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
         Event::Window(window::Event::Focused) => Some(Message::WindowFocus(true)),
@@ -14013,7 +13976,6 @@ fn beta_allows(message: &Message) -> bool {
             | Message::Canvas(_)
             | Message::Doc(_)
             | Message::Frame(_)
-            | Message::BlinkTick(_)
             | Message::WindowResized(_)
             | Message::WindowFocus(_)
             | Message::ScaleFactor(_)

@@ -14,7 +14,7 @@
 //! | more than 30% below | [`Tier::Third`] |
 //!
 //! The limit is the rate the frame cap actually delivers on the display (see
-//! [`deliverable_fps`]), or the display's refresh rate with no cap; when neither is known it is
+//! [`deliverable_fps`]), or the display's refresh rate with no cap. When neither is known it is
 //! the best rate seen so far. The rate is sampled over [`WINDOW`] of continuous scrolling.
 //!
 //! Going down takes [`SLOW_WINDOWS`] slow samples in a row. Going back up takes
@@ -151,7 +151,7 @@ impl Sampler {
         *self = Self::default();
     }
 
-    /// Records a frame; returns the rate in frames per second when a window has just closed.
+    /// Records a frame. Returns the rate in frames per second when a window has just closed.
     pub fn frame(&mut self, now: Instant) -> Option<f32> {
         if let Some(last) = self.last_frame
             && now.saturating_duration_since(last) > PAUSE
@@ -178,7 +178,7 @@ impl Sampler {
 
 /// The rate a frame cap of `cap` actually delivers on a display refreshing at `display` Hz.
 ///
-/// A cap close to the refresh rate divided by a whole number is paced as exactly that; any other
+/// A cap close to the refresh rate divided by a whole number is paced as exactly that. Any other
 /// is paced on its own clock (see `iced_winit::frame_cap::slot_interval`). Neither goes above the
 /// refresh rate. Without a known display the cap is taken at its word.
 pub fn deliverable_fps(cap: u32, display: Option<f32>) -> f32 {
@@ -226,7 +226,7 @@ pub struct Governor {
 }
 
 impl Governor {
-    /// `saved` is the tier from the settings; `None` is a first run.
+    /// `saved` is the tier from the settings. `None` is a first run.
     pub fn new(saved: Option<Tier>) -> Self {
         Self {
             tier: saved.unwrap_or_default(),

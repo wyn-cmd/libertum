@@ -9,11 +9,12 @@
 //! attribute (`<p align="center">`), which AO3 is understood to accept where it strips
 //! `style`. The EPUB chapters leave it out: `align` is not valid in EPUB's XHTML.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 use libertum_model::{
-    Block, BoxKind, Document, ListStyle, Paragraph, ResolvedChar, StyleId, Table, VerticalAlign,
+    Align, Block, BoxKind, Document, InlineImage, ListItem, ListStyle, MediaKind, MediaLink,
+    Paragraph, ResolvedChar, StyleId, Table, VerticalAlign,
 };
 
 use crate::{Chapter, chapter_blocks};
@@ -41,7 +42,7 @@ pub struct ChapterHtml {
 /// The AO3 fragment for one chapter: its body only, with the chapter heading left out (AO3
 /// has a separate title field). Pastes into AO3's HTML editor as-is.
 pub fn ao3_fragment(document: &Document, chapter: &Chapter) -> String {
-    render(document, chapter, None, true, QrOutput::default()).body
+    ao3_fragment_qr(document, chapter, QrOutput::default())
 }
 
 /// [`ao3_fragment`] with QR codes written as a picture from `service`, when there is one.
@@ -54,8 +55,11 @@ pub fn ao3_fragment_with(
     chapter: &Chapter,
     service: Option<libertum_qr::Service>,
 ) -> String {
-    let qr = service.map_or(QrOutput::default(), QrOutput::Picture);
-    render(document, chapter, None, true, qr).body
+    ao3_fragment_qr(
+        document,
+        chapter,
+        service.map_or_else(QrOutput::default, QrOutput::Picture),
+    )
 }
 
 /// What an AO3 fragment holds where a QR code is.
@@ -137,25 +141,17 @@ pub fn ao3_chapter_items(
                 .flat_map(|table| table.box_body())
                 .map(|paragraph| Block::Paragraph(paragraph.clone()))
                 .collect();
-            if body.iter().all(|block| {
+            let has_text = |block: &Block| {
                 block
                     .as_paragraph()
-                    .is_none_or(|paragraph| paragraph.text().trim().is_empty())
-            }) {
+                    .is_some_and(|paragraph| !paragraph.text().trim().is_empty())
+            };
+            if !body.iter().any(has_text) {
                 return None;
             }
-            let mut renderer = Renderer {
-                document,
-                image_prefix: None,
-                align_attr: true,
-                qr,
-                skip_qr: false,
-                images: Vec::new(),
-                image_names: HashMap::new(),
-            };
-            let refs: Vec<&Block> = body.iter().collect();
+            let mut renderer = Renderer::new(document, None, true, qr);
             let mut html = String::new();
-            renderer.blocks(&refs, &mut html);
+            renderer.blocks(&body.iter().collect::<Vec<_>>(), &mut html);
             let words = body.iter().map(Block::word_count).sum();
             Some(ChapterItem { kind, html, words })
         })
@@ -183,29 +179,15 @@ fn render<'a>(
     // The chapter's own heading is its title: AO3 shows the title separately and EPUB
     // writes its own `<h1>` from it.
     let skip = usize::from(chapter.level.is_some());
-    let mut renderer = Renderer {
-        document,
-        image_prefix,
-        align_attr,
-        qr,
-        skip_qr: false,
-        images: Vec::new(),
-        image_names: HashMap::new(),
-    };
+    let mut renderer = Renderer::new(document, image_prefix, align_attr, qr);
     let mut body = String::new();
-    let rest = &blocks[skip.min(blocks.len())..];
+    let mut rest = blocks[skip.min(blocks.len())..].to_vec();
     if align_attr {
         // The AO3 form: the summary and the notes have fields of their own on AO3, so the
         // chapter items come out of the chapter text (see [`ao3_chapter_items`]).
-        let kept: Vec<&Block> = rest
-            .iter()
-            .copied()
-            .filter(|block| !is_chapter_item(block))
-            .collect();
-        renderer.blocks(&kept, &mut body);
-    } else {
-        renderer.blocks(rest, &mut body);
+        rest.retain(|block| !is_chapter_item(block));
     }
+    renderer.blocks(&rest, &mut body);
     ChapterHtml {
         body,
         images: renderer.images,
@@ -215,47 +197,60 @@ fn render<'a>(
 /// File extensions a browser plays in a `video` element.
 const VIDEO_FILES: [&str; 5] = [".mp4", ".webm", ".ogv", ".ogg", ".m4v"];
 
-/// A linked picture as `img`; a linked video file as `video` with controls; any other video
+/// A linked picture as `img`. A linked video file as `video` with controls. Any other video
 /// address (a streaming site's page) as a link, since AO3 does not embed other sites' players.
-fn linked_media(link: &libertum_model::MediaLink, alt: &str, out: &mut String) {
+fn linked_media(link: &MediaLink, alt: &str, out: &mut String) {
     match link.kind {
-        libertum_model::MediaKind::Image => {
-            out.push_str("<img src=\"");
-            escape_attr_into(&link.url, out);
-            out.push('"');
-            if !alt.is_empty() {
-                out.push_str(" alt=\"");
-                escape_attr_into(alt, out);
-                out.push('"');
-            }
-            out.push_str(" />");
-        }
+        MediaKind::Image => img(&link.url, alt, out),
         // The file is the writer's own link; AO3 plays it with the browser's own controls.
-        libertum_model::MediaKind::Audio => {
-            out.push_str("<audio controls src=\"");
-            escape_attr_into(&link.url, out);
-            out.push_str("\"></audio>");
+        MediaKind::Audio => {
+            out.push_str("<audio controls");
+            attr("src", &link.url, out);
+            out.push_str("></audio>");
         }
-        libertum_model::MediaKind::Video => {
-            let path = link
-                .url
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+        MediaKind::Video => {
+            let path = link.url.split(['?', '#']).next().unwrap_or("");
+            let path = path.to_ascii_lowercase();
             if VIDEO_FILES.iter().any(|ext| path.ends_with(ext)) {
-                out.push_str("<video controls src=\"");
-                escape_attr_into(&link.url, out);
-                out.push_str("\"></video>");
+                out.push_str("<video controls");
+                attr("src", &link.url, out);
+                out.push_str("></video>");
             } else {
-                out.push_str("<a href=\"");
-                escape_attr_into(&link.url, out);
-                out.push_str("\">");
+                out.push_str("<a");
+                attr("href", &link.url, out);
+                out.push('>');
                 escape_into(if alt.is_empty() { &link.url } else { alt }, out);
                 out.push_str("</a>");
             }
         }
     }
+}
+
+/// An `img` element, with its description when it has one.
+fn img(src: &str, alt: &str, out: &mut String) {
+    out.push_str("<img");
+    attr("src", src, out);
+    if !alt.is_empty() {
+        attr("alt", alt, out);
+    }
+    out.push_str(" />");
+}
+
+/// One attribute, with the space before it and its value escaped.
+fn attr(name: &str, value: &str, out: &mut String) {
+    out.push_str(&format!(" {name}=\"{}\"", escape_attr(value)));
+}
+
+/// Whether a paragraph holds a QR code.
+fn holds_qr(p: &Paragraph) -> bool {
+    p.images().iter().any(|image| image.qr_text().is_some())
+}
+
+/// A list item and how many levels of its list lie above it.
+struct RankedItem<'a> {
+    paragraph: &'a Paragraph,
+    style: ListStyle,
+    rank: usize,
 }
 
 struct Renderer<'a> {
@@ -271,23 +266,38 @@ struct Renderer<'a> {
     image_names: HashMap<u64, String>,
 }
 
-impl Renderer<'_> {
+impl<'a> Renderer<'a> {
+    fn new(
+        document: &'a Document,
+        image_prefix: Option<&'a str>,
+        align_attr: bool,
+        qr: QrOutput<'a>,
+    ) -> Self {
+        Self {
+            document,
+            image_prefix,
+            align_attr,
+            skip_qr: false,
+            qr,
+            images: Vec::new(),
+            image_names: HashMap::new(),
+        }
+    }
+
     /// `<tag>`, or `<tag align="...">` when the paragraph is aligned and the output takes it.
     fn open(&self, tag: &str, p: &Paragraph) -> String {
-        let align = self
-            .align_attr
-            .then(|| {
-                self.document
-                    .styles
-                    .resolve_props(&p.props)
-                    .align
-                    .html_value()
-            })
-            .flatten();
-        match align {
+        let align = self.document.styles.resolve_props(&p.props).align;
+        match align.html_value().filter(|_| self.align_attr) {
             Some(value) => format!("<{tag} align=\"{value}\">"),
             None => format!("<{tag}>"),
         }
+    }
+
+    /// One paragraph as a whole element, after `open` (its start tag).
+    fn element(&mut self, open: &str, tag: &str, p: &Paragraph, out: &mut String) {
+        out.push_str(open);
+        out.push_str(&self.paragraph_inner(p));
+        out.push_str(&format!("</{tag}>\n"));
     }
 
     fn blocks(&mut self, blocks: &[&Block], out: &mut String) {
@@ -306,17 +316,14 @@ impl Renderer<'_> {
                 }
                 Block::Paragraph(p) if p.props.style == StyleId::QUOTE => {
                     out.push_str("<blockquote>\n");
-                    while i < blocks.len() {
-                        let Some(q) = blocks[i].as_paragraph() else {
-                            break;
-                        };
-                        if q.props.style != StyleId::QUOTE || q.props.toc_target.is_some() {
-                            break;
-                        }
-                        out.push_str(&self.open("p", q));
-                        let inner = self.paragraph_inner(q);
-                        out.push_str(&inner);
-                        out.push_str("</p>\n");
+                    let quotes = blocks[i..]
+                        .iter()
+                        .map_while(|block| block.as_paragraph())
+                        .take_while(|q| {
+                            q.props.style == StyleId::QUOTE && q.props.toc_target.is_none()
+                        });
+                    for q in quotes {
+                        self.element(&self.open("p", q), "p", q, out);
                         i += 1;
                     }
                     out.push_str("</blockquote>\n");
@@ -324,68 +331,46 @@ impl Renderer<'_> {
                 }
                 Block::Paragraph(p) if p.props.list.is_some() => {
                     let group = p.props.list.map(|list| list.group);
-                    let start = i;
-                    while i < blocks.len() {
-                        let Some(item) = blocks[i].as_paragraph() else {
-                            break;
-                        };
-                        let Some(list) = item.props.list else {
-                            break;
-                        };
-                        if Some(list.group) != group {
-                            break;
-                        }
-                        i += 1;
-                    }
-                    let items: Vec<&Paragraph> = blocks[start..i]
+                    let items: Vec<(&Paragraph, ListItem)> = blocks[i..]
                         .iter()
-                        .filter_map(|block| block.as_paragraph())
+                        .map_while(|block| block.as_paragraph())
+                        .map_while(|item| Some((item, item.props.list?)))
+                        .take_while(|(_, item)| Some(item.group) == group)
                         .collect();
                     self.list(&items, out);
+                    i += items.len();
                     wrote_anything = true;
                 }
                 Block::Paragraph(p) => {
                     if wrote_anything && (p.props.page_break_before || p.props.section_start) {
                         out.push_str("<hr />\n");
                     }
-                    let heading = p.props.outline_level;
-                    if let Some(level) = heading {
-                        let tag = level.clamp(1, 6);
-                        out.push_str(&self.open(&format!("h{tag}"), p));
-                        let inner = self.paragraph_inner(p);
-                        out.push_str(&inner);
-                        out.push_str(&format!("</h{tag}>\n"));
-                    } else if self.align_attr && p.images().iter().any(|i| i.qr_text().is_some()) {
+                    if let Some(level) = p.props.outline_level {
+                        let tag = format!("h{}", level.clamp(1, 6));
+                        self.element(&self.open(&tag, p), &tag, p, out);
+                    } else if self.align_attr && holds_qr(p) {
                         // QR codes are blocks of text, which cannot sit inside a paragraph:
                         // what else the line holds is a paragraph first, then each code.
                         self.skip_qr = true;
                         let inner = self.paragraph_inner(p);
                         self.skip_qr = false;
                         if !inner.trim().is_empty() {
-                            out.push_str(&self.open("p", p));
-                            out.push_str(&inner);
-                            out.push_str("</p>\n");
+                            out.push_str(&format!("{}{inner}</p>\n", self.open("p", p)));
                         }
                         let align = self.block_align(p);
-                        for image in p.images() {
-                            if let Some(text) = image.qr_text() {
-                                self.qr_block(text, align, out);
-                            }
+                        for text in p.images().iter().filter_map(InlineImage::qr_text) {
+                            self.qr_block(text, align, out);
                         }
                     } else if p.text().is_empty() && p.images().is_empty() {
                         out.push_str("<p><br /></p>\n");
                     } else {
                         // Plain HTML and EPUB have no `align` attribute to lean on, so a line
                         // holding a QR code carries its alignment (centred by default) as style.
-                        match self.block_align_of_qr(p) {
-                            Some(value) => {
-                                out.push_str(&format!("<p style=\"text-align:{value}\">"));
-                            }
-                            None => out.push_str(&self.open("p", p)),
-                        }
-                        let inner = self.paragraph_inner(p);
-                        out.push_str(&inner);
-                        out.push_str("</p>\n");
+                        let open = match self.block_align_of_qr(p) {
+                            Some(value) => format!("<p style=\"text-align:{value}\">"),
+                            None => self.open("p", p),
+                        };
+                        self.element(&open, "p", p, out);
                     }
                     wrote_anything = true;
                     i += 1;
@@ -426,9 +411,8 @@ impl Renderer<'_> {
         if cursor < text.len() {
             self.write_piece(paragraph, cursor, text.len(), &base, &mut out);
         }
-        while image_index < images.len() {
-            self.image(&images[image_index], &mut out);
-            image_index += 1;
+        for image in &images[image_index..] {
+            self.image(image, &mut out);
         }
         out
     }
@@ -451,10 +435,10 @@ impl Renderer<'_> {
     }
 
     /// `paragraph.text()[start..end]` with its character formatting, inside `<a href>` where a
-    /// link covers it. Only web and mail addresses are written; a link to a bookmark or to
+    /// link covers it. Only web and mail addresses are written. A link to a bookmark or to
     /// anything else is left as plain text, since a chapter fragment has no such targets.
     fn write_piece(
-        &mut self,
+        &self,
         paragraph: &Paragraph,
         start: usize,
         end: usize,
@@ -482,13 +466,10 @@ impl Renderer<'_> {
                 .find(|l| l.range.start <= pair[0] && pair[1] <= l.range.end && l.is_openable());
             match link {
                 Some(link) => {
-                    out.push_str("<a href=\"");
-                    escape_attr_into(link.url.trim(), out);
-                    out.push('"');
+                    out.push_str("<a");
+                    attr("href", link.url.trim(), out);
                     if !link.title.is_empty() {
-                        out.push_str(" title=\"");
-                        escape_attr_into(&link.title, out);
-                        out.push('"');
+                        attr("title", &link.title, out);
                     }
                     out.push('>');
                     self.write_text(&text[pair[0]..pair[1]], format, out);
@@ -499,31 +480,22 @@ impl Renderer<'_> {
         }
     }
 
-    fn write_text(&mut self, text: &str, format: &ResolvedChar, out: &mut String) {
-        let mut tags: Vec<(&str, &str)> = Vec::new();
-        if format.is_bold() {
-            tags.push(("<strong>", "</strong>"));
-        }
-        if format.italic {
-            tags.push(("<em>", "</em>"));
-        }
-        if format.underline {
-            tags.push(("<u>", "</u>"));
-        }
-        if format.strikethrough {
-            tags.push(("<s>", "</s>"));
-        }
-        match format.vertical {
-            VerticalAlign::Superscript => tags.push(("<sup>", "</sup>")),
-            VerticalAlign::Subscript => tags.push(("<sub>", "</sub>")),
-            VerticalAlign::Baseline => {}
-        }
-        for (open, _) in &tags {
-            out.push_str(open);
+    fn write_text(&self, text: &str, format: &ResolvedChar, out: &mut String) {
+        let tags = [
+            (format.is_bold(), "strong"),
+            (format.italic, "em"),
+            (format.underline, "u"),
+            (format.strikethrough, "s"),
+            (format.vertical == VerticalAlign::Superscript, "sup"),
+            (format.vertical == VerticalAlign::Subscript, "sub"),
+        ];
+        let used = tags.iter().filter(|(on, _)| *on).map(|(_, tag)| tag);
+        for tag in used.clone() {
+            out.push_str(&format!("<{tag}>"));
         }
         escape_into(text, out);
-        for (_, close) in tags.iter().rev() {
-            out.push_str(close);
+        for tag in used.rev() {
+            out.push_str(&format!("</{tag}>"));
         }
     }
 
@@ -531,16 +503,16 @@ impl Renderer<'_> {
     /// never justified), nothing for the default left.
     fn block_align(&self, p: &Paragraph) -> Option<&'static str> {
         match self.document.styles.resolve_props(&p.props).align {
-            libertum_model::Align::Justify | libertum_model::Align::Centre => Some("center"),
-            libertum_model::Align::End => Some("right"),
-            libertum_model::Align::Start => None,
+            Align::Justify | Align::Centre => Some("center"),
+            Align::End => Some("right"),
+            Align::Start => None,
         }
     }
 
     /// The alignment a paragraph holding a QR code is written with outside AO3, or `None` for
     /// a paragraph without one (and for left alignment, the default).
     fn block_align_of_qr(&self, p: &Paragraph) -> Option<&'static str> {
-        if self.align_attr || !p.images().iter().any(|i| i.qr_text().is_some()) {
+        if self.align_attr || !holds_qr(p) {
             return None;
         }
         self.block_align(p)
@@ -582,7 +554,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn image(&mut self, image: &libertum_model::InlineImage, out: &mut String) {
+    fn image(&mut self, image: &InlineImage, out: &mut String) {
         // A code in a paragraph is written after it as its own block (`skip_qr`); this is
         // for one in a list item or a table cell, where it has to go where the code is.
         if self.align_attr
@@ -596,7 +568,7 @@ impl Renderer<'_> {
         // A linked video is always a link to it; a linked picture points at its address in
         // an AO3 chapter, which cannot host files (an EPUB keeps the preview it holds).
         if let Some(link) = image.link()
-            && (link.kind != libertum_model::MediaKind::Image || self.image_prefix.is_none())
+            && (link.kind != MediaKind::Image || self.image_prefix.is_none())
         {
             linked_media(&link, &image.alt, out);
             return;
@@ -604,122 +576,69 @@ impl Renderer<'_> {
         let Some(prefix) = self.image_prefix else {
             return;
         };
-        let name = match self.image_names.get(&image.media.hash()) {
-            Some(name) => name.clone(),
-            None => {
-                let name = format!(
-                    "image-{:016x}.{}",
-                    image.media.hash(),
-                    image.media.format().extension()
-                );
-                self.image_names.insert(image.media.hash(), name.clone());
-                self.images.push(ImageAsset {
-                    name: name.clone(),
-                    bytes: image.media.bytes().to_vec(),
-                    mime: image.media.format().mime(),
-                });
-                name
-            }
-        };
-        out.push_str("<img src=\"");
-        escape_attr_into(&format!("{prefix}{name}"), out);
-        out.push('"');
-        if !image.alt.is_empty() {
-            out.push_str(" alt=\"");
-            escape_attr_into(&image.alt, out);
-            out.push('"');
-        }
-        out.push_str(" />");
+        let media = &image.media;
+        let name = self.image_names.entry(media.hash()).or_insert_with(|| {
+            let name = format!("image-{:016x}.{}", media.hash(), media.format().extension());
+            self.images.push(ImageAsset {
+                name: name.clone(),
+                bytes: media.bytes().to_vec(),
+                mime: media.format().mime(),
+            });
+            name
+        });
+        img(&format!("{prefix}{name}"), &image.alt, out);
     }
 
     /// A run of consecutive list items. Levels are ranked (0, 1, 2...) so a jump from level
     /// 0 to level 2 still nests one list inside the other.
-    fn list(&mut self, items: &[&Paragraph], out: &mut String) {
-        let mut ranks: Vec<u8> = items
+    fn list(&mut self, items: &[(&Paragraph, ListItem)], out: &mut String) {
+        let levels: BTreeSet<u8> = items.iter().map(|(_, item)| item.level).collect();
+        let ranked: Vec<RankedItem> = items
             .iter()
-            .filter_map(|p| p.props.list.map(|list| list.level))
+            .map(|(paragraph, item)| RankedItem {
+                paragraph,
+                style: item.style,
+                rank: levels.range(..item.level).count(),
+            })
             .collect();
-        ranks.sort_unstable();
-        ranks.dedup();
-        if ranks.is_empty() {
-            return;
-        }
-        self.list_level(items, &ranks, 0, out);
+        self.list_level(&ranked, 0, out);
     }
 
-    fn list_level(&mut self, items: &[&Paragraph], ranks: &[u8], rank: usize, out: &mut String) {
-        let rank_of = |level: u8| ranks.iter().position(|r| *r == level).unwrap_or(0);
+    fn list_level(&mut self, items: &[RankedItem], rank: usize, out: &mut String) {
         let mut i = 0;
-        while i < items.len() {
-            let Some(first) = items[i].props.list else {
-                i += 1;
-                continue;
-            };
-            let first_rank = rank_of(first.level);
-            if first_rank < rank {
-                return;
-            }
-            let style = first.style;
-            out.push_str(if style == ListStyle::Bullet {
-                "<ul>\n"
+        while i < items.len() && items[i].rank >= rank {
+            let style = items[i].style;
+            let tag = if style == ListStyle::Bullet {
+                "ul"
             } else {
-                "<ol>\n"
-            });
-            while i < items.len() {
-                let Some(item) = items[i].props.list else {
-                    break;
-                };
-                let item_rank = rank_of(item.level);
-                if item_rank < rank {
-                    break;
-                }
-                if item_rank > rank {
-                    // A jump with no item at this rank: the nested list belongs to the
-                    // previous item, or starts here.
-                    let start = i;
-                    while i < items.len()
-                        && rank_of(items[i].props.list.map_or(item.level, |l| l.level)) > rank
-                    {
-                        i += 1;
-                    }
-                    self.list_level(&items[start..i], ranks, rank + 1, out);
+                "ol"
+            };
+            out.push_str(&format!("<{tag}>\n"));
+            while i < items.len() && items[i].rank >= rank {
+                if items[i].rank > rank {
+                    // A jump with no item at this rank: the nested list starts here.
+                    i += self.nested_list(&items[i..], rank, out);
                     break;
                 }
-                if item.style != style {
+                if items[i].style != style {
                     break;
                 }
                 out.push_str("<li>");
-                let inner = self.paragraph_inner(items[i]);
-                out.push_str(&inner);
+                out.push_str(&self.paragraph_inner(items[i].paragraph));
                 i += 1;
-                if i < items.len()
-                    && rank_of(items[i].props.list.map_or(item.level, |l| l.level)) > rank
-                {
-                    let start = i;
-                    while i < items.len()
-                        && rank_of(items[i].props.list.map_or(item.level, |l| l.level)) > rank
-                    {
-                        i += 1;
-                    }
-                    self.list_level(&items[start..i], ranks, rank + 1, out);
-                }
+                i += self.nested_list(&items[i..], rank, out);
                 out.push_str("</li>\n");
             }
-            out.push_str(if style == ListStyle::Bullet {
-                "</ul>\n"
-            } else {
-                "</ol>\n"
-            });
-            if i >= items.len() {
-                break;
-            }
-            let Some(next) = items[i].props.list else {
-                break;
-            };
-            if rank_of(next.level) < rank {
-                break;
-            }
+            out.push_str(&format!("</{tag}>\n"));
         }
+    }
+
+    /// Writes the items `items` starts with that are nested deeper than `rank`, if any, as a
+    /// list of their own. Returns how many there were.
+    fn nested_list(&mut self, items: &[RankedItem], rank: usize, out: &mut String) -> usize {
+        let deeper = items.iter().take_while(|item| item.rank > rank).count();
+        self.list_level(&items[..deeper], rank + 1, out);
+        deeper
     }
 
     fn table(&mut self, table: &Table, out: &mut String) {
@@ -736,13 +655,9 @@ impl Renderer<'_> {
                 }
                 out.push('>');
                 for paragraph in &cell.paragraphs {
-                    if paragraph.props.toc_target.is_some() {
-                        continue;
+                    if paragraph.props.toc_target.is_none() {
+                        out.push_str(&format!("<p>{}</p>", self.paragraph_inner(paragraph)));
                     }
-                    out.push_str("<p>");
-                    let inner = self.paragraph_inner(paragraph);
-                    out.push_str(&inner);
-                    out.push_str("</p>");
                 }
                 out.push_str("</td>\n");
             }
@@ -766,13 +681,8 @@ fn escape_into(text: &str, out: &mut String) {
 }
 
 /// Escapes a value for a double-quoted HTML attribute.
-fn escape_attr(text: &str) -> String {
-    let mut out = String::new();
-    escape_attr_into(text, &mut out);
-    out
-}
-
-fn escape_attr_into(text: &str, out: &mut String) {
+pub(crate) fn escape_attr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -783,4 +693,5 @@ fn escape_attr_into(text: &str, out: &mut String) {
             _ => out.push(ch),
         }
     }
+    out
 }

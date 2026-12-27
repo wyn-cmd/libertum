@@ -32,7 +32,7 @@ pub struct CharFormat {
     pub highlight: Option<Option<[u8; 4]>>,
     /// Superscript or subscript (DOCX `w:vertAlign`, ODT `style:text-position`).
     pub vertical: Option<VerticalAlign>,
-    /// Extra space after each character, points; negative tightens (DOCX `w:spacing`, ODT
+    /// Extra space after each character, points. Negative tightens (DOCX `w:spacing`, ODT
     /// `fo:letter-spacing`).
     pub letter_spacing_pt: Option<f32>,
     /// Ligature use (DOCX `w14:ligatures`, ODT `fo:font-feature-settings`).
@@ -79,6 +79,20 @@ impl VerticalAlign {
     }
 }
 
+/// Clears each property of `$format` for which `$unwanted` says so, given that property of
+/// `$format` and of `$other`.
+macro_rules! clear_properties {
+    ($format:ident, $other:ident, $unwanted:path) => {
+        clear_properties!($format, $other, $unwanted: family, size_pt, weight, italic,
+            underline, strikethrough, colour, highlight, vertical, letter_spacing_pt, ligatures)
+    };
+    ($format:ident, $other:ident, $unwanted:path: $($field:ident),*) => {$(
+        if $unwanted(&$format.$field, &$other.$field) {
+            $format.$field = None;
+        }
+    )*};
+}
+
 impl CharFormat {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -99,6 +113,19 @@ impl CharFormat {
             letter_spacing_pt: over.letter_spacing_pt.or(self.letter_spacing_pt),
             ligatures: over.ligatures.or(self.ligatures),
         }
+    }
+
+    /// Clears every property that `other` does not set to the same value.
+    pub(crate) fn keep_common(&mut self, other: &CharFormat) {
+        clear_properties!(self, other, PartialEq::ne);
+    }
+
+    /// Clears every property that `strip` sets.
+    pub(crate) fn clear(&mut self, strip: &CharFormat) {
+        fn is_set<T>(_: &Option<T>, strip: &Option<T>) -> bool {
+            strip.is_some()
+        }
+        clear_properties!(self, strip, is_set);
     }
 
     pub fn bold() -> Self {
@@ -283,33 +310,24 @@ pub struct TabStop {
 }
 
 impl TabStop {
+    const fn new(position_pt: f32, kind: TabStopKind) -> Self {
+        Self { position_pt, kind }
+    }
     pub const fn left(position_pt: f32) -> Self {
-        Self {
-            position_pt,
-            kind: TabStopKind::Left,
-        }
+        Self::new(position_pt, TabStopKind::Left)
     }
     pub const fn right(position_pt: f32) -> Self {
-        Self {
-            position_pt,
-            kind: TabStopKind::Right,
-        }
+        Self::new(position_pt, TabStopKind::Right)
     }
     pub const fn centre(position_pt: f32) -> Self {
-        Self {
-            position_pt,
-            kind: TabStopKind::Centre,
-        }
+        Self::new(position_pt, TabStopKind::Centre)
     }
     pub const fn decimal(position_pt: f32) -> Self {
-        Self {
-            position_pt,
-            kind: TabStopKind::Decimal,
-        }
+        Self::new(position_pt, TabStopKind::Decimal)
     }
 }
 
-/// Upper bound on explicit stops per paragraph. DOCX allows more; an importer can keep the
+/// Upper bound on explicit stops per paragraph. DOCX allows more. An importer can keep the
 /// first eight and preserve the rest as unsupported XML (Phase 3).
 pub const MAX_TAB_STOPS: usize = 8;
 
@@ -331,10 +349,7 @@ impl Default for TabStops {
 impl TabStops {
     pub const fn new() -> Self {
         Self {
-            stops: [TabStop {
-                position_pt: 0.0,
-                kind: TabStopKind::Left,
-            }; MAX_TAB_STOPS],
+            stops: [TabStop::left(0.0); MAX_TAB_STOPS],
             len: 0,
         }
     }
@@ -343,14 +358,10 @@ impl TabStops {
     /// sits at that position.
     pub fn push(&mut self, stop: TabStop) -> bool {
         let len = usize::from(self.len);
-        if len >= MAX_TAB_STOPS
-            || self.stops[..len]
-                .iter()
-                .any(|s| s.position_pt == stop.position_pt)
-        {
+        if len >= MAX_TAB_STOPS || self.iter().any(|s| s.position_pt == stop.position_pt) {
             return false;
         }
-        let at = self.stops[..len]
+        let at = self
             .iter()
             .position(|s| s.position_pt > stop.position_pt)
             .unwrap_or(len);
@@ -378,7 +389,7 @@ impl TabStops {
 }
 
 /// Partial paragraph formatting: `None` inherits from the paragraph style. Lengths are
-/// points. Indents are measured from the margins; a negative first-line indent hangs.
+/// points. Indents are measured from the margins. A negative first-line indent hangs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ParaFormat {
@@ -398,7 +409,7 @@ pub struct ParaFormat {
     /// (DOCX `w:widowControl`, ODT `fo:widows` / `fo:orphans` of 2).
     pub widow_control: Option<bool>,
     /// Hyphenate words at line ends (document setting DOCX `w:autoHyphenation`, per
-    /// paragraph `w:suppressAutoHyphens`; ODT `fo:hyphenate`).
+    /// paragraph `w:suppressAutoHyphens`. ODT `fo:hyphenate`).
     pub hyphenate: Option<bool>,
     /// Border box (`Some(Borders::none())` clears a style's border).
     pub borders: Option<Borders>,
@@ -446,9 +457,9 @@ pub struct ResolvedPara {
     pub keep_together: bool,
     pub widow_control: bool,
     pub hyphenate: bool,
-    /// Border box; `None` draws nothing.
+    /// Border box. `None` draws nothing.
     pub borders: Option<Borders>,
-    /// Explicit tab stops; `None` uses the default stops (every half inch).
+    /// Explicit tab stops. `None` uses the default stops (every half inch).
     pub tab_stops: Option<TabStops>,
 }
 
@@ -515,7 +526,7 @@ impl StyleId {
 
 /// A named paragraph style. Its character formatting applies to every paragraph using it,
 /// under any direct formatting on the text.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParagraphStyle {
     /// The style's name in files (DOCX `w:name`, ODT `style:display-name`).
     pub name: String,
@@ -524,9 +535,9 @@ pub struct ParagraphStyle {
     pub char: CharFormat,
     pub para: ParaFormat,
     /// Style of the paragraph Return starts after this one (DOCX `w:next`, ODT
-    /// `style:next-style-name`); `None` keeps this style.
+    /// `style:next-style-name`). `None` keeps this style.
     pub next: Option<StyleId>,
-    /// Heading level for the table of contents (1 = chapter; DOCX `w:outlineLvl`, ODT
+    /// Heading level for the table of contents (1 = chapter, DOCX `w:outlineLvl`, ODT
     /// `style:default-outline-level`).
     pub outline_level: Option<u8>,
 }
@@ -548,7 +559,7 @@ impl Default for StyleSheet {
     }
 }
 
-/// Deepest `base` chain followed; deeper (or cyclic) chains stop there instead of looping.
+/// Deepest `base` chain followed. Deeper (or cyclic) chains stop there instead of looping.
 const MAX_STYLE_DEPTH: usize = 16;
 
 impl StyleSheet {
@@ -558,15 +569,12 @@ impl StyleSheet {
             name: name.to_owned(),
             base,
             char,
-            para: ParaFormat::default(),
-            next: None,
-            outline_level: None,
+            ..ParagraphStyle::default()
         };
         let body = Some(StyleId::BODY);
         let bold_sized = |size| CharFormat {
             size_pt: Some(size),
-            weight: Some(BOLD),
-            ..CharFormat::default()
+            ..CharFormat::bold()
         };
         // Headings: space above, kept with the text they introduce, followed by body text.
         let heading = |name: &str, size: f32, level: u8, before: f32| ParagraphStyle {
@@ -636,16 +644,9 @@ impl StyleSheet {
 
     /// The styles from `id` up its `base` chain (nearest first), bounded against cycles.
     fn chain(&self, id: StyleId) -> Vec<&ParagraphStyle> {
-        let mut chain = Vec::new();
-        let mut at = Some(id);
-        while let Some(s) = at.and_then(|i| self.get(i)) {
-            if chain.len() >= MAX_STYLE_DEPTH {
-                break;
-            }
-            chain.push(s);
-            at = s.base;
-        }
-        chain
+        std::iter::successors(self.get(id), |style| self.get(style.base?))
+            .take(MAX_STYLE_DEPTH)
+            .collect()
     }
 
     /// The paragraph formatting of style `id`: the defaults, then each style from the root
@@ -682,15 +683,9 @@ impl StyleSheet {
 
     /// True if style `id` is `ancestor` or inherits from it.
     pub fn inherits_from(&self, id: StyleId, ancestor: StyleId) -> bool {
-        let mut at = Some(id);
-        for _ in 0..MAX_STYLE_DEPTH {
-            match at {
-                Some(i) if i == ancestor => return true,
-                Some(i) => at = self.get(i).and_then(|s| s.base),
-                None => return false,
-            }
-        }
-        false
+        std::iter::successors(Some(id), |id| self.get(*id)?.base)
+            .take(MAX_STYLE_DEPTH)
+            .any(|id| id == ancestor)
     }
 
     /// The character formatting of paragraph style `id`: the defaults, then each style from

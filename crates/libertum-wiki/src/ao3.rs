@@ -7,13 +7,13 @@
 //! crossover and is skipped) and counts the relationships, characters and additional tags they
 //! carry, so the names come back exactly as AO3 writes them.
 //!
-//! AO3 serves a "bot servers are overloaded" page (HTTP 429) to clients it takes for robots; the
+//! AO3 serves a "bot servers are overloaded" page (HTTP 429) to clients it takes for robots. The
 //! importer then falls back to the wiki sites. The page reading below follows AO3's work-listing
 //! markup (`li.work`, `h5.fandoms`, `li.characters`, `li.relationships`, `li.freeforms`, each
 //! tag in `a.tag`) and has only been tested on made-up pages, because AO3 has not let this
 //! program see a real one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::mediawiki::encode;
@@ -26,8 +26,6 @@ pub const MAX_WORKS: usize = 50;
 pub const MAX_PAGES: usize = 3;
 /// The pause before each request to AO3, longer than for wikis: AO3 asks bots to be gentle.
 pub const GAP: Duration = Duration::from_secs(5);
-/// Most requests for one lookup: `robots.txt` and the pages.
-pub const MAX_REQUESTS: usize = 1 + MAX_PAGES;
 
 const MAX_CHARACTERS: usize = 200;
 const MAX_RELATIONSHIPS: usize = 100;
@@ -88,14 +86,10 @@ pub struct Profile {
 
 /// The works listed on one page.
 pub fn parse_works(html: &str) -> Vec<Work> {
-    let mut starts: Vec<usize> = Vec::new();
-    for marker in ["id=\"work_", "id='work_"] {
-        let mut from = 0;
-        while let Some(found) = html[from..].find(marker) {
-            starts.push(from + found);
-            from += found + marker.len();
-        }
-    }
+    let mut starts: Vec<usize> = ["id=\"work_", "id='work_"]
+        .into_iter()
+        .flat_map(|marker| html.match_indices(marker).map(|(at, _)| at))
+        .collect();
     starts.sort_unstable();
     let mut works = Vec::new();
     for (index, start) in starts.iter().enumerate() {
@@ -146,21 +140,16 @@ fn tags_of(chunk: &str, kind: &str) -> Vec<String> {
 /// The text of each `<a ...>text</a>` in `region`.
 fn anchors(region: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(found) = region[from..].find("<a ") {
-        let open = from + found;
-        let Some(gt) = region[open..].find('>') else {
-            break;
-        };
-        let text_start = open + gt + 1;
-        let Some(close) = region[text_start..].find("</a>") else {
-            break;
-        };
-        let name = decode(&strip_tags(&region[text_start..text_start + close]));
+    let mut rest = region;
+    while let Some((_, anchor)) = rest.split_once("<a ")
+        && let Some((_, body)) = anchor.split_once('>')
+        && let Some((text, after)) = body.split_once("</a>")
+    {
+        let name = decode(&strip_tags(text));
         if !name.is_empty() {
             out.push(name);
         }
-        from = text_start + close + 4;
+        rest = after;
     }
     out
 }
@@ -179,47 +168,43 @@ fn strip_tags(text: &str) -> String {
     out
 }
 
-/// The few character references tag names use.
+/// Decodes the few character references tag names use, and joins runs of white space.
 fn decode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let tail = &rest[amp..];
-        let Some(semi) = tail.find(';').filter(|s| *s <= 8) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let entity = &tail[1..semi];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" | "#39" | "#x27" => Some('\''),
-            "nbsp" => Some(' '),
-            _ => entity
-                .strip_prefix('#')
-                .and_then(|n| {
-                    n.strip_prefix(['x', 'X'])
-                        .map_or_else(|| n.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok())
-                })
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &tail[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &tail[1..];
-            }
-        }
+    while let Some((before, tail)) = rest.split_once('&') {
+        out.push_str(before);
+        let reference = tail
+            .split_once(';')
+            .filter(|(entity, _)| entity.len() < 8)
+            .and_then(|(entity, after)| Some((character(entity)?, after)));
+        // Anything else is an ampersand of its own.
+        let (c, after) = reference.unwrap_or(('&', tail));
+        out.push(c);
+        rest = after;
     }
     out.push_str(rest);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The character `&entity;` stands for.
+fn character(entity: &str) -> Option<char> {
+    Some(match entity {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        _ => {
+            let number = entity.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            char::from_u32(code)?
+        }
+    })
 }
 
 /// Counts the tags of `works`, leaving out crossovers (a work with more than one fandom) and
@@ -237,12 +222,8 @@ pub fn profile(works: &[Work]) -> Option<Profile> {
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for work in &kept {
             // A tag repeated inside one work still counts once.
-            let mut seen: Vec<&str> = Vec::new();
-            for tag in pick(work) {
-                if !seen.contains(&tag.as_str()) {
-                    seen.push(tag);
-                    *counts.entry(tag).or_insert(0) += 1;
-                }
+            for tag in pick(work).iter().collect::<HashSet<_>>() {
+                *counts.entry(tag).or_default() += 1;
             }
         }
         let mut tagged: Vec<Tagged> = counts

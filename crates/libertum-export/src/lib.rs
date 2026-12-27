@@ -33,7 +33,7 @@ pub use text::{chapter_text, document_text};
 use libertum_model::{Block, Document};
 use serde::{Deserialize, Serialize};
 
-/// Which heading levels open a new chapter. The writer chooses in Settings; Heading 1 and
+/// Which heading levels open a new chapter. The writer chooses in Settings. Heading 1 and
 /// Heading 2 are on by default, as requested for books whose chapters use both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -99,59 +99,51 @@ pub struct Chapter {
 pub const WHOLE_DOCUMENT: &str = "Whole document";
 
 /// Splits a document at its headings. Content before the first matching heading is front
-/// matter and is not part of any chapter; a document with no matching heading is one
+/// matter and is not part of any chapter. A document with no matching heading is one
 /// chapter containing everything.
 pub fn chapters(document: &Document, levels: ChapterLevels) -> Vec<Chapter> {
     let blocks: Vec<&Block> = document.body().iter().collect();
-    let starts: Vec<(usize, String, u8)> = blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(index, block)| {
-            let paragraph = block.as_paragraph()?;
-            let level = paragraph.props.outline_level?;
-            if !levels.includes(level) {
-                return None;
-            }
-            // The generated table of contents has a heading-styled title ("Contents")
-            // followed by its entries. That title is not a chapter.
-            let next_is_toc = blocks
-                .get(index + 1)
-                .and_then(|block| block.as_paragraph())
-                .is_some_and(|next| next.props.toc_target.is_some());
-            if next_is_toc || paragraph.props.toc_target.is_some() {
-                return None;
-            }
-            let title = paragraph.text().trim();
-            let title = if title.is_empty() {
-                "Untitled chapter".to_owned()
-            } else {
-                title.to_owned()
-            };
-            Some((index, title, level))
-        })
-        .collect();
-
-    if starts.is_empty() {
-        return vec![Chapter {
+    let mut chapters: Vec<Chapter> = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let Some(paragraph) = block.as_paragraph() else {
+            continue;
+        };
+        let level = paragraph.props.outline_level;
+        if !level.is_some_and(|level| levels.includes(level)) {
+            continue;
+        }
+        // The generated table of contents has a heading-styled title ("Contents")
+        // followed by its entries. That title is not a chapter.
+        let next_is_toc = blocks
+            .get(index + 1)
+            .and_then(|block| block.as_paragraph())
+            .is_some_and(|next| next.props.toc_target.is_some());
+        if next_is_toc || paragraph.props.toc_target.is_some() {
+            continue;
+        }
+        let title = match paragraph.text().trim() {
+            "" => "Untitled chapter",
+            title => title,
+        };
+        if let Some(previous) = chapters.last_mut() {
+            previous.end = index;
+        }
+        chapters.push(Chapter {
+            title: title.to_owned(),
+            start: index,
+            end: blocks.len(),
+            level,
+        });
+    }
+    if chapters.is_empty() {
+        chapters.push(Chapter {
             title: WHOLE_DOCUMENT.to_owned(),
             start: 0,
             end: blocks.len(),
             level: None,
-        }];
+        });
     }
-
-    starts
-        .iter()
-        .enumerate()
-        .map(|(position, (start, title, level))| Chapter {
-            title: title.clone(),
-            start: *start,
-            end: starts
-                .get(position + 1)
-                .map_or(blocks.len(), |(next, _, _)| *next),
-            level: Some(*level),
-        })
-        .collect()
+    chapters
 }
 
 /// The model blocks of `chapter`, in order.

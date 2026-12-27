@@ -111,14 +111,12 @@ pub fn view<'a>(
         .padding(Padding::from([14.0, 24.0]))
         .style(move |_| container::background(t.chrome));
 
-    container(column![
+    // The colour behind the gallery is the window's own (`App::style`).
+    column![
         scrollable(gallery).height(Length::Fill).width(Length::Fill),
         controls::hairline(t.chrome_border),
         footer,
-    ])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::background(t.canvas))
+    ]
     .into()
 }
 

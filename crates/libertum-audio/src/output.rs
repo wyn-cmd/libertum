@@ -31,7 +31,7 @@ pub fn system_opener() -> Opener {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::Sink;
-    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::ffi::{CStr, c_char, c_int, c_long, c_ulong, c_void};
 
     /// A shared library loaded at run time and closed again with the device.
     struct Library(*mut c_void);
@@ -41,29 +41,24 @@ mod imp {
     unsafe impl Send for Library {}
 
     impl Library {
-        fn open(names: &[&str]) -> Option<Self> {
-            for name in names {
-                let name = CString::new(*name).ok()?;
+        fn open(names: &[&CStr]) -> Option<Self> {
+            names.iter().find_map(|name| {
                 // SAFETY: a valid C string; dlopen has no other preconditions.
                 let handle =
                     unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-                if !handle.is_null() {
-                    return Some(Self(handle));
-                }
-            }
-            None
+                (!handle.is_null()).then(|| Self(handle))
+            })
         }
 
-        fn symbol<T: Copy>(&self, name: &str) -> Option<T> {
-            let name = CString::new(name).ok()?;
+        fn symbol<T: Copy>(&self, name: &CStr) -> Result<T, String> {
             // SAFETY: `self.0` is a live handle; the caller names a function type `T` of the
             // pointer's size (checked below) that matches the C declaration.
             let address = unsafe { libc::dlsym(self.0, name.as_ptr()) };
             if address.is_null() || std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
-                return None;
+                return Err(format!("{} is missing", name.to_string_lossy()));
             }
             // SAFETY: same size as a pointer, and the symbol is a function of that type.
-            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) })
+            Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) })
         }
     }
 
@@ -75,12 +70,13 @@ mod imp {
     }
 
     pub fn open(rate: u32, channels: u16) -> Result<Box<dyn Sink>, String> {
-        match Pulse::open(rate, channels) {
-            Ok(pulse) => Ok(Box::new(pulse)),
-            Err(pulse_error) => match Alsa::open(rate, channels) {
-                Ok(alsa) => Ok(Box::new(alsa)),
-                Err(alsa_error) => Err(format!("{pulse_error}; {alsa_error}")),
-            },
+        let pulse_error = match Pulse::open(rate, channels) {
+            Ok(pulse) => return Ok(Box::new(pulse)),
+            Err(error) => error,
+        };
+        match Alsa::open(rate, channels) {
+            Ok(alsa) => Ok(Box::new(alsa)),
+            Err(alsa_error) => Err(format!("{pulse_error}; {alsa_error}")),
         }
     }
 
@@ -98,7 +94,7 @@ mod imp {
     /// `PA_STREAM_PLAYBACK`.
     const PA_STREAM_PLAYBACK: c_int = 1;
 
-    /// `pa_buffer_attr`. A short buffer (a quarter of a second) keeps pause and seek quick; the
+    /// `pa_buffer_attr`. A short buffer (a quarter of a second) keeps pause and seek quick. The
     /// default is two seconds, which would play on after Pause.
     #[repr(C)]
     struct BufferAttr {
@@ -132,7 +128,6 @@ mod imp {
         latency: Latency,
         free: Free,
         rate: u32,
-        channels: u16,
         _library: Library,
     }
 
@@ -141,30 +136,18 @@ mod imp {
 
     impl Pulse {
         fn open(rate: u32, channels: u16) -> Result<Self, String> {
-            let library = Library::open(&["libpulse-simple.so.0", "libpulse-simple.so"])
+            let library = Library::open(&[c"libpulse-simple.so.0", c"libpulse-simple.so"])
                 .ok_or("the PulseAudio library is not installed")?;
-            let new: New = library
-                .symbol("pa_simple_new")
-                .ok_or("pa_simple_new is missing")?;
-            let write: Write = library
-                .symbol("pa_simple_write")
-                .ok_or("pa_simple_write is missing")?;
-            let flush: Flush = library
-                .symbol("pa_simple_flush")
-                .ok_or("pa_simple_flush is missing")?;
-            let latency: Latency = library
-                .symbol("pa_simple_get_latency")
-                .ok_or("pa_simple_get_latency is missing")?;
-            let free: Free = library
-                .symbol("pa_simple_free")
-                .ok_or("pa_simple_free is missing")?;
+            let new: New = library.symbol(c"pa_simple_new")?;
+            let write: Write = library.symbol(c"pa_simple_write")?;
+            let flush: Flush = library.symbol(c"pa_simple_flush")?;
+            let latency: Latency = library.symbol(c"pa_simple_get_latency")?;
+            let free: Free = library.symbol(c"pa_simple_free")?;
             let spec = SampleSpec {
                 format: PA_SAMPLE_FLOAT32LE,
                 rate,
                 channels: u8::try_from(channels).map_err(|_| "too many channels")?,
             };
-            let name = CString::new("Libertum").map_err(|_| "bad name")?;
-            let stream_name = CString::new("Music").map_err(|_| "bad name")?;
             let mut error: c_int = 0;
             let quarter_second = (rate / 4).max(1) * u32::from(channels) * 4;
             let attr = BufferAttr {
@@ -179,10 +162,10 @@ mod imp {
             let stream = unsafe {
                 new(
                     std::ptr::null(),
-                    name.as_ptr(),
+                    c"Libertum".as_ptr(),
                     PA_STREAM_PLAYBACK,
                     std::ptr::null(),
-                    stream_name.as_ptr(),
+                    c"Music".as_ptr(),
                     &spec,
                     std::ptr::null(),
                     std::ptr::from_ref(&attr).cast(),
@@ -201,7 +184,6 @@ mod imp {
                 latency,
                 free,
                 rate,
-                channels,
                 _library: library,
             })
         }
@@ -249,14 +231,10 @@ mod imp {
 
     impl Drop for Pulse {
         fn drop(&mut self) {
-            let _ = self.channels;
-            // SAFETY: a live stream, freed once. It is flushed first so nothing queued is left
-            // to play (or click) after the player has gone.
-            unsafe {
-                let mut error: c_int = 0;
-                (self.flush)(self.stream, &mut error);
-                (self.free)(self.stream);
-            }
+            // Flushed first so nothing queued is left to play (or click) after the player has gone.
+            self.flush();
+            // SAFETY: a live stream, freed once.
+            unsafe { (self.free)(self.stream) };
         }
     }
 
@@ -269,20 +247,18 @@ mod imp {
     type AlsaOpen = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
     type AlsaParams =
         unsafe extern "C" fn(*mut c_void, c_int, c_int, u32, u32, c_int, u32) -> c_int;
-    type AlsaWrite =
-        unsafe extern "C" fn(*mut c_void, *const c_void, std::ffi::c_ulong) -> std::ffi::c_long;
-    type AlsaPrepare = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type AlsaDrop = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type AlsaDelay = unsafe extern "C" fn(*mut c_void, *mut std::ffi::c_long) -> c_int;
-    type AlsaClose = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type AlsaWrite = unsafe extern "C" fn(*mut c_void, *const c_void, c_ulong) -> c_long;
+    type AlsaDelay = unsafe extern "C" fn(*mut c_void, *mut c_long) -> c_int;
+    /// `snd_pcm_prepare`, `snd_pcm_drop` and `snd_pcm_close`.
+    type AlsaControl = unsafe extern "C" fn(*mut c_void) -> c_int;
 
     struct Alsa {
         pcm: *mut c_void,
         write: AlsaWrite,
-        prepare: AlsaPrepare,
-        drop_frames: AlsaDrop,
+        prepare: AlsaControl,
+        drop_frames: AlsaControl,
         delay: AlsaDelay,
-        close: AlsaClose,
+        close: AlsaControl,
         channels: usize,
         _library: Library,
     }
@@ -292,33 +268,18 @@ mod imp {
 
     impl Alsa {
         fn open(rate: u32, channels: u16) -> Result<Self, String> {
-            let library = Library::open(&["libasound.so.2", "libasound.so"])
+            let library = Library::open(&[c"libasound.so.2", c"libasound.so"])
                 .ok_or("the ALSA library is not installed")?;
-            let open: AlsaOpen = library
-                .symbol("snd_pcm_open")
-                .ok_or("snd_pcm_open is missing")?;
-            let params: AlsaParams = library
-                .symbol("snd_pcm_set_params")
-                .ok_or("snd_pcm_set_params is missing")?;
-            let write: AlsaWrite = library
-                .symbol("snd_pcm_writei")
-                .ok_or("snd_pcm_writei is missing")?;
-            let prepare: AlsaPrepare = library
-                .symbol("snd_pcm_prepare")
-                .ok_or("snd_pcm_prepare is missing")?;
-            let drop_frames: AlsaDrop = library
-                .symbol("snd_pcm_drop")
-                .ok_or("snd_pcm_drop is missing")?;
-            let delay: AlsaDelay = library
-                .symbol("snd_pcm_delay")
-                .ok_or("snd_pcm_delay is missing")?;
-            let close: AlsaClose = library
-                .symbol("snd_pcm_close")
-                .ok_or("snd_pcm_close is missing")?;
-            let name = CString::new("default").map_err(|_| "bad name")?;
+            let open: AlsaOpen = library.symbol(c"snd_pcm_open")?;
+            let params: AlsaParams = library.symbol(c"snd_pcm_set_params")?;
+            let write: AlsaWrite = library.symbol(c"snd_pcm_writei")?;
+            let prepare: AlsaControl = library.symbol(c"snd_pcm_prepare")?;
+            let drop_frames: AlsaControl = library.symbol(c"snd_pcm_drop")?;
+            let delay: AlsaDelay = library.symbol(c"snd_pcm_delay")?;
+            let close: AlsaControl = library.symbol(c"snd_pcm_close")?;
             let mut pcm: *mut c_void = std::ptr::null_mut();
             // SAFETY: a valid out-pointer and C string; 0 is SND_PCM_STREAM_PLAYBACK.
-            let status = unsafe { open(&mut pcm, name.as_ptr(), 0, 0) };
+            let status = unsafe { open(&mut pcm, c"default".as_ptr(), 0, 0) };
             if status < 0 || pcm.is_null() {
                 return Err(format!(
                     "could not open the sound device (ALSA error {status})"
@@ -366,9 +327,8 @@ mod imp {
                     break;
                 }
                 // SAFETY: a live pcm and a buffer holding at least `frames` frames.
-                let wrote = unsafe {
-                    (self.write)(self.pcm, left.as_ptr().cast(), frames as std::ffi::c_ulong)
-                };
+                let wrote =
+                    unsafe { (self.write)(self.pcm, left.as_ptr().cast(), frames as c_ulong) };
                 if wrote < 0 {
                     // An underrun (-EPIPE) or a suspend: prepare again and retry once.
                     // SAFETY: a live pcm.
@@ -387,7 +347,7 @@ mod imp {
         }
 
         fn latency_frames(&mut self) -> u64 {
-            let mut frames: std::ffi::c_long = 0;
+            let mut frames: c_long = 0;
             // SAFETY: a live pcm and a valid out-pointer.
             let status = unsafe { (self.delay)(self.pcm, &mut frames) };
             if status < 0 { 0 } else { frames.max(0) as u64 }

@@ -3,12 +3,12 @@
 //! `content.xml` is read as a stream: the style blocks before `office:body` are read into
 //! [`Styles`], then each paragraph, list, table and section is parsed as it arrives, so a
 //! 500-page document never needs a tree for the whole part. Unknown *package* parts are kept
-//! by [`Package`]; body content the model cannot carry (footnotes, text sections, comments,
+//! by [`ZipPackage`]. Body content the model cannot carry (footnotes, text sections, comments,
 //! tracked changes, drawings) is refused with [`OdtError::Unsupported`], because saving would
 //! silently lose it.
 //!
 //! A picture in a `draw:frame` anchored as a character becomes an inline image whose bytes
-//! are read from the package; any other frame or drawing is refused. A `text:bookmark-ref`
+//! are read from the package. Any other frame or drawing is refused. A `text:bookmark-ref`
 //! showing a bookmark's text or page becomes a cross-reference over its cached text.
 //!
 //! Page sections are ODF master pages: a paragraph whose style names a different
@@ -19,278 +19,74 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use libertum_formats_common::media::media_from_bytes;
+use libertum_formats_common::package::ZipPackage;
+use libertum_formats_common::percent_decode;
 use libertum_formats_common::toc::{LIBERTUM_TOC_TAG, TOC_REBUILT_WARNING};
+use libertum_formats_common::xml::{self, XmlNode};
 use libertum_model::{
-    Align, Block, BlockId, Document, HeaderFooter, InlineImage, ListItem, ListStyle,
-    MAX_LIST_LEVEL, MIN_TABLE_COLUMN_PT, Media, PageNumberHorizontal, PageNumberPos,
-    PageNumberVertical, ParaProps, Paragraph, Section, StyleId, Table, TableBorders, TableCell,
-    TableRow, TableStyle,
+    Align, Block, BlockId, Document, HfKind, InlineImage, ListItem, ListStyle, MAX_LIST_LEVEL,
+    Media, PageNumberHorizontal, PageNumberPos, PageNumberVertical, ParaProps, Paragraph, Section,
+    StyleId, Table, TableCell, TableRow, TableStyle, language_tag,
 };
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 
-use crate::package::Package;
-use crate::style::{self, FrameRef, InlineText, PART_CONTENT, PART_STYLES, ParagraphRef, Styles};
-use crate::xml::XmlNode;
-use crate::{MIME_TEXT, OdtError};
+use crate::style::{
+    self, FrameRef, HeaderFooterRead, MasterPage, PART_CONTENT, PART_STYLES, ParagraphRef, Styles,
+    is_paragraph, unsupported,
+};
+use crate::write::{IGNORED_WORDS_PROPERTY, LANGUAGE2_PROPERTY};
+use crate::{MIME_TEXT, Odt, OdtError};
 
-pub(crate) struct Parsed {
-    pub document: Document,
-    pub package: Package,
-    pub warnings: Vec<String>,
-}
-
-pub(crate) fn read(bytes: &[u8]) -> Result<Parsed, OdtError> {
-    let package = Package::read(bytes)?;
+pub(crate) fn read(bytes: &[u8]) -> Result<Odt, OdtError> {
+    let package = ZipPackage::read(bytes)?;
     let mimetype = package.text("mimetype").unwrap_or_default();
     if mimetype.trim() != MIME_TEXT {
         return Err(OdtError::NotOdt);
     }
     let content = package.text(PART_CONTENT).ok_or(OdtError::NoContent)?;
-    let mut warnings = Vec::new();
-    let mut styles = Styles::new();
-    if let Some(styles_text) = package.text(PART_STYLES) {
-        styles.read_styles_part(&styles_text, &mut warnings)?;
+    let mut body = BodyReader::new(&package);
+    if let Some(styles) = package.text(PART_STYLES) {
+        body.styles.read_styles_part(&styles, &mut body.warnings)?;
     }
+    body.read_content(&content)?;
 
-    let mut state = BodyState::new(&styles, &package);
-    read_content(&content, &mut styles, &mut state, &mut warnings)?;
-    let BodyState {
-        blocks, sections, ..
-    } = state;
-
-    let mut document = Document::from_blocks(blocks);
-    document.styles = styles.sheet.clone();
-    document.sections = if sections.is_empty() {
-        vec![Section::default()]
-    } else {
-        sections
+    let mut document = Document::from_blocks(body.blocks);
+    document.styles = body.styles.sheet;
+    document.sections = body.sections;
+    let meta = package
+        .text("meta.xml")
+        .and_then(|meta| xml::parse(&meta, "meta.xml").ok());
+    let user_property = |name: &str| {
+        let mut properties = meta.as_ref()?.child("meta")?.children_named("user-defined");
+        properties.find(|property| property.attr("name") == Some(name))
     };
-    let language2 = package.text("meta.xml").and_then(|meta| {
-        let root = crate::xml::parse(&meta, "meta.xml").ok()?;
-        let office_meta = root.child("meta")?;
-        for prop in office_meta.children_named("user-defined") {
-            if prop.attr("name") == Some(crate::write::LANGUAGE2_PROPERTY) {
-                return libertum_model::language_tag(&prop.text());
-            }
-        }
-        None
-    });
+    let language2 = user_property(LANGUAGE2_PROPERTY).and_then(|tag| language_tag(&tag.text()));
     for section in &mut document.sections {
-        section.language = styles.language.clone();
+        section.language = body.styles.language.clone();
         section.language2 = language2.clone();
     }
-    let ignored_words = package
-        .text("meta.xml")
-        .and_then(|meta| {
-            let root = crate::xml::parse(&meta, "meta.xml").ok()?;
-            let office_meta = root.child("meta")?;
-            for prop in office_meta.children_named("user-defined") {
-                if prop.attr("name") == Some(crate::write::IGNORED_WORDS_PROPERTY) {
-                    return Some(
-                        prop.text()
-                            .split_whitespace()
-                            .map(str::to_lowercase)
-                            .filter(|w| !w.is_empty())
-                            .collect::<std::collections::BTreeSet<String>>(),
-                    );
-                }
-            }
-            None
-        })
-        .unwrap_or_default();
-    if !ignored_words.is_empty() {
-        document.set_ignored_words(ignored_words);
+    if let Some(words) = user_property(IGNORED_WORDS_PROPERTY) {
+        let words = words.text();
+        if !words.trim().is_empty() {
+            document.set_ignored_words(words.split_whitespace().map(str::to_owned).collect());
+        }
     }
-    Ok(Parsed {
+    let warnings = body.warnings;
+    Ok(Odt {
         document,
-        package,
+        origin: Some(package),
         warnings,
+        toc_pages: HashMap::new(),
     })
 }
 
-/// Reads `content.xml` as a stream.
-fn read_content(
-    text: &str,
-    styles: &mut Styles,
-    state: &mut BodyState<'_>,
-    warnings: &mut Vec<String>,
-) -> Result<(), OdtError> {
-    let mut reader = Reader::from_str(text);
-    loop {
-        match reader.read_event().map_err(xml_error)? {
-            Event::Start(start) => {
-                let name = start.local_name().as_ref().to_owned();
-                match name.as_str() {
-                    "document-content" => {}
-                    "font-face-decls" | "automatic-styles" => {
-                        let node = style::read_node(&mut reader, &start, PART_CONTENT)?;
-                        styles.read_content_styles(&node, warnings)?;
-                    }
-                    "body" => {
-                        styles.prepare(warnings);
-                        // The body's own master page is whichever master the first paragraph
-                        // names; until then the default one stands in.
-                        state.sections = vec![build_section(
-                            styles,
-                            &styles.default_master_name(),
-                            warnings,
-                        )?];
-                        state.current_master = styles.default_master_name();
-                        read_body(&mut reader, styles, state, warnings)?;
-                    }
-                    _ => {
-                        let _ = style::read_node(&mut reader, &start, PART_CONTENT)?;
-                    }
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    // A file with no body still has styles worth keeping.
-    styles.prepare(warnings);
-    Ok(())
-}
-
-/// Reads `office:body/office:text`, whose children are the document's blocks.
-fn read_body(
-    reader: &mut Reader<&[u8]>,
-    styles: &Styles,
-    state: &mut BodyState<'_>,
-    warnings: &mut Vec<String>,
-) -> Result<(), OdtError> {
-    let mut in_text = false;
-    loop {
-        match reader.read_event().map_err(xml_error)? {
-            Event::Start(start) => {
-                let name = start.local_name().as_ref().to_owned();
-                if name == "text" {
-                    in_text = true;
-                    continue;
-                }
-                if !in_text {
-                    let _ = style::read_node(reader, &start, PART_CONTENT)?;
-                    continue;
-                }
-                read_text_child(reader, &start, styles, state, warnings)?;
-            }
-            Event::End(end) if end.local_name().as_ref() == "body" => return Ok(()),
-            Event::End(end) if end.local_name().as_ref() == "text" => in_text = false,
-            Event::Eof => return Ok(()),
-            _ => {}
-        }
-    }
-}
-
-fn read_text_child(
-    reader: &mut Reader<&[u8]>,
-    start: &quick_xml::events::BytesStart<'_>,
-    styles: &Styles,
-    state: &mut BodyState<'_>,
-    warnings: &mut Vec<String>,
-) -> Result<(), OdtError> {
-    let name = start.local_name().as_ref().to_owned();
-    match name.as_str() {
-        "p" | "h" => {
-            let node = style::read_node(reader, start, PART_CONTENT)?;
-            let paragraph = parse_paragraph(&node, styles, None, state, warnings, true)?;
-            state.push(Block::Paragraph(paragraph));
-        }
-        "list" => {
-            let node = style::read_node(reader, start, PART_CONTENT)?;
-            let paragraphs = parse_list(&node, 0, None, styles, state, warnings, true)?;
-            for paragraph in paragraphs {
-                state.push(Block::Paragraph(paragraph));
-            }
-        }
-        "table" => {
-            let node = style::read_node(reader, start, PART_CONTENT)?;
-            let table = parse_table(&node, styles, state, warnings)?;
-            state.push(Block::Table(table));
-        }
-        "section" => {
-            return Err(OdtError::Unsupported {
-                part: PART_CONTENT.to_owned(),
-                what: "a text section".to_owned(),
-            });
-        }
-        "table-of-content" => {
-            // The entries are generated text, so they are not kept: the title is, and a
-            // placeholder marks the place for the editor to rebuild them from the headings.
-            let node = style::read_node(reader, start, PART_CONTENT)?;
-            let title = node
-                .child("index-body")
-                .and_then(|body| body.child("index-title"))
-                .and_then(|title| {
-                    title
-                        .elements()
-                        .find(|e| matches!(e.name.as_str(), "p" | "h"))
-                });
-            match title {
-                Some(title) => {
-                    let paragraph = parse_paragraph(title, styles, None, state, warnings, true)?;
-                    state.push(Block::Paragraph(paragraph));
-                }
-                None => {
-                    let id = state.alloc_id();
-                    state.push(Block::Paragraph(Paragraph::new(id, "").with_props(
-                        ParaProps {
-                            style: StyleId::TITLE,
-                            ..ParaProps::default()
-                        },
-                    )));
-                }
-            }
-            let id = state.alloc_id();
-            state.push(Block::Paragraph(Paragraph::new(id, "").with_props(
-                ParaProps {
-                    toc_target: Some(BlockId(0)),
-                    ..ParaProps::default()
-                },
-            )));
-            if node.attr("name") != Some(LIBERTUM_TOC_TAG) {
-                warnings.push(TOC_REBUILT_WARNING.to_owned());
-            }
-        }
-        "illustration-index" | "table-index" | "object-index" | "user-index"
-        | "alphabetical-index" | "bibliography" | "index-title" | "index-body" => {
-            return Err(OdtError::Unsupported {
-                part: PART_CONTENT.to_owned(),
-                what: "a table of contents or index".to_owned(),
-            });
-        }
-        "tracked-changes" | "change" | "change-start" | "change-end" => {
-            return Err(OdtError::Unsupported {
-                part: PART_CONTENT.to_owned(),
-                what: "tracked changes".to_owned(),
-            });
-        }
-        "annotation" | "annotation-end" => {
-            return Err(OdtError::Unsupported {
-                part: PART_CONTENT.to_owned(),
-                what: "comments".to_owned(),
-            });
-        }
-        // A frame or shape between paragraphs is anchored to the page: nothing in the model
-        // can hold it, and skipping it would lose it on the next save.
-        name if style::is_drawing(name) => {
-            return Err(style::unsupported(
-                PART_CONTENT,
-                "a picture or drawing anchored to the page",
-            ));
-        }
-        _ => {
-            let _ = style::read_node(reader, start, PART_CONTENT)?;
-        }
-    }
-    Ok(())
-}
-
-/// Everything the body reader has to carry between blocks.
-struct BodyState<'a> {
+/// Reads the body, and everything it has to carry between blocks.
+struct BodyReader<'a> {
     /// The package being read, for the pictures the body refers to.
-    package: &'a Package,
+    package: &'a ZipPackage,
+    styles: Styles,
+    warnings: Vec<String>,
     /// Pictures already loaded, by package path, so a picture used twice is read once.
     media: HashMap<String, Arc<Media>>,
     blocks: Vec<Block>,
@@ -302,14 +98,16 @@ struct BodyState<'a> {
     last_group: HashMap<String, u64>,
 }
 
-impl<'a> BodyState<'a> {
-    fn new(styles: &Styles, package: &'a Package) -> Self {
+impl<'a> BodyReader<'a> {
+    fn new(package: &'a ZipPackage) -> Self {
         Self {
             package,
+            styles: Styles::default(),
+            warnings: Vec::new(),
             media: HashMap::new(),
             blocks: Vec::new(),
             sections: vec![Section::default()],
-            current_master: styles.default_master_name(),
+            current_master: String::new(),
             next_id: 1,
             next_group: 1,
             last_group: HashMap::new(),
@@ -322,31 +120,136 @@ impl<'a> BodyState<'a> {
         id
     }
 
-    fn push(&mut self, block: Block) {
-        self.blocks.push(block);
+    /// Reads `content.xml` as a stream.
+    fn read_content(&mut self, text: &str) -> Result<(), OdtError> {
+        let mut reader = Reader::from_str(text);
+        loop {
+            match next_event(&mut reader)? {
+                Event::Start(start) => match start.local_name().as_ref() {
+                    "document-content" => {}
+                    "body" => {
+                        self.styles.prepare();
+                        // The body's own master page is whichever master the first paragraph
+                        // names; until then the default one stands in.
+                        let master = self.styles.default_master_name();
+                        self.sections = vec![self.build_section(&master)?];
+                        self.current_master = master;
+                        self.read_body(&mut reader)?;
+                    }
+                    _ => {
+                        let node = xml::read_node(&mut reader, &start, PART_CONTENT)?;
+                        self.styles.read_content_styles(&node, &mut self.warnings);
+                    }
+                },
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        // A file with no body still has styles worth keeping.
+        self.styles.prepare();
+        Ok(())
+    }
+
+    /// Reads `office:body/office:text`, whose children are the document's blocks.
+    fn read_body(&mut self, reader: &mut Reader<&[u8]>) -> Result<(), OdtError> {
+        let mut in_text = false;
+        loop {
+            match next_event(reader)? {
+                Event::Start(start) if start.local_name().as_ref() == "text" => in_text = true,
+                Event::Start(start) if in_text => self.read_text_child(reader, &start)?,
+                Event::Start(start) => {
+                    xml::read_node(reader, &start, PART_CONTENT)?;
+                }
+                Event::End(end) if end.local_name().as_ref() == "body" => return Ok(()),
+                Event::End(end) if end.local_name().as_ref() == "text" => in_text = false,
+                Event::Eof => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+
+    fn read_text_child(
+        &mut self,
+        reader: &mut Reader<&[u8]>,
+        start: &BytesStart<'_>,
+    ) -> Result<(), OdtError> {
+        let name = start.local_name();
+        let refused = match name.as_ref() {
+            "section" => "a text section",
+            "illustration-index" | "table-index" | "object-index" | "user-index"
+            | "alphabetical-index" | "bibliography" | "index-title" | "index-body" => {
+                "a table of contents or index"
+            }
+            "tracked-changes" | "change" | "change-start" | "change-end" => "tracked changes",
+            "annotation" | "annotation-end" => "comments",
+            // A frame or shape between paragraphs is anchored to the page: nothing in the model
+            // can hold it, and skipping it would lose it on the next save.
+            name if style::is_drawing(name) => "a picture or drawing anchored to the page",
+            _ => "",
+        };
+        if !refused.is_empty() {
+            return Err(unsupported(refused));
+        }
+        let node = xml::read_node(reader, start, PART_CONTENT)?;
+        match name.as_ref() {
+            "p" | "h" => {
+                let paragraph = self.parse_paragraph(&node, None, true)?;
+                self.blocks.push(Block::Paragraph(paragraph));
+            }
+            "list" => {
+                let paragraphs = self.parse_list(&node, 0, None, true)?;
+                self.blocks
+                    .extend(paragraphs.into_iter().map(Block::Paragraph));
+            }
+            "table" => {
+                let table = self.parse_table(&node)?;
+                self.blocks.push(Block::Table(table));
+            }
+            "table-of-content" => self.read_toc(&node)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The entries of a table of contents are generated text, so they are not kept: the title
+    /// is, and a placeholder marks the place for the editor to rebuild them from the headings.
+    fn read_toc(&mut self, node: &XmlNode) -> Result<(), OdtError> {
+        let title = node
+            .child("index-body")
+            .and_then(|body| body.child("index-title"))
+            .and_then(|title| title.elements().find(|element| is_paragraph(element)));
+        let title = match title {
+            Some(title) => self.parse_paragraph(title, None, true)?,
+            None => Paragraph::new(self.alloc_id(), "").with_props(ParaProps {
+                style: StyleId::TITLE,
+                ..ParaProps::default()
+            }),
+        };
+        let entries = Paragraph::new(self.alloc_id(), "").with_props(ParaProps {
+            toc_target: Some(BlockId(0)),
+            ..ParaProps::default()
+        });
+        self.blocks.extend([title, entries].map(Block::Paragraph));
+        if node.attr("name") != Some(LIBERTUM_TOC_TAG) {
+            self.warnings.push(TOC_REBUILT_WARNING.to_owned());
+        }
+        Ok(())
     }
 
     /// Loads the picture an inline frame shows and gives it the frame's size.
-    fn image(
-        &mut self,
-        frame: FrameRef,
-        warnings: &mut Vec<String>,
-    ) -> Result<InlineImage, OdtError> {
-        let mut found: Option<Arc<Media>> = None;
-        let mut missing: Option<String> = None;
+    fn image(&mut self, frame: FrameRef) -> Result<InlineImage, OdtError> {
+        let mut found = None;
+        let mut missing = None;
         for href in &frame.hrefs {
             let Some((path, bytes)) = self.picture_bytes(href) else {
-                missing.get_or_insert_with(|| href.clone());
+                missing = missing.or(Some(href));
                 continue;
             };
-            if let Some(media) = self.media.get(&path) {
-                found = Some(Arc::clone(media));
-                break;
-            }
             // GIF and BMP are converted to PNG; vector and metafile pictures cannot be read.
-            if let Ok(media) = media_from_bytes(bytes.to_vec()) {
-                self.media.insert(path, Arc::clone(&media));
-                found = Some(media);
+            let known = self.media.get(&path).cloned();
+            found = known.or_else(|| media_from_bytes(bytes.to_vec()).ok());
+            if let Some(media) = &found {
+                self.media.insert(path, Arc::clone(media));
                 break;
             }
         }
@@ -356,17 +259,14 @@ impl<'a> BodyState<'a> {
                     part: PART_CONTENT.to_owned(),
                     message: format!("the picture {href} is not in the package"),
                 },
-                None => style::unsupported(
-                    PART_CONTENT,
-                    &format!(
-                        "a picture in a format Libertum cannot read ({})",
-                        frame.hrefs.join(", ")
-                    ),
-                ),
+                None => unsupported(&format!(
+                    "a picture in a format Libertum cannot read ({})",
+                    frame.hrefs.join(", ")
+                )),
             });
         };
         if frame.hrefs.len() > 1 {
-            warnings.push(
+            self.warnings.push(
                 "a picture stored in several encodings kept only the one Libertum can read"
                     .to_owned(),
             );
@@ -392,196 +292,369 @@ impl<'a> BodyState<'a> {
     /// written and with its percent escapes decoded.
     fn picture_bytes(&self, href: &str) -> Option<(String, &'a [u8])> {
         let path = href.strip_prefix("./").unwrap_or(href);
-        if let Some(bytes) = self.package.get(path) {
-            return Some((path.to_owned(), bytes));
-        }
-        let decoded = percent_decode(path);
-        let bytes = self.package.get(&decoded)?;
-        Some((decoded, bytes))
-    }
-}
-
-/// Decodes `%XX` escapes in a package reference. Malformed escapes are kept as written.
-fn percent_decode(text: &str) -> String {
-    libertum_formats_common::percent_decode(text)
-}
-
-/// Starts a new section when this paragraph's style names a different master page.
-fn ensure_section(
-    styles: &Styles,
-    state: &mut BodyState<'_>,
-    paragraph: &ParagraphRef,
-    props: &mut ParaProps,
-    warnings: &mut Vec<String>,
-) -> Result<(), OdtError> {
-    let Some(master) = paragraph.master_page.as_deref() else {
-        return Ok(());
-    };
-    if master == state.current_master {
-        return Ok(());
-    }
-    let section = build_section(styles, master, warnings)?;
-    if state.blocks.is_empty() {
-        // The first block decides which master page section 0 uses.
-        state.sections.clear();
-        state.sections.push(section);
-    } else {
-        state.sections.push(section);
-        props.section_start = true;
-    }
-    state.current_master = master.to_owned();
-    Ok(())
-}
-
-/// Builds a model section from a master page: page setup, columns, page numbers, headers and
-/// footers.
-fn build_section(
-    styles: &Styles,
-    master_name: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Section, OdtError> {
-    let mut section = styles.section_for(master_name);
-    let Some(master) = styles.master(master_name) else {
-        return Ok(section);
-    };
-    // A watermark is a shape anchored in a header; take it out so its text is not read as
-    // header text.
-    let (master, watermark) = style::split_watermark(master);
-    let master = &master;
-    section.watermark = watermark;
-
-    let header = style::read_header_footer(master.header.as_ref(), styles, warnings, PART_CONTENT)?;
-    let footer = style::read_header_footer(master.footer.as_ref(), styles, warnings, PART_CONTENT)?;
-    if !header.text.is_empty() {
-        section.headers.default = Some(HeaderFooter::new(header.text.clone()));
-        if let Some(default) = section.headers.default.as_mut() {
-            default.align = header.align;
-        }
-    }
-    if !footer.text.is_empty() {
-        section.footers.default = Some(HeaderFooter::new(footer.text.clone()));
-        if let Some(default) = section.footers.default.as_mut() {
-            default.align = footer.align;
-        }
-    }
-    if header.page_number {
-        section.page_numbers = Some(PageNumberPos {
-            vertical: PageNumberVertical::Top,
-            horizontal: horizontal(header.number_align),
-            mirror: false,
-        });
-    } else if footer.page_number {
-        section.page_numbers = Some(PageNumberPos {
-            vertical: PageNumberVertical::Bottom,
-            horizontal: horizontal(footer.number_align),
-            mirror: false,
-        });
+        [path.to_owned(), percent_decode(path)]
+            .into_iter()
+            .find_map(|path| self.package.get(&path).map(|bytes| (path, bytes)))
     }
 
-    let first_header =
-        style::read_header_footer(master.header_first.as_ref(), styles, warnings, PART_CONTENT)?;
-    let first_footer =
-        style::read_header_footer(master.footer_first.as_ref(), styles, warnings, PART_CONTENT)?;
-    let default_number = header.page_number || footer.page_number;
-    let first_number = first_header.page_number || first_footer.page_number;
-    let first_blocks = master.header_first.is_some() || master.footer_first.is_some();
-    // A first-page block without the page-number field is how Libertum writes
-    // `hide_first_page`; it also hides a header or footer the model cannot suppress, which is
-    // reported rather than silently dropped.
-    if first_blocks && default_number && !first_number {
-        section.hide_first_page = true;
-    }
-    let first_header_differs = master.header_first.is_some()
-        && !first_header.text.is_empty()
-        && first_header.text != header.text;
-    if first_header_differs {
-        section.headers.different_first = true;
-        section.headers.first = Some(HeaderFooter::new(first_header.text));
-        if let Some(first) = section.headers.first.as_mut() {
-            first.align = first_header.align;
-        }
-    } else if master.header_first.is_some()
-        && first_header.text.is_empty()
-        && !default_number
-        && !header.text.is_empty()
-    {
-        warnings.push(
-            "an empty first-page header cannot be represented; the header shows on the first page"
-                .to_owned(),
-        );
-    }
-    let first_footer_differs = master.footer_first.is_some()
-        && !first_footer.text.is_empty()
-        && first_footer.text != footer.text;
-    if first_footer_differs {
-        section.footers.different_first = true;
-        section.footers.first = Some(HeaderFooter::new(first_footer.text));
-        if let Some(first) = section.footers.first.as_mut() {
-            first.align = first_footer.align;
-        }
-    } else if master.footer_first.is_some()
-        && first_footer.text.is_empty()
-        && !default_number
-        && !footer.text.is_empty()
-    {
-        warnings.push(
-            "an empty first-page footer cannot be represented; the footer shows on the first page"
-                .to_owned(),
-        );
-    }
-
-    let even_header =
-        style::read_header_footer(master.header_left.as_ref(), styles, warnings, PART_CONTENT)?;
-    let even_footer =
-        style::read_header_footer(master.footer_left.as_ref(), styles, warnings, PART_CONTENT)?;
-    if master.header_left.is_some() {
-        if even_header.text.is_empty() {
-            if !even_header.page_number {
-                warnings.push(
-                    "an empty even-page header cannot suppress the header on even pages; ignored"
-                        .to_owned(),
-                );
-            }
-        } else {
-            section.headers.different_even_odd = true;
-            section.headers.even = Some(HeaderFooter::new(even_header.text.clone()));
-            if let Some(even) = section.headers.even.as_mut() {
-                even.align = even_header.align;
-            }
-        }
-    }
-    if master.footer_left.is_some() {
-        if even_footer.text.is_empty() {
-            if !even_footer.page_number {
-                warnings.push(
-                    "an empty even-page footer cannot suppress the footer on even pages; ignored"
-                        .to_owned(),
-                );
-            }
-        } else {
-            section.footers.different_even_odd = true;
-            section.footers.even = Some(HeaderFooter::new(even_footer.text.clone()));
-            if let Some(even) = section.footers.even.as_mut() {
-                even.align = even_footer.align;
-            }
-        }
-    }
-    // A left-page block with the number on the opposite side is how mirrored numbers are
-    // written: the number sits on the outer edge of every page.
-    if let Some(pos) = section.page_numbers.as_mut() {
-        let (even, present) = match pos.vertical {
-            PageNumberVertical::Top => (&even_header, master.header_left.is_some()),
-            PageNumberVertical::Bottom => (&even_footer, master.footer_left.is_some()),
+    /// Starts a new section when this paragraph's style names a different master page.
+    fn ensure_section(
+        &mut self,
+        paragraph: ParagraphRef,
+        props: &mut ParaProps,
+    ) -> Result<(), OdtError> {
+        let Some(master) = paragraph
+            .master_page
+            .filter(|master| *master != self.current_master)
+        else {
+            return Ok(());
         };
-        let opposite = match pos.horizontal {
-            PageNumberHorizontal::Left => Some(PageNumberHorizontal::Right),
-            PageNumberHorizontal::Right => Some(PageNumberHorizontal::Left),
-            PageNumberHorizontal::Centre => None,
-        };
-        pos.mirror = present && even.page_number && opposite == Some(horizontal(even.number_align));
+        let section = self.build_section(&master)?;
+        if self.blocks.is_empty() {
+            // The first block decides which master page section 0 uses.
+            self.sections.clear();
+        } else {
+            props.section_start = true;
+        }
+        self.sections.push(section);
+        self.current_master = master;
+        Ok(())
     }
 
-    Ok(section)
+    /// Reads the header and the footer block of one variant (`""`, `"-first"` or `"-left"`),
+    /// `None` for a block the master page does not have.
+    fn read_header_footer(
+        &mut self,
+        master: &MasterPage,
+        variant: &str,
+    ) -> Result<[Option<HeaderFooterRead>; 2], OdtError> {
+        let mut read = |name: &str| {
+            let block = master.blocks.get(&format!("{name}{variant}"));
+            block
+                .map(|block| style::read_header_footer(block, &self.styles, &mut self.warnings))
+                .transpose()
+        };
+        Ok([read("header")?, read("footer")?])
+    }
+
+    /// Builds a model section from a master page: page setup, columns, page numbers, headers and
+    /// footers.
+    fn build_section(&mut self, master_name: &str) -> Result<Section, OdtError> {
+        const KINDS: [(HfKind, &str); 2] = [(HfKind::Header, "header"), (HfKind::Footer, "footer")];
+        let mut section = self.styles.section_for(master_name);
+        let Some(master) = self.styles.masters.get(master_name) else {
+            return Ok(section);
+        };
+        // A watermark is a shape anchored in a header; take it out so its text is not read as
+        // header text.
+        let (master, watermark) = style::split_watermark(master);
+        section.watermark = watermark;
+
+        let default = self
+            .read_header_footer(&master, "")?
+            .map(Option::unwrap_or_default);
+        for ((kind, _), read) in KINDS.into_iter().zip(&default) {
+            if !read.content.is_empty() {
+                section.header_footer_mut(kind).default = Some(read.content.clone());
+            }
+        }
+        let edges = [PageNumberVertical::Top, PageNumberVertical::Bottom];
+        section.page_numbers = edges
+            .into_iter()
+            .zip(&default)
+            .find_map(|(vertical, read)| {
+                Some(PageNumberPos {
+                    vertical,
+                    horizontal: horizontal(read.page_number?),
+                    mirror: false,
+                })
+            });
+
+        let first = self.read_header_footer(&master, "-first")?;
+        let default_number = section.page_numbers.is_some();
+        // A first-page block without the page-number field is how Libertum writes
+        // `hide_first_page`; it also hides a header or footer the model cannot suppress, which is
+        // reported rather than silently dropped.
+        section.hide_first_page = default_number
+            && first.iter().any(Option::is_some)
+            && !first
+                .iter()
+                .flatten()
+                .any(|read| read.page_number.is_some());
+        for (((kind, name), first), default) in KINDS.into_iter().zip(first).zip(&default) {
+            let Some(first) = first else {
+                continue;
+            };
+            if first.content.is_empty() {
+                if !default_number && !default.content.is_empty() {
+                    self.warnings.push(format!(
+                        "an empty first-page {name} cannot be represented; the {name} shows on the first page"
+                    ));
+                }
+            } else if first.content.text != default.content.text {
+                let set = section.header_footer_mut(kind);
+                set.different_first = true;
+                set.first = Some(first.content);
+            }
+        }
+
+        let even = self.read_header_footer(&master, "-left")?;
+        // A left-page block with the number on the opposite side is how mirrored numbers are
+        // written: the number sits on the outer edge of every page.
+        if let Some(pos) = &mut section.page_numbers {
+            let [header, footer] = &even;
+            let even = match pos.vertical {
+                PageNumberVertical::Top => header,
+                PageNumberVertical::Bottom => footer,
+            };
+            let number = even.as_ref().and_then(|read| read.page_number);
+            pos.mirror = pos.horizontal != PageNumberHorizontal::Centre
+                && number.map(horizontal) == Some(style::opposite_side(pos.horizontal));
+        }
+        for ((kind, name), even) in KINDS.into_iter().zip(even) {
+            let Some(even) = even else {
+                continue;
+            };
+            if !even.content.is_empty() {
+                let set = section.header_footer_mut(kind);
+                set.different_even_odd = true;
+                set.even = Some(even.content);
+            } else if even.page_number.is_none() {
+                self.warnings.push(format!(
+                    "an empty even-page {name} cannot suppress the {name} on even pages; ignored"
+                ));
+            }
+        }
+        Ok(section)
+    }
+
+    fn parse_paragraph(
+        &mut self,
+        node: &XmlNode,
+        list: Option<ListItem>,
+        body: bool,
+    ) -> Result<Paragraph, OdtError> {
+        let (style, inline) = style::read_paragraph(node, &self.styles, &mut self.warnings)?;
+        if inline.has_page_number {
+            self.warnings
+                .push("a page-number field in body text became the text {page}".to_owned());
+        }
+        let mut props = ParaProps {
+            style: style.style,
+            format: style.format,
+            page_break_before: style.page_break_before,
+            outline_level: node
+                .attr_u32("outline-level")
+                .map(|level| (level as u8).clamp(1, 9))
+                .or(style.outline)
+                .or_else(|| (node.name == "h").then_some(1)),
+            list,
+            ..ParaProps::default()
+        };
+        if list.is_some() {
+            // The model derives a list item's indents from its level.
+            props.format.indent_left_pt = None;
+            props.format.indent_first_pt = None;
+        }
+        if body {
+            self.ensure_section(style, &mut props)?;
+        }
+        let id = self.alloc_id();
+        let mut paragraph = Paragraph::with_runs(id, inline.text, inline.runs).with_props(props);
+        if !inline.notes.is_empty() {
+            paragraph.set_notes(inline.notes);
+        }
+        if !inline.bookmarks.is_empty() {
+            paragraph.set_bookmarks(inline.bookmarks);
+        }
+        if !inline.frames.is_empty() {
+            let images: Result<Vec<_>, _> = inline
+                .frames
+                .into_iter()
+                .map(|frame| self.image(frame))
+                .collect();
+            paragraph.set_images(images?);
+        }
+        if !inline.cross_refs.is_empty() {
+            paragraph.set_cross_refs(inline.cross_refs);
+        }
+        if !inline.ruby.is_empty() {
+            paragraph.set_ruby(inline.ruby);
+        }
+        if !inline.links.is_empty() {
+            paragraph.set_links(inline.links);
+        }
+        Ok(paragraph)
+    }
+
+    /// Parses a `text:list` (nested lists included). `group` is fixed for nested lists and
+    /// `None` at the top level, where `text:continue-numbering` decides whether the previous
+    /// list continues.
+    fn parse_list(
+        &mut self,
+        node: &XmlNode,
+        level: u8,
+        group: Option<u64>,
+        body: bool,
+    ) -> Result<Vec<Paragraph>, OdtError> {
+        let style_name = node.attr("style-name");
+        let style = self
+            .styles
+            .list_style(style_name)
+            .unwrap_or(ListStyle::Bullet);
+        let continues =
+            node.flag("continue-numbering") == Some(true) || node.attr("continue-list").is_some();
+        let group = group
+            .or_else(|| {
+                let name = style_name.filter(|_| continues)?;
+                self.last_group.get(name).copied()
+            })
+            .unwrap_or_else(|| {
+                self.next_group += 1;
+                self.next_group - 1
+            });
+        if let Some(name) = style_name {
+            self.last_group.insert(name.to_owned(), group);
+        }
+        let level = level.min(MAX_LIST_LEVEL);
+        let mut paragraphs = Vec::new();
+        for child in node.elements() {
+            match child.name.as_str() {
+                "list-item" => {
+                    // Only the first paragraph of an item carries its marker.
+                    let mut marker = Some(ListItem {
+                        style,
+                        level,
+                        group,
+                    });
+                    for item in child.elements() {
+                        match item.name.as_str() {
+                            "p" | "h" => {
+                                paragraphs.push(self.parse_paragraph(item, marker.take(), body)?);
+                            }
+                            "list" => paragraphs.extend(self.parse_list(
+                                item,
+                                level + 1,
+                                Some(group),
+                                body,
+                            )?),
+                            "list-header" => self.list_header(item, body, &mut paragraphs)?,
+                            _ => {}
+                        }
+                    }
+                }
+                "list-header" => self.list_header(child, body, &mut paragraphs)?,
+                _ => {}
+            }
+        }
+        Ok(paragraphs)
+    }
+
+    /// Reads the paragraphs of a `text:list-header`, which have no marker.
+    fn list_header(
+        &mut self,
+        node: &XmlNode,
+        body: bool,
+        paragraphs: &mut Vec<Paragraph>,
+    ) -> Result<(), OdtError> {
+        for paragraph in node.children_named("p") {
+            paragraphs.push(self.parse_paragraph(paragraph, None, body)?);
+        }
+        Ok(())
+    }
+
+    fn parse_table(&mut self, node: &XmlNode) -> Result<Table, OdtError> {
+        let mut widths_pt = Vec::new();
+        read_columns(node, &self.styles, &mut widths_pt);
+
+        let mut row_nodes = Vec::new();
+        collect_rows(node, false, &mut row_nodes);
+        let mut rows: Vec<TableRow> = Vec::new();
+        let mut header_rows = 0u8;
+        for &(row_node, in_header) in &row_nodes {
+            let row = self.parse_row(row_node)?;
+            for _ in 0..repeat_count(row_node, "number-rows-repeated") {
+                if in_header && usize::from(header_rows) == rows.len() {
+                    header_rows = header_rows.saturating_add(1);
+                }
+                rows.push(row.clone());
+            }
+        }
+        // A missing width gets a default, and widths past the last column are dropped.
+        let Some(columns) = rows.iter().map(TableRow::span).max() else {
+            return Err(unsupported("an empty table"));
+        };
+        widths_pt.resize(columns, DEFAULT_COLUMN_PT);
+
+        let cell_style = row_nodes
+            .iter()
+            .flat_map(|(row, _)| row.elements())
+            .find(|element| is_cell(element))
+            .and_then(|cell| cell.attr("style-name"));
+        let mut table = Table {
+            id: self.alloc_id(),
+            widths_pt,
+            rows,
+            header_rows,
+            borders: self
+                .styles
+                .table_borders(node.attr("style-name"), cell_style),
+            style: None,
+        };
+        table.normalise();
+        if let Some(name) = node.attr("template-name").filter(|name| !name.is_empty()) {
+            adopt_table_style(&mut table, name, &mut self.warnings);
+        }
+        Ok(table)
+    }
+
+    fn parse_row(&mut self, node: &XmlNode) -> Result<TableRow, OdtError> {
+        let mut cells = Vec::new();
+        for child in node.elements().filter(|element| is_cell(element)) {
+            let covered = child.name == "covered-table-cell";
+            let mut paragraphs = Vec::new();
+            for item in child.elements().filter(|_| !covered) {
+                match item.name.as_str() {
+                    "p" | "h" => paragraphs.push(self.parse_paragraph(item, None, false)?),
+                    "list" => paragraphs.extend(self.parse_list(item, 0, None, false)?),
+                    "table" => return Err(unsupported("a nested table")),
+                    _ => {}
+                }
+            }
+            if paragraphs.is_empty() {
+                paragraphs.push(Paragraph::new(self.alloc_id(), ""));
+            }
+            let cell = TableCell {
+                col_span: child
+                    .attr_u32("number-columns-spanned")
+                    .map_or(1, |span| span.clamp(1, 63) as u8),
+                merged_into_above: covered,
+                paragraphs,
+                fill: self.styles.cell_fill(child.attr("style-name")),
+            };
+            let repeat = repeat_count(child, "number-columns-repeated");
+            cells.extend(std::iter::repeat_n(cell, repeat));
+        }
+        if cells.is_empty() {
+            cells.push(TableCell::new(Paragraph::new(self.alloc_id(), "")));
+        }
+        Ok(TableRow {
+            cells,
+            min_height_pt: self
+                .styles
+                .row_height(node.attr("style-name"))
+                .unwrap_or(0.0),
+            keep_together: true,
+        })
+    }
+}
+
+/// The width of a table column that has none.
+const DEFAULT_COLUMN_PT: f32 = 72.0;
+
+fn next_event<'a>(reader: &mut Reader<&'a [u8]>) -> Result<Event<'a>, OdtError> {
+    let event = reader.read_event();
+    Ok(event.map_err(|error| xml::xml_error(PART_CONTENT, error))?)
 }
 
 fn horizontal(align: Align) -> PageNumberHorizontal {
@@ -592,229 +665,12 @@ fn horizontal(align: Align) -> PageNumberHorizontal {
     }
 }
 
-fn parse_paragraph(
-    node: &XmlNode,
-    styles: &Styles,
-    list: Option<ListItem>,
-    state: &mut BodyState<'_>,
-    warnings: &mut Vec<String>,
-    body: bool,
-) -> Result<Paragraph, OdtError> {
-    let style_name = node.attr("style-name");
-    let paragraph_style = styles.paragraph(style_name);
-    let resolved = styles
-        .sheet
-        .resolve_char(paragraph_style.style)
-        .apply(&paragraph_style.char);
-    let mut inline = InlineText::default();
-    style::read_inline(
-        node,
-        styles,
-        &paragraph_style.char,
-        &resolved,
-        &mut inline,
-        warnings,
-        PART_CONTENT,
-    )?;
-    if inline.has_page_number {
-        warnings.push("a page-number field in body text became the text {page}".to_owned());
-    }
-    let outline = node
-        .attr_u32("outline-level")
-        .map(|level| (level as u8).clamp(1, 9))
-        .or(paragraph_style.outline)
-        .or_else(|| (node.name == "h").then_some(1));
-    let mut props = ParaProps {
-        style: paragraph_style.style,
-        format: paragraph_style.format,
-        page_break_before: paragraph_style.page_break_before,
-        outline_level: outline,
-        list,
-        ..ParaProps::default()
-    };
-    if list.is_some() {
-        // The model derives a list item's indents from its level.
-        props.format.indent_left_pt = None;
-        props.format.indent_first_pt = None;
-    }
-    if body {
-        ensure_section(styles, state, &paragraph_style, &mut props, warnings)?;
-    }
-    let id = state.alloc_id();
-    let mut paragraph = Paragraph::with_runs(id, inline.text, inline.runs).with_props(props);
-    if !inline.notes.is_empty() {
-        paragraph.set_notes(inline.notes);
-    }
-    if !inline.bookmarks.is_empty() {
-        paragraph.set_bookmarks(inline.bookmarks);
-    }
-    if !inline.frames.is_empty() {
-        let mut images = Vec::with_capacity(inline.frames.len());
-        for frame in inline.frames {
-            images.push(state.image(frame, warnings)?);
-        }
-        paragraph.set_images(images);
-    }
-    if !inline.cross_refs.is_empty() {
-        paragraph.set_cross_refs(inline.cross_refs);
-    }
-    if !inline.ruby.is_empty() {
-        paragraph.set_ruby(inline.ruby);
-    }
-    if !inline.links.is_empty() {
-        paragraph.set_links(inline.links);
-    }
-    Ok(paragraph)
-}
-
-/// Parses a `text:list` (nested lists included). `group` is fixed for nested lists and `None`
-/// at the top level, where `text:continue-numbering` decides whether the previous list
-/// continues.
-fn parse_list(
-    node: &XmlNode,
-    level: u8,
-    group: Option<u64>,
-    styles: &Styles,
-    state: &mut BodyState<'_>,
-    warnings: &mut Vec<String>,
-    body: bool,
-) -> Result<Vec<Paragraph>, OdtError> {
-    let style_name = node.attr("style-name");
-    let list_style = styles.list_style(style_name).unwrap_or(ListStyle::Bullet);
-    let group = match group {
-        Some(group) => group,
-        None => {
-            let continued = style::list_continues(node)
-                .then(|| style_name.and_then(|name| state.last_group.get(name).copied()))
-                .flatten();
-            match continued {
-                Some(group) => group,
-                None => {
-                    let group = state.next_group;
-                    state.next_group += 1;
-                    group
-                }
-            }
-        }
-    };
-    if let Some(name) = style_name {
-        state.last_group.insert(name.to_owned(), group);
-    }
-    let level = level.min(MAX_LIST_LEVEL);
-    let mut paragraphs = Vec::new();
-    for child in node.elements() {
-        match child.name.as_str() {
-            "list-item" => {
-                let mut first = true;
-                for item in child.elements() {
-                    match item.name.as_str() {
-                        "p" | "h" => {
-                            let list = first.then_some(ListItem {
-                                style: list_style,
-                                level,
-                                group,
-                            });
-                            paragraphs
-                                .push(parse_paragraph(item, styles, list, state, warnings, body)?);
-                            first = false;
-                        }
-                        "list" => paragraphs.extend(parse_list(
-                            item,
-                            level + 1,
-                            Some(group),
-                            styles,
-                            state,
-                            warnings,
-                            body,
-                        )?),
-                        "list-header" => {
-                            for paragraph in item.children_named("p") {
-                                paragraphs.push(parse_paragraph(
-                                    paragraph, styles, None, state, warnings, body,
-                                )?);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "list-header" => {
-                for paragraph in child.children_named("p") {
-                    paragraphs.push(parse_paragraph(
-                        paragraph, styles, None, state, warnings, body,
-                    )?);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(paragraphs)
-}
-
-fn parse_table(
-    node: &XmlNode,
-    styles: &Styles,
-    state: &mut BodyState<'_>,
-    warnings: &mut Vec<String>,
-) -> Result<Table, OdtError> {
-    let table_style = node.attr("style-name");
-
-    let mut widths: Vec<f32> = Vec::new();
-    read_columns(node, styles, &mut widths);
-
-    let mut rows: Vec<TableRow> = Vec::new();
-    let mut header_rows = 0u8;
-    let mut borders: Option<TableBorders> = None;
-    read_rows(
-        node,
-        table_style,
-        styles,
-        state,
-        warnings,
-        &mut rows,
-        &mut header_rows,
-        &mut borders,
-        false,
-    )?;
-
-    if rows.is_empty() {
-        return Err(OdtError::Unsupported {
-            part: PART_CONTENT.to_owned(),
-            what: "an empty table".to_owned(),
-        });
-    }
-    let columns = rows.iter().map(TableRow::span).max().unwrap_or(1).max(1);
-    if widths.len() < columns {
-        widths.resize(columns, 72.0);
-    }
-    widths.truncate(columns);
-    for width in &mut widths {
-        *width = width.max(MIN_TABLE_COLUMN_PT);
-    }
-
-    let borders = borders.unwrap_or_else(|| styles.table_borders(table_style, None));
-    let id = state.alloc_id();
-    let mut table = Table {
-        style: None,
-        id,
-        widths_pt: widths,
-        rows,
-        header_rows,
-        borders,
-    };
-    table.normalise();
-    if let Some(name) = node.attr("template-name").filter(|name| !name.is_empty()) {
-        adopt_table_style(&mut table, name, warnings);
-    }
-    Ok(table)
-}
-
 /// Maps `table:template-name` back to a built-in table style.
 ///
 /// The writer stores each cell's resolved fill in its cell style, so the table looks right
 /// in programs that know nothing of the template. Here the fills the style would give are
 /// taken off the cells again, leaving only those the user set. A cell whose own fill equals
-/// the style's fill for its row therefore comes back without one; it draws the same.
+/// the style's fill for its row therefore comes back without one. It draws the same.
 ///
 /// The style is adopted only when the file's fills agree with it (every cell of a header or
 /// banded row is filled). Otherwise, and for a template name that is not a built-in, the
@@ -842,15 +698,22 @@ fn adopt_table_style(table: &mut Table, name: &str, warnings: &mut Vec<String>) 
         return;
     }
     for row in 0..table.rows.len() {
-        let Some(fill) = table.style_fill(row) else {
-            continue;
-        };
+        let fill = table.style_fill(row);
         for cell in &mut table.rows[row].cells {
-            if cell.fill == Some(fill) {
+            if cell.fill == fill {
                 cell.fill = None;
             }
         }
     }
+}
+
+/// How often a row, column or cell is repeated.
+fn repeat_count(node: &XmlNode, attribute: &str) -> usize {
+    node.attr_u32(attribute).unwrap_or(1).clamp(1, 256) as usize
+}
+
+fn is_cell(node: &XmlNode) -> bool {
+    matches!(node.name.as_str(), "table-cell" | "covered-table-cell")
 }
 
 /// Reads `table:table-column` children, including those wrapped in `table:table-columns`.
@@ -859,15 +722,11 @@ fn read_columns(node: &XmlNode, styles: &Styles, widths: &mut Vec<f32>) {
         match child.name.as_str() {
             "table-column" => {
                 let width = styles.column_width(child.attr("style-name"));
-                let repeat = child
-                    .attr_u32("number-columns-repeated")
-                    .unwrap_or(1)
-                    .clamp(1, 256);
-                // A column without a width gets a default; it is replaced below when the rows
-                // show a different column count.
-                for _ in 0..repeat {
-                    widths.push(width.unwrap_or(72.0).max(MIN_TABLE_COLUMN_PT));
-                }
+                let repeat = repeat_count(child, "number-columns-repeated");
+                widths.extend(std::iter::repeat_n(
+                    width.unwrap_or(DEFAULT_COLUMN_PT),
+                    repeat,
+                ));
             }
             "table-columns" => read_columns(child, styles, widths),
             _ => {}
@@ -875,137 +734,16 @@ fn read_columns(node: &XmlNode, styles: &Styles, widths: &mut Vec<f32>) {
     }
 }
 
-/// Reads `table:table-row` elements, including the groups that hold header rows.
-#[allow(clippy::too_many_arguments)]
-fn read_rows(
-    node: &XmlNode,
-    table_style: Option<&str>,
-    styles: &Styles,
-    state: &mut BodyState<'_>,
-    warnings: &mut Vec<String>,
-    rows: &mut Vec<TableRow>,
-    header_rows: &mut u8,
-    borders: &mut Option<TableBorders>,
-    in_header: bool,
-) -> Result<(), OdtError> {
+/// Collects the `table:table-row` elements of a table, each with whether it is a header row,
+/// looking into the groups that hold rows. Column definitions and captions are handled
+/// elsewhere or not modelled.
+fn collect_rows<'n>(node: &'n XmlNode, in_header: bool, rows: &mut Vec<(&'n XmlNode, bool)>) {
     for child in node.elements() {
         match child.name.as_str() {
-            "table-row" => {
-                let repeat = child
-                    .attr_u32("number-rows-repeated")
-                    .unwrap_or(1)
-                    .clamp(1, 256);
-                let row = parse_row(child, table_style, styles, state, warnings, borders)?;
-                for _ in 0..repeat {
-                    if in_header && *header_rows as usize == rows.len() {
-                        *header_rows = header_rows.saturating_add(1);
-                    }
-                    rows.push(row.clone());
-                }
-            }
-            "table-header-rows" => read_rows(
-                child,
-                table_style,
-                styles,
-                state,
-                warnings,
-                rows,
-                header_rows,
-                borders,
-                true,
-            )?,
-            "table-row-group" | "table-rows" | "table-body" => read_rows(
-                child,
-                table_style,
-                styles,
-                state,
-                warnings,
-                rows,
-                header_rows,
-                borders,
-                in_header,
-            )?,
-            // Column definitions and captions are handled elsewhere or not modelled.
+            "table-row" => rows.push((child, in_header)),
+            "table-header-rows" => collect_rows(child, true, rows),
+            "table-row-group" | "table-rows" | "table-body" => collect_rows(child, in_header, rows),
             _ => {}
         }
-    }
-    Ok(())
-}
-
-fn parse_row(
-    node: &XmlNode,
-    table_style: Option<&str>,
-    styles: &Styles,
-    state: &mut BodyState<'_>,
-    warnings: &mut Vec<String>,
-    borders: &mut Option<TableBorders>,
-) -> Result<TableRow, OdtError> {
-    let min_height_pt = styles.row_height(node.attr("style-name")).unwrap_or(0.0);
-    let mut cells = Vec::new();
-    for child in node.elements() {
-        match child.name.as_str() {
-            "table-cell" | "covered-table-cell" => {
-                let covered = child.name == "covered-table-cell";
-                let span = child
-                    .attr_u32("number-columns-spanned")
-                    .map_or(1u8, |value| value.clamp(1, 63) as u8);
-                let repeat = child
-                    .attr_u32("number-columns-repeated")
-                    .unwrap_or(1)
-                    .clamp(1, 256);
-                let cell_style = child.attr("style-name");
-                if borders.is_none() {
-                    *borders = Some(styles.table_borders(table_style, cell_style));
-                }
-                let fill = styles.cell_fill(cell_style);
-                let mut paragraphs = Vec::new();
-                if !covered {
-                    for item in child.elements() {
-                        match item.name.as_str() {
-                            "p" | "h" => paragraphs
-                                .push(parse_paragraph(item, styles, None, state, warnings, false)?),
-                            "list" => paragraphs
-                                .extend(parse_list(item, 0, None, styles, state, warnings, false)?),
-                            "table" => {
-                                return Err(OdtError::Unsupported {
-                                    part: PART_CONTENT.to_owned(),
-                                    what: "a nested table".to_owned(),
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if paragraphs.is_empty() {
-                    let id = state.alloc_id();
-                    paragraphs.push(Paragraph::new(id, ""));
-                }
-                for _ in 0..repeat {
-                    cells.push(TableCell {
-                        col_span: span,
-                        merged_into_above: covered,
-                        paragraphs: paragraphs.clone(),
-                        fill,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    if cells.is_empty() {
-        let id = state.alloc_id();
-        cells.push(TableCell::new(Paragraph::new(id, "")));
-    }
-    Ok(TableRow {
-        cells,
-        min_height_pt,
-        keep_together: true,
-    })
-}
-
-fn xml_error(error: quick_xml::Error) -> OdtError {
-    OdtError::Xml {
-        part: PART_CONTENT.to_owned(),
-        message: error.to_string(),
     }
 }

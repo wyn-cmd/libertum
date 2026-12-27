@@ -313,10 +313,11 @@ fn thousand_undo_steps() {
         h.undo(&mut doc).unwrap();
     }
     assert!(doc.content_eq(&original), "content differs after undo");
-    assert_eq!(h.redo_len(), 1000);
     for _ in 0..1000 {
+        assert!(h.can_redo());
         h.redo(&mut doc).unwrap();
     }
+    assert!(!h.can_redo());
     assert_eq!(doc.paragraph(a).unwrap().text(), "x".repeat(1000));
 }
 

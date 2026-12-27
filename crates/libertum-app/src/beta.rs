@@ -1,7 +1,7 @@
 //! The AO3 beta reader: every chapter exported the way AO3 takes it, then drawn the way AO3's
 //! own stylesheet draws a chapter, in one pageless column, so a writer can proofread what
 //! readers will see. The values below are copied from AO3's live `site/2.0` screen and
-//! handheld stylesheets (saved 2026-12-07); see docs/decisions.md.
+//! handheld stylesheets (saved 2026-12-07). See docs/decisions.md.
 //!
 //! The text is read back out of the AO3 HTML (`libertum_html::parse_fragment`), not taken
 //! from the model, so anything AO3 would strip or change shows here as it will there.
@@ -35,7 +35,7 @@ impl Browser {
     }
 
     /// The families the browser falls back to for `sans-serif`, in the order tried. AO3's own
-    /// stack comes first; these matter on a computer that has none of it. Typical desktop
+    /// stack comes first. These matter on a computer that has none of it. Typical desktop
     /// defaults, not read from a real browser.
     fn generic_sans(self) -> &'static [&'static str] {
         match self {
@@ -81,7 +81,7 @@ impl ReaderWidth {
         ReaderWidth::Phone,
     ];
 
-    /// The text column in points. Desktop is AO3's `#workskin` limit (72em of 15.12 px);
+    /// The text column in points. Desktop is AO3's `#workskin` limit (72em of 15.12 px),
     /// the others are what its handheld sheets leave on a 768 and a 360 px screen
     /// (3.5% padding and 1.5% margin each side).
     pub fn points(self) -> f32 {
@@ -175,7 +175,7 @@ fn replace_service_pictures(html: &str, service: libertum_qr::Service) -> String
     out
 }
 
-/// The address the "no provider" placeholder links to; clicking it opens the QR provider
+/// The address the "no provider" placeholder links to. Clicking it opens the QR provider
 /// setting (see `App`'s pointer handling).
 pub const QR_PROVIDER_LINK: &str = "libertum:qr-provider";
 

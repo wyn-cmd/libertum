@@ -3,20 +3,21 @@
 //!
 //! The editor owns the [`Document`] and derives every mutation from a [`DocPosition`], never
 //! from an absolute document offset. Visual-line movement and hit-testing need layout and are
-//! wired in the app through [`Editor::set_caret`]; paragraph-level movement lives here.
+//! wired in the app through [`Editor::set_caret`]. Paragraph-level movement lives here.
 
 use std::cmp::Ordering;
-use std::time::Instant;
-
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use libertum_model::{
     Align, BOLD, Block, BlockId, Bookmark, Borders, BoxKind, ChangeSet, CharFormat, Document,
-    EditKind, HeaderFooter, HfKind, HfVariant, History, HistoryEntry, Ligatures, LineSpacing,
-    ListItem, ListStyle, MAX_LIST_LEVEL, MIN_TABLE_COLUMN_PT, ModelError, Note, NoteKind,
-    Operation, PageNumbering, PageSetup, ParaFormat, ParaProps, Paragraph, REGULAR, ResolvedChar,
-    ResolvedPara, Section, StyleId, Table, TableCell, TableCellLocation, TableRow, VerticalAlign,
-    floor_char_boundary,
+    EditKind, HeaderFooter, HeadersFooters, HfKind, HfVariant, History, HistoryEntry, Ligatures,
+    LineSpacing, ListItem, ListStyle, MAX_LIST_LEVEL, MIN_TABLE_COLUMN_PT, ModelError, Note,
+    NoteKind, Operation, PageNumbering, PageSetup, ParaFormat, ParaProps, Paragraph, REGULAR,
+    ResolvedChar, ResolvedPara, Run, Section, StyleId, Table, TableCell, TableCellLocation,
+    TableRow, VerticalAlign, floor_char_boundary,
 };
 use thiserror::Error;
 
@@ -35,6 +36,12 @@ pub struct DocPosition {
     pub offset: usize,
 }
 
+impl DocPosition {
+    pub fn new(block: BlockId, offset: usize) -> Self {
+        Self { block, offset }
+    }
+}
+
 /// A selection: an anchor that stays put and a moving head. `anchor == head` is a caret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -43,11 +50,12 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub fn new(anchor: DocPosition, head: DocPosition) -> Self {
+        Self { anchor, head }
+    }
+
     pub fn caret(at: DocPosition) -> Self {
-        Self {
-            anchor: at,
-            head: at,
-        }
+        Self::new(at, at)
     }
 
     pub fn is_collapsed(&self) -> bool {
@@ -72,7 +80,7 @@ pub enum EditorError {
     InvalidRange(&'static str),
 }
 
-/// What [`Editor::edit_header_footer`] changes; `None` leaves a property as it is.
+/// What [`Editor::edit_header_footer`] changes. `None` leaves a property as it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HeaderFooterEdit {
     pub text: Option<String>,
@@ -97,7 +105,7 @@ pub struct CharSummary {
     pub highlight: Option<Option<[u8; 4]>>,
     pub vertical: Option<VerticalAlign>,
     pub letter_spacing_pt: Option<f32>,
-    pub ligatures: Option<libertum_model::Ligatures>,
+    pub ligatures: Option<Ligatures>,
 }
 
 /// The selected paragraphs' formatting, property by property: `Some` when uniform, `None`
@@ -128,53 +136,55 @@ pub struct ParaSummary {
     pub differs_from_style: bool,
 }
 
-fn keep_if_same<T: PartialEq>(slot: &mut Option<T>, v: T) {
-    if slot.as_ref() != Some(&v) {
-        *slot = None;
+/// The formats met across a selection: the first, and each other one once. A caret or a uniform
+/// selection needs no allocation.
+struct Met<T> {
+    first: T,
+    others: Vec<T>,
+}
+
+impl<T: PartialEq> Met<T> {
+    fn new(mut formats: impl Iterator<Item = T>) -> Option<Self> {
+        let first = formats.next()?;
+        let mut others = Vec::new();
+        for format in formats {
+            if format != first && !others.contains(&format) {
+                others.push(format);
+            }
+        }
+        Some(Self { first, others })
+    }
+
+    /// The value of a property, if it is the same in every format.
+    fn shared<V: PartialEq>(&self, value: impl Fn(&T) -> V) -> Option<V> {
+        let first = value(&self.first);
+        let same = self.others.iter().all(|format| value(format) == first);
+        same.then_some(first)
     }
 }
 
 impl ParaSummary {
-    fn of(props: &ParaProps, r: &ResolvedPara) -> Self {
+    fn of(met: &Met<(ParaProps, ResolvedPara)>, differs_from_style: bool) -> Self {
         Self {
-            style: Some(props.style),
-            align: Some(r.align),
-            indent_left_pt: Some(r.indent_left_pt),
-            indent_right_pt: Some(r.indent_right_pt),
-            indent_first_pt: Some(r.indent_first_pt),
-            space_before_pt: Some(r.space_before_pt),
-            space_after_pt: Some(r.space_after_pt),
-            line_spacing: Some(r.line_spacing),
-            keep_with_next: Some(r.keep_with_next),
-            keep_together: Some(r.keep_together),
-            widow_control: Some(r.widow_control),
-            page_break_before: Some(props.page_break_before),
-            hyphenate: Some(r.hyphenate),
-            list: Some(props.list.map(|l| l.style)),
-            list_level: props.list.map(|l| l.level),
-            borders: Some(r.borders),
-            differs_from_style: false,
-        }
-    }
-
-    fn merge(&mut self, props: &ParaProps, r: &ResolvedPara) {
-        keep_if_same(&mut self.style, props.style);
-        keep_if_same(&mut self.align, r.align);
-        keep_if_same(&mut self.indent_left_pt, r.indent_left_pt);
-        keep_if_same(&mut self.indent_right_pt, r.indent_right_pt);
-        keep_if_same(&mut self.indent_first_pt, r.indent_first_pt);
-        keep_if_same(&mut self.space_before_pt, r.space_before_pt);
-        keep_if_same(&mut self.space_after_pt, r.space_after_pt);
-        keep_if_same(&mut self.line_spacing, r.line_spacing);
-        keep_if_same(&mut self.keep_with_next, r.keep_with_next);
-        keep_if_same(&mut self.keep_together, r.keep_together);
-        keep_if_same(&mut self.widow_control, r.widow_control);
-        keep_if_same(&mut self.page_break_before, props.page_break_before);
-        keep_if_same(&mut self.hyphenate, r.hyphenate);
-        keep_if_same(&mut self.list, props.list.map(|l| l.style));
-        keep_if_same(&mut self.borders, r.borders);
-        if self.list_level != props.list.map(|l| l.level) {
-            self.list_level = None;
+            style: met.shared(|(props, _)| props.style),
+            align: met.shared(|(_, r)| r.align),
+            indent_left_pt: met.shared(|(_, r)| r.indent_left_pt),
+            indent_right_pt: met.shared(|(_, r)| r.indent_right_pt),
+            indent_first_pt: met.shared(|(_, r)| r.indent_first_pt),
+            space_before_pt: met.shared(|(_, r)| r.space_before_pt),
+            space_after_pt: met.shared(|(_, r)| r.space_after_pt),
+            line_spacing: met.shared(|(_, r)| r.line_spacing),
+            keep_with_next: met.shared(|(_, r)| r.keep_with_next),
+            keep_together: met.shared(|(_, r)| r.keep_together),
+            widow_control: met.shared(|(_, r)| r.widow_control),
+            page_break_before: met.shared(|(props, _)| props.page_break_before),
+            hyphenate: met.shared(|(_, r)| r.hyphenate),
+            list: met.shared(|(props, _)| props.list.map(|l| l.style)),
+            list_level: met
+                .shared(|(props, _)| props.list.map(|l| l.level))
+                .flatten(),
+            borders: met.shared(|(_, r)| r.borders),
+            differs_from_style,
         }
     }
 }
@@ -184,35 +194,20 @@ impl ParaSummary {
 pub const INDENT_STEP_PT: f32 = 36.0;
 
 impl CharSummary {
-    fn of(r: &ResolvedChar) -> Self {
+    fn of(met: &Met<ResolvedChar>) -> Self {
         Self {
-            family: Some(r.family.clone()),
-            size_pt: Some(r.size_pt),
-            weight: Some(r.weight),
-            italic: Some(r.italic),
-            underline: Some(r.underline),
-            strikethrough: Some(r.strikethrough),
-            colour: Some(r.colour),
-            highlight: Some(r.highlight),
-            vertical: Some(r.vertical),
-            letter_spacing_pt: Some(r.letter_spacing_pt),
-            ligatures: Some(r.ligatures),
+            family: met.shared(|r| r.family.clone()),
+            size_pt: met.shared(|r| r.size_pt),
+            weight: met.shared(|r| r.weight),
+            italic: met.shared(|r| r.italic),
+            underline: met.shared(|r| r.underline),
+            strikethrough: met.shared(|r| r.strikethrough),
+            colour: met.shared(|r| r.colour),
+            highlight: met.shared(|r| r.highlight),
+            vertical: met.shared(|r| r.vertical),
+            letter_spacing_pt: met.shared(|r| r.letter_spacing_pt),
+            ligatures: met.shared(|r| r.ligatures),
         }
-    }
-
-    /// Keeps each property only where `r` agrees with it.
-    fn merge(&mut self, r: &ResolvedChar) {
-        keep_if_same(&mut self.family, r.family.clone());
-        keep_if_same(&mut self.size_pt, r.size_pt);
-        keep_if_same(&mut self.weight, r.weight);
-        keep_if_same(&mut self.italic, r.italic);
-        keep_if_same(&mut self.underline, r.underline);
-        keep_if_same(&mut self.strikethrough, r.strikethrough);
-        keep_if_same(&mut self.colour, r.colour);
-        keep_if_same(&mut self.highlight, r.highlight);
-        keep_if_same(&mut self.vertical, r.vertical);
-        keep_if_same(&mut self.letter_spacing_pt, r.letter_spacing_pt);
-        keep_if_same(&mut self.ligatures, r.ligatures);
     }
 
     pub fn is_bold(&self) -> Option<bool> {
@@ -227,19 +222,41 @@ pub struct Editor {
     history: History,
     preferred_x: Option<f32>,
     /// Formatting chosen with a caret (no selection), for the next text typed *at that
-    /// position*; moving the caret drops it, as in Word and Pages.
+    /// position*. Moving the caret drops it, as in Word and Pages.
     pending: Option<(DocPosition, CharFormat)>,
     /// Every match of the query searched last, for the document revision it was built
     /// from (see `search.rs`). Behind a mutex so searching stays a `&self` operation.
     search_cache: std::sync::Mutex<Option<search::MatchCache>>,
+    /// The formatting summaries worked out last. The app asks for them on every redraw, and
+    /// with a long document selected each one reads every paragraph.
+    char_cache: std::sync::Mutex<Option<(SummaryKey, CharSummary)>>,
+    para_cache: std::sync::Mutex<Option<(SummaryKey, ParaSummary)>>,
+}
+
+/// What a formatting summary depends on: the document's revision, the selection and the
+/// formatting chosen for the next typed text.
+type SummaryKey = (u64, Selection, Option<(DocPosition, CharFormat)>);
+
+/// The summary kept for `key`, or a fresh one, which is then kept.
+fn remembered<T: Clone>(
+    cache: &std::sync::Mutex<Option<(SummaryKey, T)>>,
+    key: SummaryKey,
+    work_out: impl FnOnce() -> T,
+) -> T {
+    let mut kept = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((of, summary)) = kept.as_ref()
+        && *of == key
+    {
+        return summary.clone();
+    }
+    let summary = work_out();
+    *kept = Some((key, summary.clone()));
+    summary
 }
 
 impl Editor {
     pub fn new(doc: Document) -> Self {
-        let at = first_position(&doc).unwrap_or(DocPosition {
-            block: BlockId(0),
-            offset: 0,
-        });
+        let at = first_position(&doc);
         Self {
             doc,
             selection: Selection::caret(at),
@@ -247,6 +264,8 @@ impl Editor {
             preferred_x: None,
             pending: None,
             search_cache: std::sync::Mutex::new(None),
+            char_cache: std::sync::Mutex::default(),
+            para_cache: std::sync::Mutex::default(),
         }
     }
 
@@ -264,15 +283,14 @@ impl Editor {
     /// caret to the first block.
     pub fn replace_document(&mut self, doc: Document) {
         self.doc = doc;
+        // Another document can have the same revision.
+        self.char_cache = std::sync::Mutex::default();
+        self.para_cache = std::sync::Mutex::default();
         // Another document may carry the same revision number: the match list is not its.
         *self.search_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.history = History::default();
         self.preferred_x = None;
-        let at = first_position(&self.doc).unwrap_or(DocPosition {
-            block: BlockId(0),
-            offset: 0,
-        });
-        self.selection = Selection::caret(at);
+        self.selection = Selection::caret(first_position(&self.doc));
     }
 
     pub fn selection(&self) -> Selection {
@@ -308,16 +326,19 @@ impl Editor {
     pub fn set_caret(&mut self, pos: DocPosition, extend: bool) {
         let pos = self.clamp(pos);
         self.preferred_x = None;
-        if extend {
-            // A table cell bounds a selection: extending into another cell would make
-            // typing and deleting across cells undefined.
-            if !self.same_cell(self.selection.anchor, pos) {
-                return;
-            }
-            self.selection.head = pos;
-        } else {
+        // A table cell bounds a selection: extending into another cell would make typing and
+        // deleting across cells undefined.
+        if !extend {
             self.selection = Selection::caret(pos);
+        } else if self.same_cell(self.selection.anchor, pos) {
+            self.selection.head = pos;
         }
+    }
+
+    /// Puts the caret at `at`, a place an edit has just made or left there.
+    fn place_caret(&mut self, at: DocPosition) {
+        self.selection = Selection::caret(at);
+        self.preferred_x = None;
     }
 
     /// Moves the caret for Up/Down: like [`set_caret`](Self::set_caret), but remembers `x`
@@ -332,7 +353,7 @@ impl Editor {
         let anchor = self.clamp(anchor);
         let head = self.clamp(head);
         self.selection = if self.same_cell(anchor, head) {
-            Selection { anchor, head }
+            Selection::new(anchor, head)
         } else {
             // Cross-cell selections are not editable; keep the caret where the pointer is.
             Selection::caret(head)
@@ -342,78 +363,59 @@ impl Editor {
 
     pub fn select_all(&mut self) {
         // Inside a table, Ctrl/Cmd+A selects the caret's cell, not the whole document.
-        if let Some(cell) = self.caret_cell()
-            && let Some(cells) = self
-                .doc
-                .table(cell.table)
-                .and_then(|t| t.cell(cell.row, cell.cell))
-            && let (Some(first), Some(last)) = (cells.paragraphs.first(), cells.paragraphs.last())
-        {
-            self.selection = Selection {
-                anchor: DocPosition {
-                    block: first.id,
-                    offset: 0,
-                },
-                head: DocPosition {
-                    block: last.id,
-                    offset: last.len(),
-                },
-            };
-            self.preferred_x = None;
-            return;
-        }
-        if let (Some(first), Some(last)) = (self.doc.first_id(), self.doc.last_id()) {
-            let end = self.doc.paragraph(last).map_or(0, |p| p.len());
-            self.selection = Selection {
-                anchor: DocPosition {
-                    block: first,
-                    offset: 0,
-                },
-                head: DocPosition {
-                    block: last,
-                    offset: end,
-                },
-            };
+        let cell = self
+            .caret_cell()
+            .and_then(|at| self.doc.table(at.table)?.cell(at.row, at.cell));
+        let ends = cell
+            .and_then(|cell| Some((cell.paragraphs.first()?.id, cell.paragraphs.last()?.id)))
+            .or_else(|| Some((self.doc.first_id()?, self.doc.last_id()?)));
+        if let Some((first, last)) = ends {
+            self.selection = Selection::new(DocPosition::new(first, 0), self.end_of(last));
             self.preferred_x = None;
         }
     }
 
     /// The selection in document order.
     pub fn ordered_selection(&self) -> Option<(DocPosition, DocPosition)> {
-        let a = self.selection.anchor;
-        let b = self.selection.head;
-        match self.compare(a, b)? {
-            Ordering::Greater => Some((b, a)),
-            _ => Some((a, b)),
-        }
+        let Selection { anchor, head } = self.selection;
+        Some(match self.compare(anchor, head)? {
+            Ordering::Greater => (head, anchor),
+            _ => (anchor, head),
+        })
+    }
+
+    /// The selection in document order. `None` for a caret.
+    fn selected_range(&self) -> Option<(DocPosition, DocPosition)> {
+        self.ordered_selection().filter(|(start, end)| start != end)
+    }
+
+    /// The paragraphs from `start` to `end`, each with the part of it between the two.
+    fn pieces(
+        &self,
+        start: DocPosition,
+        end: DocPosition,
+    ) -> impl Iterator<Item = (&Paragraph, Range<usize>)> {
+        let ends = self
+            .doc
+            .index_of(start.block)
+            .zip(self.doc.index_of(end.block));
+        ends.into_iter()
+            .flat_map(|(first, last)| first..=last)
+            .filter_map(|index| self.doc.paragraph_at(index))
+            .map(move |p| (p, part_between(p, start, end)))
     }
 
     /// The selected text, with blocks joined by `\n`. `None` for a collapsed selection.
     pub fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.ordered_selection()?;
-        if start == end {
-            return None;
-        }
+        let (start, end) = self.selected_range()?;
         let mut out = String::new();
-        let first_index = self.doc.index_of(start.block)?;
-        let last_index = self.doc.index_of(end.block)?;
-        for i in first_index..=last_index {
-            let p = self.doc.paragraph_at(i)?;
-            let from = if i == first_index {
-                start.offset.min(p.len())
-            } else {
-                0
-            };
-            let to = if i == last_index {
-                end.offset.min(p.len())
-            } else {
-                p.len()
-            };
-            if from < to {
-                out.push_str(&p.text()[from..to]);
-            }
-            if i < last_index {
+        for (p, range) in self.pieces(start, end) {
+            if p.id != start.block {
                 out.push('\n');
+            }
+            let to = range.end.min(p.len());
+            if range.start < to {
+                out.push_str(&p.text()[range.start..to]);
             }
         }
         Some(out)
@@ -460,41 +462,22 @@ impl Editor {
         let pending = if external { None } else { self.take_pending() };
         let mut b = EditBuilder::default();
         let mut caret = self.delete_selection_into(&mut b)?;
-        let mut dirty_blocks = b.dirty.clone();
-        let mut inserted: Vec<(BlockId, std::ops::Range<usize>)> = Vec::new();
+        let mut inserted: Vec<(BlockId, Range<usize>)> = Vec::new();
 
-        for (i, piece) in text.split('\n').enumerate() {
-            if i > 0 {
-                let new_id = self.doc.alloc_id();
-                let props = self.split_tail_props(caret);
-                b.apply(
-                    &mut self.doc,
-                    Operation::SplitBlock {
-                        block: caret.block,
-                        offset: caret.offset,
-                        new_id,
-                        props,
-                    },
-                )?;
-                caret = DocPosition {
-                    block: new_id,
-                    offset: 0,
-                };
+        self.batched(|ed| {
+            for (i, piece) in text.split('\n').enumerate() {
+                if i > 0 {
+                    let props = ed.split_tail_props(caret);
+                    caret = ed.split_block(&mut b, caret, props)?;
+                }
+                if !piece.is_empty() {
+                    b.insert(&mut ed.doc, caret, piece, None)?;
+                    inserted.push((caret.block, caret.offset..caret.offset + piece.len()));
+                    caret.offset += piece.len();
+                }
             }
-            if !piece.is_empty() {
-                b.apply(
-                    &mut self.doc,
-                    Operation::InsertText {
-                        block: caret.block,
-                        offset: caret.offset,
-                        text: piece.to_owned(),
-                        format: None,
-                    },
-                )?;
-                inserted.push((caret.block, caret.offset..caret.offset + piece.len()));
-                caret.offset += piece.len();
-            }
-        }
+            Ok::<_, EditorError>(())
+        })?;
         if let Some(patch) = pending {
             for (block, range) in inserted {
                 if let Some(p) = self.doc.paragraph(block) {
@@ -504,22 +487,19 @@ impl Editor {
             }
         }
         self.sync_toc(&mut b)?;
-        dirty_blocks.merge(b.dirty.clone());
 
-        let kind = if !external
+        let typed = !external
             && b.forward.len() == 1
-            && !text.contains('\n')
+            && text != "\n"
             && text.chars().count() == 1
-            && self.selection.is_collapsed()
-        {
+            && self.selection.is_collapsed();
+        let kind = if typed {
             EditKind::Typing
         } else {
             EditKind::Other
         };
-        b.record(&mut self.history, kind, now);
-        self.selection = Selection::caret(caret);
-        self.preferred_x = None;
-        Ok(dirty_blocks)
+        self.place_caret(caret);
+        Ok(self.record(b, kind, now))
     }
 
     /// Backspace: delete the selection, the previous grapheme, or merge with the block above.
@@ -532,76 +512,41 @@ impl Editor {
             return self.delete_selection_transaction(now);
         }
         self.guard_caret()?;
-        let caret = self.clamp(self.selection.head);
-        let Some(text) = self.paragraph_text(caret.block) else {
+        let Some((caret, p)) = self.caret_paragraph() else {
             return Ok(ChangeSet::default());
         };
+        let props = p.props;
         let mut b = EditBuilder::default();
+        let mut kind = EditKind::Other;
         if caret.offset > 0 {
-            let start = floor_char_boundary(text, prev_grapheme(text, caret.offset));
-            b.apply(
-                &mut self.doc,
-                Operation::DeleteRange {
-                    block: caret.block,
-                    range: start..caret.offset,
-                },
-            )?;
-            self.selection = Selection::caret(DocPosition {
-                block: caret.block,
-                offset: start,
-            });
-            self.commit(&mut b, EditKind::Typing, now)?;
-        } else if let Some(props) = self
-            .doc
-            .para_props(caret.block)
-            .filter(|p| p.list.is_some())
-        {
-            // Backspace at the start of a list item removes its bullet or number first.
-            b.apply(
-                &mut self.doc,
-                Operation::SetParaProps {
-                    block: caret.block,
-                    props: ParaProps {
-                        list: None,
-                        ..props
-                    },
-                },
-            )?;
-            self.commit(&mut b, EditKind::Other, now)?;
-        } else if let Some(props) = self
-            .doc
-            .para_props(caret.block)
-            .filter(|p| p.page_break_before && !p.section_start)
-        {
-            // Backspace at the start of a page-broken paragraph removes the break first, the
-            // way it deletes the break character in Word.
-            b.apply(
-                &mut self.doc,
-                Operation::SetParaProps {
-                    block: caret.block,
-                    props: ParaProps {
-                        page_break_before: false,
-                        ..props
-                    },
-                },
-            )?;
-            self.commit(&mut b, EditKind::Other, now)?;
+            let start = prev_grapheme(p.text(), caret.offset);
+            b.delete(&mut self.doc, caret.block, start..caret.offset)?;
+            self.selection = Selection::caret(DocPosition::new(caret.block, start));
+            kind = EditKind::Typing;
+        } else if props.list.is_some() || (props.page_break_before && !props.section_start) {
+            // Backspace at the start of a list item removes its bullet or number first; at the
+            // start of a page-broken paragraph it removes the break, the way it deletes the
+            // break character in Word.
+            let mut props = props;
+            if props.list.is_some() {
+                props.list = None;
+            } else {
+                props.page_break_before = false;
+            }
+            let block = caret.block;
+            b.apply(&mut self.doc, Operation::SetParaProps { block, props })?;
         } else if let Some((table, row, index)) = self.previous_cell_target() {
             // At the start of a cell, Backspace moves to the previous cell rather than
             // merging across the cell boundary (which v1 does not model).
             self.move_to_cell(table, row, index, true);
         } else if let Some(prev) = self.previous_block(caret.block) {
             self.guard_merge(prev, caret.block)?;
-            let end = self.paragraph_text(prev).map_or(0, str::len);
+            let end = self.end_of(prev);
             b.apply(&mut self.doc, Operation::MergeBlocks { first: prev })?;
-            self.selection = Selection::caret(DocPosition {
-                block: prev,
-                offset: end,
-            });
-            self.commit(&mut b, EditKind::Other, now)?;
+            self.selection = Selection::caret(end);
         }
         self.preferred_x = None;
-        Ok(b.dirty)
+        self.commit_at(b, kind, now)
     }
 
     /// Delete: remove the selection, the next grapheme, or merge with the block below.
@@ -614,21 +559,15 @@ impl Editor {
             return self.delete_selection_transaction(now);
         }
         self.guard_caret()?;
-        let caret = self.clamp(self.selection.head);
-        let Some(text) = self.paragraph_text(caret.block) else {
+        let Some((caret, p)) = self.caret_paragraph() else {
             return Ok(ChangeSet::default());
         };
         let mut b = EditBuilder::default();
-        if caret.offset < text.len() {
-            let end = next_grapheme(text, caret.offset);
-            b.apply(
-                &mut self.doc,
-                Operation::DeleteRange {
-                    block: caret.block,
-                    range: caret.offset..end,
-                },
-            )?;
-            self.commit(&mut b, EditKind::Typing, now)?;
+        let mut kind = EditKind::Other;
+        if caret.offset < p.len() {
+            let end = next_grapheme(p.text(), caret.offset);
+            b.delete(&mut self.doc, caret.block, caret.offset..end)?;
+            kind = EditKind::Typing;
         } else if let Some((table, row, index)) = self.next_cell_target() {
             // At the end of a cell, Delete moves to the next cell rather than merging
             // across the cell boundary.
@@ -636,10 +575,9 @@ impl Editor {
         } else if let Some(next) = self.next_block(caret.block) {
             self.guard_merge(caret.block, next)?;
             b.apply(&mut self.doc, Operation::MergeBlocks { first: caret.block })?;
-            self.commit(&mut b, EditKind::Other, now)?;
         }
         self.preferred_x = None;
-        Ok(b.dirty)
+        self.commit_at(b, kind, now)
     }
 
     /// Ctrl+Backspace removes the selection, or back to the start of the word, along with any
@@ -650,10 +588,10 @@ impl Editor {
             return self.delete_selection_transaction(Instant::now());
         }
         self.guard_caret()?;
-        let caret = self.clamp(self.selection.head);
-        let Some(text) = self.paragraph_text(caret.block) else {
+        let Some((caret, p)) = self.caret_paragraph() else {
             return Ok(ChangeSet::default());
         };
+        let text = p.text();
         let mut start = prev_word_boundary(text, caret.offset);
         if text[start..caret.offset].chars().all(char::is_whitespace) {
             // After a space: the word before it goes too.
@@ -663,20 +601,9 @@ impl Editor {
             return self.delete_backward();
         }
         let mut b = EditBuilder::default();
-        b.apply(
-            &mut self.doc,
-            Operation::DeleteRange {
-                block: caret.block,
-                range: start..caret.offset,
-            },
-        )?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        self.selection = Selection::caret(DocPosition {
-            block: caret.block,
-            offset: start,
-        });
-        self.preferred_x = None;
-        Ok(b.dirty)
+        b.delete(&mut self.doc, caret.block, start..caret.offset)?;
+        self.place_caret(DocPosition::new(caret.block, start));
+        self.commit(b)
     }
 
     /// Ctrl+Delete removes the selection, or the rest of the word and the space after it. At the end of a paragraph it
@@ -686,10 +613,10 @@ impl Editor {
             return self.delete_selection_transaction(Instant::now());
         }
         self.guard_caret()?;
-        let caret = self.clamp(self.selection.head);
-        let Some(text) = self.paragraph_text(caret.block) else {
+        let Some((caret, p)) = self.caret_paragraph() else {
             return Ok(ChangeSet::default());
         };
+        let text = p.text();
         let mut end = next_word_boundary(text, caret.offset);
         // The space after the word goes with it, so the next word closes up to the caret.
         end += text[end..].len() - text[end..].trim_start().len();
@@ -697,163 +624,139 @@ impl Editor {
             return self.delete_forward();
         }
         let mut b = EditBuilder::default();
-        b.apply(
-            &mut self.doc,
-            Operation::DeleteRange {
-                block: caret.block,
-                range: caret.offset..end,
-            },
-        )?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
+        b.delete(&mut self.doc, caret.block, caret.offset..end)?;
         self.preferred_x = None;
-        Ok(b.dirty)
+        self.commit(b)
+    }
+
+    /// Runs `edit` with the document's indices rebuilt once at the end
+    /// (see [`Document::begin_batch`]).
+    fn batched<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
+        self.doc.begin_batch();
+        let result = edit(self);
+        self.doc.end_batch();
+        result
     }
 
     /// Deletes the selection as one transaction and collapses the caret at its start.
     fn delete_selection_transaction(&mut self, now: Instant) -> Result<ChangeSet, EditorError> {
         let mut b = EditBuilder::default();
         let caret = self.delete_selection_into(&mut b)?;
-        self.commit(&mut b, EditKind::Other, now)?;
-        self.selection = Selection::caret(caret);
-        self.preferred_x = None;
-        Ok(b.dirty)
+        self.place_caret(caret);
+        self.commit_at(b, EditKind::Other, now)
     }
 
     fn delete_selection_into(&mut self, b: &mut EditBuilder) -> Result<DocPosition, EditorError> {
-        let caret = self.clamp(self.selection.head);
         let Some((start, end)) = self.ordered_selection() else {
-            return Ok(caret);
+            return Ok(self.clamp(self.selection.head));
         };
         if start == end {
             return Ok(start);
         }
-        let Some(si) = self.doc.index_of(start.block) else {
-            return Ok(start);
-        };
-        let Some(ei) = self.doc.index_of(end.block) else {
-            return Ok(start);
-        };
-        self.guard_range(si, ei)?;
-        if si == ei {
-            if start.offset < end.offset {
-                b.apply(
-                    &mut self.doc,
-                    Operation::DeleteRange {
-                        block: start.block,
-                        range: start.offset..end.offset,
-                    },
-                )?;
-            }
-            return Ok(start);
-        }
-
-        let start_table = self.doc.location_of(start.block).and_then(|l| l.table);
-        let end_table = self.doc.location_of(end.block).and_then(|l| l.table);
-
-        // Both ends in one table: clear the selected text in place. The cells, rows and
-        // paragraphs stay, so selecting across a table never takes its structure with it.
-        if let (Some(first), Some(last)) = (start_table, end_table)
-            && first.table == last.table
-        {
-            for index in si..=ei {
-                let Some(p) = self.doc.paragraph_at(index) else {
-                    continue;
-                };
-                let from = if index == si { start.offset } else { 0 };
-                let to = if index == ei { end.offset } else { p.len() };
-                if from < to {
-                    let id = p.id;
-                    b.apply(
-                        &mut self.doc,
-                        Operation::DeleteRange {
-                            block: id,
-                            range: from..to,
-                        },
-                    )?;
-                }
-            }
-            return Ok(start);
-        }
-
-        // Otherwise work on top-level blocks. `si` and `ei` count table-cell paragraphs, so
-        // they are not body indices; a table counts as one block here.
-        let (Some(first_top), Some(last_top)) = (
-            self.doc.location_of(start.block).map(|l| l.block),
-            self.doc.location_of(end.block).map(|l| l.block),
+        let (Some(first), Some(last)) = (
+            self.doc.location_of(start.block),
+            self.doc.location_of(end.block),
         ) else {
             return Ok(start);
         };
+        self.guard_range(first.index, last.index)?;
 
-        // A table that holds one end of the selection but not the other is only partly
-        // selected: it is left alone, and the text that is selected outside it is deleted.
-        if start_table.is_none() {
-            let start_len = self.paragraph_text(start.block).map_or(0, str::len);
-            if start.offset < start_len {
-                b.apply(
-                    &mut self.doc,
-                    Operation::DeleteRange {
-                        block: start.block,
-                        range: start.offset..start_len,
-                    },
-                )?;
+        // Both ends in one paragraph or one table: clear the selected text in place. The
+        // cells, rows and paragraphs stay, so selecting across a table never takes its
+        // structure with it.
+        if first.block == last.block {
+            let selected: Vec<_> = self
+                .pieces(start, end)
+                .map(|(p, range)| (p.id, range))
+                .collect();
+            for (block, range) in selected {
+                b.delete(&mut self.doc, block, range)?;
             }
+            return Ok(start);
         }
-        if end_table.is_none() && end.offset > 0 {
-            b.apply(
-                &mut self.doc,
-                Operation::DeleteRange {
-                    block: end.block,
-                    range: 0..end.offset,
-                },
-            )?;
+
+        // Otherwise work on top-level blocks; a table counts as one block here. (`index` counts
+        // table-cell paragraphs, so it is not a body index: use `block`.) A table that
+        // holds one end of the selection but not the other is only partly selected: it is left
+        // alone, and the text that is selected outside it is deleted.
+        if first.table.is_none() {
+            let len = self.end_of(start.block).offset;
+            b.delete(&mut self.doc, start.block, start.offset..len)?;
+        }
+        if last.table.is_none() {
+            b.delete(&mut self.doc, end.block, 0..end.offset)?;
         }
         // Whole blocks in between (tables included: they are inside the selection), removed
         // from the back so indices stay valid.
-        for index in (first_top + 1..last_top).rev() {
-            if let Some(id) = self.doc.body().id_at(index) {
-                b.apply(&mut self.doc, Operation::RemoveBlock { block: id })?;
+        self.batched(|ed| {
+            for index in (first.block + 1..last.block).rev() {
+                if let Some(id) = ed.doc.body().id_at(index) {
+                    b.apply(&mut ed.doc, Operation::RemoveBlock { block: id })?;
+                }
             }
-        }
-        match (start_table, end_table) {
+            Ok::<_, EditorError>(())
+        })?;
+        match (first.table, last.table) {
             // Bring the surviving tail of the last paragraph up into the first one.
             (None, None) => {
-                if self.doc.index_of(end.block).is_some() {
-                    b.apply(&mut self.doc, Operation::MergeBlocks { first: start.block })?;
-                }
+                b.apply(&mut self.doc, Operation::MergeBlocks { first: start.block })?;
                 Ok(start)
             }
             // The selection began inside a table: the caret goes where the deleted text was.
-            (Some(_), None) => Ok(DocPosition {
-                block: end.block,
-                offset: 0,
-            }),
+            (Some(_), None) => Ok(DocPosition::new(end.block, 0)),
             (_, Some(_)) => Ok(start),
         }
     }
 
-    /// Splits the paragraph at the caret (replacing any selection) and changes the second half's
-    /// paragraph settings with `change`. Returns the second half.
-    fn split_at_caret(
+    /// Splits the paragraph at `at` and returns the start of the second half, which gets
+    /// `props` (see [`Operation::SplitBlock`]).
+    fn split_block(
         &mut self,
         b: &mut EditBuilder,
-        change: impl FnOnce(&mut ParaProps),
-    ) -> Result<BlockId, EditorError> {
-        let caret = self.delete_selection_into(b)?;
+        at: DocPosition,
+        props: Option<ParaProps>,
+    ) -> Result<DocPosition, EditorError> {
         let new_id = self.doc.alloc_id();
         b.apply(
             &mut self.doc,
             Operation::SplitBlock {
-                block: caret.block,
-                offset: caret.offset,
+                block: at.block,
+                offset: at.offset,
                 new_id,
-                props: None,
+                props,
             },
         )?;
-        let mut props = self.doc.para_props(new_id).unwrap_or_default();
+        Ok(DocPosition::new(new_id, 0))
+    }
+
+    /// Splits the paragraph at the caret (replacing any selection) and changes the second half's
+    /// paragraph settings with `change`. Returns the start of the second half.
+    fn split_at_caret(
+        &mut self,
+        b: &mut EditBuilder,
+        change: impl FnOnce(&mut ParaProps),
+    ) -> Result<DocPosition, EditorError> {
+        let caret = self.delete_selection_into(b)?;
+        let tail = self.split_block(b, caret, None)?;
+        let block = tail.block;
+        let mut props = self.doc.para_props(block).unwrap_or_default();
         change(&mut props);
-        let block = new_id;
         b.apply(&mut self.doc, Operation::SetParaProps { block, props })?;
-        Ok(new_id)
+        Ok(tail)
+    }
+
+    /// Inserts a new paragraph as top-level block `index` and returns its id.
+    fn insert_paragraph(
+        &mut self,
+        b: &mut EditBuilder,
+        index: usize,
+        text: &str,
+        props: ParaProps,
+    ) -> Result<BlockId, EditorError> {
+        let id = self.doc.alloc_id();
+        let block = Block::Paragraph(Paragraph::new(id, text).with_props(props));
+        b.apply(&mut self.doc, Operation::InsertBlock { index, block })?;
+        Ok(id)
     }
 
     /// Ctrl/Cmd+Enter splits the paragraph at the caret (replacing any selection) and starts
@@ -861,14 +764,9 @@ impl Editor {
     pub fn insert_page_break(&mut self) -> Result<ChangeSet, EditorError> {
         self.guard_caret()?;
         let mut b = EditBuilder::default();
-        let new_id = self.split_at_caret(&mut b, |props| props.page_break_before = true)?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        self.selection = Selection::caret(DocPosition {
-            block: new_id,
-            offset: 0,
-        });
-        self.preferred_x = None;
-        Ok(b.dirty)
+        let tail = self.split_at_caret(&mut b, |props| props.page_break_before = true)?;
+        self.place_caret(tail);
+        self.commit(b)
     }
 
     /// Insert > Section Break: splits the paragraph at the caret and starts a new section on
@@ -876,33 +774,14 @@ impl Editor {
     /// being left. One undo step.
     pub fn insert_section_break(&mut self) -> Result<ChangeSet, EditorError> {
         self.guard_caret()?;
-        let index = self
-            .doc
-            .index_of(self.clamp(self.selection.head).block)
-            .unwrap_or(0);
-        let section_index = self.doc.section_of(index);
-        let section = self
-            .doc
-            .sections
-            .get(section_index)
-            .cloned()
-            .unwrap_or_default();
+        let current = self.caret_section();
+        let section = self.section_at(current);
         let mut b = EditBuilder::default();
-        let new_id = self.split_at_caret(&mut b, |props| props.section_start = true)?;
-        b.apply(
-            &mut self.doc,
-            Operation::AddSection {
-                index: section_index + 1,
-                section,
-            },
-        )?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        self.selection = Selection::caret(DocPosition {
-            block: new_id,
-            offset: 0,
-        });
-        self.preferred_x = None;
-        Ok(b.dirty)
+        let tail = self.split_at_caret(&mut b, |props| props.section_start = true)?;
+        let index = current + 1;
+        b.apply(&mut self.doc, Operation::AddSection { index, section })?;
+        self.place_caret(tail);
+        self.commit(b)
     }
 
     /// Rebuilds the table of contents from the headings without recording an undo step.
@@ -917,56 +796,29 @@ impl Editor {
     }
 
     /// Inserts a table of contents at the caret: a "Contents" title followed by one entry per
-    /// chapter heading. Existing entries are left alone; a second TOC is not inserted.
+    /// chapter heading. Existing entries are left alone. A second TOC is not inserted.
     pub fn insert_table_of_contents(&mut self) -> Result<ChangeSet, EditorError> {
-        if self
-            .doc
-            .paragraphs()
-            .any(|paragraph| paragraph.props.toc_target.is_some())
-        {
+        if self.doc.has_toc() {
             return Ok(ChangeSet::default());
         }
-        let index = self
-            .doc
-            .index_of(self.selection.head.block)
-            .unwrap_or(self.doc.body().len());
+        let index = self.caret_block_index().unwrap_or(self.doc.body().len());
         let mut b = EditBuilder::default();
-        let title = self.doc.alloc_id();
-        b.apply(
-            &mut self.doc,
-            Operation::InsertBlock {
-                index,
-                block: Block::Paragraph(Paragraph::new(title, "Contents").with_props(ParaProps {
-                    style: StyleId::TITLE,
-                    ..ParaProps::default()
-                })),
-            },
-        )?;
-        // A zero-target entry marks the TOC start; sync_toc replaces it with the chapter
+        let title = ParaProps {
+            style: StyleId::TITLE,
+            ..ParaProps::default()
+        };
+        let title = self.insert_paragraph(&mut b, index, "Contents", title)?;
+        // A zero-target entry marks the TOC start; the commit replaces it with the chapter
         // entries and keeps them up to date afterwards.
-        let marker = self.doc.alloc_id();
-        b.apply(
-            &mut self.doc,
-            Operation::InsertBlock {
-                index: index + 1,
-                block: Block::Paragraph(Paragraph::new(marker, "").with_props(ParaProps {
-                    toc_target: Some(BlockId(0)),
-                    ..ParaProps::default()
-                })),
-            },
-        )?;
-        self.sync_toc(&mut b)?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        self.selection = Selection::caret(DocPosition {
-            block: title,
-            offset: 0,
-        });
-        self.preferred_x = None;
-        Ok(b.dirty)
+        let marker = ParaProps {
+            toc_target: Some(BlockId(0)),
+            ..ParaProps::default()
+        };
+        self.insert_paragraph(&mut b, index + 1, "", marker)?;
+        self.place_caret(DocPosition::new(title, 0));
+        self.commit(b)
     }
 
-    /// Attaches an empty footnote to the caret paragraph. One footnote per paragraph for now;
-    /// calling it again leaves the existing note alone.
     /// Attaches an empty footnote at the caret. Repeated calls add more notes to the same
     /// paragraph.
     pub fn insert_footnote(&mut self) -> Result<ChangeSet, EditorError> {
@@ -979,45 +831,26 @@ impl Editor {
     }
 
     fn insert_note(&mut self, kind: NoteKind) -> Result<ChangeSet, EditorError> {
-        let block = self.selection.head.block;
-        let offset = self.selection.head.offset;
+        let DocPosition { block, offset } = self.selection.head;
         let Some(paragraph) = self.doc.paragraph(block) else {
             return Ok(ChangeSet::default());
         };
         let mut notes = paragraph.notes().to_vec();
-        notes.push(Note::plain(
-            kind,
-            offset.min(paragraph.len()),
-            String::new(),
-        ));
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        let offset = offset.min(paragraph.len());
+        notes.push(Note::plain(kind, offset, String::new()));
+        self.apply_op(Operation::SetNotes { block, notes })
     }
 
     /// Replaces the caret paragraph's first footnote text.
     pub fn set_footnote_text(&mut self, text: String) -> Result<ChangeSet, EditorError> {
-        self.set_note_text(NoteKind::Footnote, text)
-    }
-
-    fn set_note_text(&mut self, kind: NoteKind, text: String) -> Result<ChangeSet, EditorError> {
-        let block = self.selection.head.block;
-        let Some(paragraph) = self.doc.paragraph(block) else {
-            return Ok(ChangeSet::default());
-        };
-        let mut notes = paragraph.notes().to_vec();
-        let Some(note) = notes.iter_mut().find(|note| note.kind == kind) else {
-            return Ok(ChangeSet::default());
-        };
-        if note.text == text {
-            return Ok(ChangeSet::default());
+        let first = self
+            .notes()
+            .iter()
+            .position(|note| note.kind == NoteKind::Footnote);
+        match first {
+            Some(index) => self.set_note_at(self.selection.head.block, index, text),
+            None => Ok(ChangeSet::default()),
         }
-        note.set_text(text);
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
     }
 
     /// The caret paragraph's first footnote text.
@@ -1052,26 +885,17 @@ impl Editor {
             return Ok(ChangeSet::default());
         }
         note.set_text(text);
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.apply_op(Operation::SetNotes { block, notes })
     }
 
-    /// The 1-based number of a note; footnote and endnote numbers are separate.
+    /// The 1-based number of a note. Footnote and endnote numbers are separate.
     pub fn note_number(&self, kind: NoteKind, block: BlockId, offset: usize) -> Option<u32> {
-        let mut number = 0u32;
-        for paragraph in self.doc.paragraphs() {
-            for note in paragraph.notes() {
-                if note.kind == kind {
-                    number += 1;
-                    if paragraph.id == block && note.offset == offset {
-                        return Some(number);
-                    }
-                }
-            }
-        }
-        None
+        self.doc
+            .paragraphs()
+            .flat_map(|p| p.notes().iter().map(move |note| (p.id, note)))
+            .filter(|(_, note)| note.kind == kind)
+            .position(|(id, note)| id == block && note.offset == offset)
+            .map(|index| index as u32 + 1)
     }
 
     /// The 1-based footnote number of paragraph `block`'s first footnote.
@@ -1088,42 +912,36 @@ impl Editor {
 
     /// Every bookmark in document order, with its paragraph and index in that paragraph.
     pub fn bookmarks(&self) -> Vec<(BlockId, usize, Bookmark)> {
-        let mut out = Vec::new();
-        for paragraph in self.doc.paragraphs() {
-            for (index, bookmark) in paragraph.bookmarks().iter().enumerate() {
-                out.push((paragraph.id, index, bookmark.clone()));
-            }
-        }
-        out
+        self.doc
+            .paragraphs()
+            .flat_map(|p| {
+                let bookmarks = p.bookmarks().iter().enumerate();
+                bookmarks.map(|(index, bookmark)| (p.id, index, bookmark.clone()))
+            })
+            .collect()
     }
 
     /// Where a bookmark points, if the name exists.
     pub fn bookmark_position(&self, name: &str) -> Option<DocPosition> {
-        self.doc.paragraphs().find_map(|paragraph| {
-            paragraph.bookmark(name).map(|bookmark| DocPosition {
-                block: paragraph.id,
-                offset: bookmark.offset,
-            })
+        self.doc.paragraphs().find_map(|p| {
+            let bookmark = p.bookmark(name)?;
+            Some(DocPosition::new(p.id, bookmark.offset))
         })
     }
 
     /// A fresh, unused name for a new bookmark: `Bookmark_1`, `Bookmark_2`, ...
     pub fn next_bookmark_name(&self) -> String {
         let mut number = 1u32;
-        loop {
-            let name = format!("Bookmark_{number}");
-            if !self.bookmark_taken(&name, None) {
-                return name;
-            }
+        while self.bookmark_taken(&format!("Bookmark_{number}"), None) {
             number += 1;
         }
+        format!("Bookmark_{number}")
     }
 
     /// Adds a bookmark at the caret and returns the name actually used (duplicates and
     /// invalid characters are repaired). Bookmark names are unique, case-insensitively.
     pub fn insert_bookmark(&mut self, name: &str) -> Result<(ChangeSet, String), EditorError> {
-        let block = self.selection.head.block;
-        let offset = self.selection.head.offset;
+        let DocPosition { block, offset } = self.selection.head;
         let Some(paragraph) = self.doc.paragraph(block) else {
             return Ok((ChangeSet::default(), name.to_owned()));
         };
@@ -1137,10 +955,8 @@ impl Editor {
             name: name.clone(),
             offset,
         });
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetBookmarks { block, bookmarks })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok((b.dirty, name))
+        let change = self.apply_op(Operation::SetBookmarks { block, bookmarks })?;
+        Ok((change, name))
     }
 
     /// Renames bookmark `index` in `block`. The new name is repaired like an inserted one.
@@ -1153,20 +969,16 @@ impl Editor {
         let Some(paragraph) = self.doc.paragraph(block) else {
             return Ok(ChangeSet::default());
         };
-        let Some(current) = paragraph.bookmarks().get(index) else {
+        let mut bookmarks = paragraph.bookmarks().to_vec();
+        let Some(bookmark) = bookmarks.get_mut(index) else {
             return Ok(ChangeSet::default());
         };
-        let old = current.name.clone();
         let name = self.unique_bookmark_name(name, Some((block, index)));
-        if name == old {
+        if name == bookmark.name {
             return Ok(ChangeSet::default());
         }
-        let mut bookmarks = paragraph.bookmarks().to_vec();
-        bookmarks[index].name = name;
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetBookmarks { block, bookmarks })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        bookmark.name = name;
+        self.apply_op(Operation::SetBookmarks { block, bookmarks })
     }
 
     /// Removes bookmark `index` in `block`.
@@ -1175,18 +987,11 @@ impl Editor {
         block: BlockId,
         index: usize,
     ) -> Result<ChangeSet, EditorError> {
-        let Some(paragraph) = self.doc.paragraph(block) else {
-            return Ok(ChangeSet::default());
-        };
-        if index >= paragraph.bookmarks().len() {
-            return Ok(ChangeSet::default());
+        let paragraph = self.doc.paragraph(block);
+        match paragraph.and_then(|p| without(p.bookmarks(), index)) {
+            Some(bookmarks) => self.apply_op(Operation::SetBookmarks { block, bookmarks }),
+            None => Ok(ChangeSet::default()),
         }
-        let mut bookmarks = paragraph.bookmarks().to_vec();
-        bookmarks.remove(index);
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetBookmarks { block, bookmarks })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
     }
 
     /// A unique name based on `desired`, skipping the bookmark at `skip` (itself).
@@ -1205,14 +1010,10 @@ impl Editor {
     }
 
     fn bookmark_taken(&self, name: &str, skip: Option<(BlockId, usize)>) -> bool {
-        self.doc.paragraphs().any(|paragraph| {
-            paragraph
-                .bookmarks()
-                .iter()
-                .enumerate()
-                .any(|(index, bookmark)| {
-                    bookmark.name.eq_ignore_ascii_case(name) && skip != Some((paragraph.id, index))
-                })
+        self.doc.paragraphs().any(|p| {
+            p.bookmarks().iter().enumerate().any(|(index, bookmark)| {
+                bookmark.name.eq_ignore_ascii_case(name) && skip != Some((p.id, index))
+            })
         })
     }
 
@@ -1222,42 +1023,25 @@ impl Editor {
     /// kept for the next text typed there instead (nothing changes yet). TOC entries are
     /// skipped: they are generated.
     pub fn format_selection(&mut self, patch: &CharFormat) -> Result<ChangeSet, EditorError> {
-        let Some((start, end)) = self.ordered_selection().filter(|(a, b)| a != b) else {
+        let Some((start, end)) = self.selected_range() else {
             let caret = self.clamp(self.selection.head);
-            let base = self
-                .pending
-                .take()
-                .filter(|(at, _)| *at == caret)
-                .map(|(_, f)| f)
-                .unwrap_or_default();
+            let base = self.take_pending().unwrap_or_default();
             self.pending = Some((caret, base.overlay(patch)));
             return Ok(ChangeSet::default());
         };
-        let (Some(si), Some(ei)) = (self.doc.index_of(start.block), self.doc.index_of(end.block))
-        else {
-            return Ok(ChangeSet::default());
-        };
+        let changes: Vec<Operation> = self
+            .pieces(start, end)
+            .filter(|(p, range)| p.props.toc_target.is_none() && !range.is_empty())
+            .filter_map(|(p, range)| {
+                let (block, runs) = (p.id, p.runs_with(range, patch));
+                (runs != p.runs()).then_some(Operation::SetRuns { block, runs })
+            })
+            .collect();
         let mut b = EditBuilder::default();
-        for index in si..=ei {
-            let Some(p) = self.doc.paragraph_at(index) else {
-                continue;
-            };
-            if p.props.toc_target.is_some() {
-                continue;
-            }
-            let from = if index == si { start.offset } else { 0 };
-            let to = if index == ei { end.offset } else { p.len() };
-            if from >= to {
-                continue;
-            }
-            let runs = p.runs_with(from..to, patch);
-            if runs != p.runs() {
-                let block = p.id;
-                b.apply(&mut self.doc, Operation::SetRuns { block, runs })?;
-            }
+        for op in changes {
+            b.apply(&mut self.doc, op)?;
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
     }
 
     /// Bold on unless the whole selection is already bold, then off.
@@ -1293,57 +1077,48 @@ impl Editor {
     }
 
     /// The selection's resolved character formatting (see [`CharSummary`]). O(selected runs
-    /// and paragraphs); a caret is O(1).
+    /// and paragraphs). A caret is O(1).
     pub fn char_summary(&self) -> CharSummary {
+        remembered(&self.char_cache, self.summary_key(), || {
+            self.work_out_char_summary()
+        })
+    }
+
+    fn summary_key(&self) -> SummaryKey {
+        (self.doc.revision(), self.selection, self.pending.clone())
+    }
+
+    fn work_out_char_summary(&self) -> CharSummary {
         let styles = &self.doc.styles;
         let resolved = |p: &Paragraph, f: &CharFormat| styles.resolve_char(p.props.style).apply(f);
-        let Some((start, end)) = self.ordered_selection().filter(|(a, b)| a != b) else {
-            let caret = self.clamp(self.selection.head);
-            let Some(p) = self.doc.paragraph(caret.block) else {
-                return CharSummary::default();
-            };
-            let mut f = p.format_for_typing_at(caret.offset);
-            if let Some((at, patch)) = &self.pending
-                && *at == caret
-            {
-                f = f.overlay(patch);
-            }
-            return CharSummary::of(&resolved(p, &f));
-        };
-        let (Some(si), Some(ei)) = (self.doc.index_of(start.block), self.doc.index_of(end.block))
-        else {
-            return CharSummary::default();
-        };
-        let mut summary: Option<CharSummary> = None;
-        for index in si..=ei {
-            let Some(p) = self.doc.paragraph_at(index) else {
-                continue;
-            };
-            let from = if index == si { start.offset } else { 0 };
-            let to = if index == ei { end.offset } else { p.len() };
-            if from >= to {
-                continue;
-            }
-            // Cut the range at run boundaries; each piece has one resolved format.
-            let mut cuts = vec![from, to];
-            for r in p.runs() {
-                for at in [r.range.start, r.range.end] {
-                    if from < at && at < to {
-                        cuts.push(at);
-                    }
+        let met = if let Some((start, end)) = self.selected_range() {
+            Met::new(
+                self.pieces(start, end)
+                    .filter(|(_, range)| !range.is_empty())
+                    .flat_map(|(p, range)| {
+                        // Cut the range at run boundaries; each piece has one resolved format.
+                        let ends = p.runs().iter().flat_map(|r| [r.range.start, r.range.end]);
+                        let mut starts = vec![range.start];
+                        starts.extend(ends.filter(|at| range.start < *at && *at < range.end));
+                        starts.sort_unstable();
+                        starts.dedup();
+                        starts
+                            .into_iter()
+                            .map(move |at| resolved(p, &p.format_of(at)))
+                    }),
+            )
+        } else {
+            self.caret_paragraph().and_then(|(caret, p)| {
+                let mut f = p.format_for_typing_at(caret.offset);
+                if let Some((at, patch)) = &self.pending
+                    && *at == caret
+                {
+                    f = f.overlay(patch);
                 }
-            }
-            cuts.sort_unstable();
-            cuts.dedup();
-            for w in cuts.windows(2) {
-                let r = resolved(p, &p.format_of(w[0]));
-                match summary.as_mut() {
-                    Some(sum) => sum.merge(&r),
-                    None => summary = Some(CharSummary::of(&r)),
-                }
-            }
-        }
-        summary.unwrap_or_default()
+                Met::new(std::iter::once(resolved(p, &f)))
+            })
+        };
+        met.as_ref().map(CharSummary::of).unwrap_or_default()
     }
 
     /// Superscript (or subscript) on unless the whole selection already is, then back to
@@ -1361,9 +1136,10 @@ impl Editor {
     /// Indices of the paragraphs the selection touches (the caret's paragraph for a caret).
     fn selected_paragraphs(&self) -> Option<(usize, usize)> {
         let (start, end) = self.ordered_selection()?;
-        let si = self.doc.index_of(start.block)?;
-        let ei = self.doc.index_of(end.block)?;
-        Some((si.min(ei), si.max(ei)))
+        Some((
+            self.doc.index_of(start.block)?,
+            self.doc.index_of(end.block)?,
+        ))
     }
 
     /// Rewrites the properties of every selected paragraph with `f` (given its resolved
@@ -1380,16 +1156,14 @@ impl Editor {
             let Some(p) = self.doc.paragraph_at(index) else {
                 continue;
             };
-            let resolved = self.doc.styles.resolve_props(&p.props);
-            let props = f(&resolved, p.props);
+            let props = f(&self.doc.styles.resolve_props(&p.props), p.props);
             if props != p.props {
                 b.toc |= props.outline_level != p.props.outline_level;
                 let block = p.id;
                 b.apply(&mut self.doc, Operation::SetParaProps { block, props })?;
             }
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
     }
 
     /// Lays `patch` over the selected paragraphs' direct formatting as one undoable step.
@@ -1404,25 +1178,16 @@ impl Editor {
     /// Moves the left indent of each selected paragraph by one [`INDENT_STEP_PT`] step
     /// (`direction` +1 or -1), never past the margin.
     pub fn indent(&mut self, direction: i8) -> Result<ChangeSet, EditorError> {
-        let delta = f32::from(direction.signum()) * INDENT_STEP_PT;
-        self.edit_paragraphs(|r, props| {
-            if let Some(item) = props.list {
+        let step = direction.signum();
+        self.edit_paragraphs(|r, mut props| {
+            if let Some(item) = &mut props.list {
                 // In a list, indenting changes the item's level (Pages, Word).
-                let level = (i16::from(item.level) + i16::from(direction.signum()))
-                    .clamp(0, i16::from(MAX_LIST_LEVEL)) as u8;
-                return ParaProps {
-                    list: Some(ListItem { level, ..item }),
-                    ..props
-                };
+                item.level = item.level.saturating_add_signed(step).min(MAX_LIST_LEVEL);
+            } else {
+                let left = r.indent_left_pt + f32::from(step) * INDENT_STEP_PT;
+                props.format.indent_left_pt = Some(left.max(0.0));
             }
-            let left = (r.indent_left_pt + delta).max(0.0);
-            ParaProps {
-                format: ParaFormat {
-                    indent_left_pt: Some(left),
-                    ..props.format
-                },
-                ..props
-            }
+            props
         })
     }
 
@@ -1435,50 +1200,40 @@ impl Editor {
     }
 
     /// Applies paragraph style `style` to the selected paragraphs: their direct paragraph
-    /// formatting is cleared (as in Pages; character formatting stays), and their heading
+    /// formatting is cleared (as in Pages, character formatting stays), and their heading
     /// level follows the style, so the table of contents picks up new headings.
     pub fn set_paragraph_style(&mut self, style: StyleId) -> Result<ChangeSet, EditorError> {
         if self.doc.styles.get(style).is_none() {
             return Err(EditorError::Model(ModelError::StyleNotFound(style)));
         }
         let level = self.doc.styles.outline_level(style);
-        self.edit_paragraphs(|_, props| {
-            if props.toc_target.is_some() {
-                return props;
+        self.edit_paragraphs(|_, mut props| {
+            if props.toc_target.is_none() {
+                props.style = style;
+                props.format = ParaFormat::default();
+                props.outline_level = level;
             }
-            ParaProps {
-                style,
-                format: ParaFormat::default(),
-                outline_level: level,
-                ..props
-            }
+            props
         })
     }
 
     /// The part of paragraph `index` that "Update style to match" reads character formatting
     /// from: the selected text within it, or the whole paragraph for a caret.
-    fn style_source_range(&self, index: usize) -> std::ops::Range<usize> {
-        let Some(p) = self.doc.paragraph_at(index) else {
-            return 0..0;
-        };
-        match self.ordered_selection().filter(|(a, b)| a != b) {
-            Some((start, end)) => {
-                let from = if start.block == p.id { start.offset } else { 0 };
-                let to = if end.block == p.id {
-                    end.offset
-                } else {
-                    p.len()
-                };
-                from..to.max(from)
+    fn style_source_range(&self, index: usize) -> Range<usize> {
+        match (self.doc.paragraph_at(index), self.selected_range()) {
+            (Some(p), Some((start, end))) => {
+                let part = part_between(p, start, end);
+                part.start..part.end.max(part.start)
             }
-            None => 0..p.len(),
+            (Some(p), None) => 0..p.len(),
+            (None, _) => 0..0,
         }
     }
 
     /// "Update style to match": folds the first selected paragraph's own formatting into
     /// its paragraph style, then clears it from that paragraph, as one undoable step. The
     /// character formatting that moves into the style is what the selected text shares (a
-    /// size, say, set on only part of the paragraph); with a caret it is what the whole
+    /// size, say, set on only part of the paragraph). With a caret it is what the whole
     /// paragraph shares. Other paragraphs of the style change with it, keeping their own
     /// overrides.
     pub fn update_style_from_selection(&mut self) -> Result<ChangeSet, EditorError> {
@@ -1489,43 +1244,28 @@ impl Editor {
         let Some(p) = self.doc.paragraph_at(si) else {
             return Ok(ChangeSet::default());
         };
-        let Some(old) = self.doc.styles.get(p.props.style).cloned() else {
+        let Some(mut style) = self.doc.styles.get(p.props.style).cloned() else {
             return Ok(ChangeSet::default());
         };
         let common = p.common_format(range.clone());
-        if p.props.format.is_empty() && common.is_empty() {
+        let (block, id, mut props) = (p.id, p.props.style, p.props);
+        if props.format.is_empty() && common.is_empty() {
             return Ok(ChangeSet::default());
         }
-        let (block, id, props) = (p.id, p.props.style, p.props);
-        let runs = (!common.is_empty()).then(|| p.runs_without(range, &common));
-        let mut style = old.clone();
-        style.para = old.para.overlay(&props.format);
         let mut b = EditBuilder::default();
-        if let Some(runs) = runs {
-            style.char = old.char.overlay(&common);
+        if !common.is_empty() {
+            let runs = p.runs_without(range, &common);
+            style.char = style.char.overlay(&common);
             b.apply(&mut self.doc, Operation::SetRuns { block, runs })?;
         }
-        b.apply(
-            &mut self.doc,
-            Operation::SetStyle {
-                id,
-                style: Box::new(style),
-            },
-        )?;
+        style.para = style.para.overlay(&props.format);
+        let style = Box::new(style);
+        b.apply(&mut self.doc, Operation::SetStyle { id, style })?;
         if !props.format.is_empty() {
-            b.apply(
-                &mut self.doc,
-                Operation::SetParaProps {
-                    block,
-                    props: ParaProps {
-                        format: ParaFormat::default(),
-                        ..props
-                    },
-                },
-            )?;
+            props.format = ParaFormat::default();
+            b.apply(&mut self.doc, Operation::SetParaProps { block, props })?;
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
     }
 
     /// Turns hyphenation on or off for the whole document (one undoable step). Paragraphs
@@ -1536,10 +1276,7 @@ impl Editor {
             return Ok(ChangeSet::default());
         }
         para.hyphenate = on;
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetParaDefaults { para })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.apply_op(Operation::SetParaDefaults { para })
     }
 
     /// The document's page setup. Every section shares it until per-section geometry arrives.
@@ -1547,9 +1284,6 @@ impl Editor {
         self.doc.page_setup()
     }
 
-    /// Sets paper, orientation and margins for the whole document as one undoable step. The
-    /// app draws every page from section 0's setup, so applying it to every section keeps the
-    /// document consistent (and round-trippable once the format crates land).
     /// Remembers `word` as an accepted spelling for this document, as one undoable step.
     pub fn ignore_word(&mut self, word: &str) -> Result<ChangeSet, EditorError> {
         let lower = word.trim().to_lowercase();
@@ -1558,10 +1292,7 @@ impl Editor {
         }
         let mut words = self.doc.ignored_words().clone();
         words.insert(lower);
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetIgnoredWords { words })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.apply_op(Operation::SetIgnoredWords { words })
     }
 
     /// Replaces the whole-document page numbering as one undo step.
@@ -1582,88 +1313,69 @@ impl Editor {
         )?;
         // The format exporters carry page numbers on sections; mirror the document-wide
         // setting into every section in the same undo step, so a save keeps it.
-        for (index, section) in self.doc.sections.clone().iter().enumerate() {
-            let mut updated = section.clone();
-            updated.page_numbers = numbering.show.then_some(numbering.position);
-            updated.hide_first_page = numbering.hide_first_page;
-            updated.first_page_number = Some(numbering.start_at);
-            if updated != *section {
-                b.apply(
-                    &mut self.doc,
-                    Operation::SetSection {
-                        index,
-                        section: updated,
-                    },
-                )?;
+        for index in 0..self.doc.sections.len() {
+            let mut section = self.section_at(index);
+            section.page_numbers = numbering.show.then_some(numbering.position);
+            section.hide_first_page = numbering.hide_first_page;
+            section.first_page_number = Some(numbering.start_at);
+            if section != self.doc.sections[index] {
+                b.apply(&mut self.doc, Operation::SetSection { index, section })?;
             }
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
     }
 
-    pub fn set_page_setup(&mut self, setup: PageSetup) -> Result<ChangeSet, EditorError> {
-        if self.doc.sections.iter().all(|s| s.page == setup) {
+    /// Applies `change` to every section as one undoable step. Nothing happens when they are
+    /// all `done` already.
+    fn edit_all_sections(
+        &mut self,
+        done: impl Fn(&Section) -> bool,
+        change: impl Fn(&mut Section),
+    ) -> Result<ChangeSet, EditorError> {
+        if self.doc.sections.iter().all(done) {
             return Ok(ChangeSet::default());
         }
-        let sections: Vec<Section> = self
-            .doc
-            .sections
-            .iter()
-            .cloned()
-            .map(|mut section| {
-                section.page = setup;
-                section
-            })
-            .collect();
         let mut b = EditBuilder::default();
-        for (index, section) in sections.into_iter().enumerate() {
+        for index in 0..self.doc.sections.len() {
+            let mut section = self.section_at(index);
+            change(&mut section);
             b.apply(&mut self.doc, Operation::SetSection { index, section })?;
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
+    }
+
+    /// Sets paper, orientation and margins for the whole document as one undoable step. The
+    /// app draws every page from section 0's setup, so applying it to every section keeps the
+    /// document consistent (and round-trippable once the format crates land).
+    pub fn set_page_setup(&mut self, setup: PageSetup) -> Result<ChangeSet, EditorError> {
+        self.edit_all_sections(|s| s.page == setup, |s| s.page = setup)
+    }
+
+    /// Index of the section the caret is in, if there is one.
+    fn section_at_caret(&self) -> Option<usize> {
+        let index = self.doc.index_of(self.caret().block)?;
+        Some(self.doc.section_of(index)).filter(|section| *section < self.doc.sections.len())
     }
 
     /// The page setup of the section the caret is in.
     pub fn page_setup_at_caret(&self) -> PageSetup {
-        let Some(index) = self.doc.index_of(self.caret().block) else {
-            return self.doc.page_setup();
-        };
-        let section = self.doc.section_of(index);
-        self.doc
-            .sections
-            .get(section)
-            .map_or_else(|| self.doc.page_setup(), |section| section.page)
+        self.section_at_caret()
+            .map_or_else(|| self.doc.page_setup(), |i| self.doc.sections[i].page)
     }
 
-    /// Applies a page setup to the caret's section only; other sections keep their own.
+    /// Applies a page setup to the caret's section only. Other sections keep their own.
     pub fn set_page_setup_at_caret(&mut self, setup: PageSetup) -> Result<ChangeSet, EditorError> {
-        let Some(index) = self.doc.index_of(self.caret().block) else {
-            return Ok(ChangeSet::default());
-        };
-        let section_index = self.doc.section_of(index);
-        let Some(section) = self.doc.sections.get(section_index).cloned() else {
-            return Ok(ChangeSet::default());
-        };
-        if section.page == setup {
-            return Ok(ChangeSet::default());
+        match self.section_at_caret() {
+            Some(index) => {
+                self.edit_section_with(index, EditKind::Other, |section| section.page = setup)
+            }
+            None => Ok(ChangeSet::default()),
         }
-        let mut updated = section;
-        updated.page = setup;
-        let mut b = EditBuilder::default();
-        b.apply(
-            &mut self.doc,
-            Operation::SetSection {
-                index: section_index,
-                section: updated,
-            },
-        )?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
     }
 
-    /// The document's watermark (the first section's; the app sets them all together).
+    /// The document's watermark (the first section's, the app sets them all together).
     pub fn watermark(&self) -> Option<&libertum_model::Watermark> {
-        self.doc.sections.first().and_then(|s| s.watermark.as_ref())
+        self.doc.sections.first()?.watermark.as_ref()
     }
 
     /// Sets (or, with `None`, removes) the watermark on every section, as one undoable step.
@@ -1671,41 +1383,20 @@ impl Editor {
         &mut self,
         watermark: Option<libertum_model::Watermark>,
     ) -> Result<ChangeSet, EditorError> {
-        if self.doc.sections.iter().all(|s| s.watermark == watermark) {
-            return Ok(ChangeSet::default());
-        }
-        let sections: Vec<Section> = self
-            .doc
-            .sections
-            .iter()
-            .cloned()
-            .map(|mut section| {
-                section.watermark = watermark.clone();
-                section
-            })
-            .collect();
-        let mut b = EditBuilder::default();
-        for (index, section) in sections.into_iter().enumerate() {
-            b.apply(&mut self.doc, Operation::SetSection { index, section })?;
-        }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.edit_all_sections(
+            |s| s.watermark == watermark,
+            |s| s.watermark = watermark.clone(),
+        )
     }
 
-    /// The document's language tag (the first section's; the app sets them all together).
+    /// The document's language tag (the first section's, the app sets them all together).
     pub fn language(&self) -> Option<&str> {
-        self.doc
-            .sections
-            .first()
-            .and_then(|s| s.language.as_deref())
+        self.doc.sections.first()?.language.as_deref()
     }
 
     /// The document's second language tag, if it has one.
     pub fn language2(&self) -> Option<&str> {
-        self.doc
-            .sections
-            .first()
-            .and_then(|s| s.language2.as_deref())
+        self.doc.sections.first()?.language2.as_deref()
     }
 
     /// Sets (or, with `None`, clears) the language on every section, as one undoable step.
@@ -1727,37 +1418,20 @@ impl Editor {
         let second = second
             .and_then(libertum_model::language_tag)
             .filter(|s| tag.as_ref() != Some(s));
-        if self
-            .doc
-            .sections
-            .iter()
-            .all(|s| s.language == tag && s.language2 == second)
-        {
-            return Ok(ChangeSet::default());
-        }
-        let sections: Vec<Section> = self
-            .doc
-            .sections
-            .iter()
-            .cloned()
-            .map(|mut section| {
-                section.language = tag.clone();
-                section.language2 = second.clone();
-                section
-            })
-            .collect();
-        let mut b = EditBuilder::default();
-        for (index, section) in sections.into_iter().enumerate() {
-            b.apply(&mut self.doc, Operation::SetSection { index, section })?;
-        }
+        let mut change = self.edit_all_sections(
+            |s| s.language == tag && s.language2 == second,
+            |s| {
+                s.language = tag.clone();
+                s.language2 = second.clone();
+            },
+        )?;
         // The language picks the regional font for Chinese, Japanese and Korean text, so
-        // every paragraph is laid out again.
-        b.dirty.all_styles = true;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        // every paragraph is laid out again when it changes.
+        change.all_styles |= change.sections;
+        Ok(change)
     }
 
-    /// Whether the document's text runs vertically (the first section's; the app sets them
+    /// Whether the document's text runs vertically (the first section's, the app sets them
     /// all together).
     pub fn vertical_text(&self) -> bool {
         self.doc.sections.first().is_some_and(|s| s.vertical)
@@ -1766,56 +1440,21 @@ impl Editor {
     /// Turns vertical text on or off for every section, as one undoable step. The page is
     /// laid out again, since the text flows along the page's other axis.
     pub fn set_vertical_text(&mut self, on: bool) -> Result<ChangeSet, EditorError> {
-        if self.doc.sections.iter().all(|s| s.vertical == on) {
-            return Ok(ChangeSet::default());
-        }
-        let sections: Vec<Section> = self
-            .doc
-            .sections
-            .iter()
-            .cloned()
-            .map(|mut section| {
-                section.vertical = on;
-                section
-            })
-            .collect();
-        let mut b = EditBuilder::default();
-        for (index, section) in sections.into_iter().enumerate() {
-            b.apply(&mut self.doc, Operation::SetSection { index, section })?;
-        }
-        b.dirty.all_styles = true;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        let mut change = self.edit_all_sections(|s| s.vertical == on, |s| s.vertical = on)?;
+        change.all_styles |= change.sections;
+        Ok(change)
     }
 
-    /// The document's page colour (the first section's; the app sets them all together).
+    /// The document's page colour (the first section's, the app sets them all together).
     pub fn page_colour(&self) -> Option<[u8; 4]> {
-        self.doc.sections.first().and_then(|s| s.page_colour)
+        self.doc.sections.first()?.page_colour
     }
 
     /// Sets (or, with `None`, removes) the page colour on every section, as one undoable
     /// step. The colour is stored opaque: a page has nothing behind it to show through.
     pub fn set_page_colour(&mut self, colour: Option<[u8; 4]>) -> Result<ChangeSet, EditorError> {
         let colour = colour.map(|[r, g, b, _]| [r, g, b, 255]);
-        if self.doc.sections.iter().all(|s| s.page_colour == colour) {
-            return Ok(ChangeSet::default());
-        }
-        let sections: Vec<Section> = self
-            .doc
-            .sections
-            .iter()
-            .cloned()
-            .map(|mut section| {
-                section.page_colour = colour;
-                section
-            })
-            .collect();
-        let mut b = EditBuilder::default();
-        for (index, section) in sections.into_iter().enumerate() {
-            b.apply(&mut self.doc, Operation::SetSection { index, section })?;
-        }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.edit_all_sections(|s| s.page_colour == colour, |s| s.page_colour = colour)
     }
 
     /// Turns the document's default ligature use on (standard ligatures) or off, one undoable
@@ -1829,57 +1468,43 @@ impl Editor {
             return Ok(ChangeSet::default());
         }
         char.ligatures = ligatures;
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetCharDefaults { char })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.apply_op(Operation::SetCharDefaults { char })
     }
 
     /// Makes the selected paragraphs items of a `style` list, or (`None`) removes them from
     /// their lists, as one undoable step. They join the list of the paragraph before the
     /// selection when it has the same style (so a list continues), and otherwise start a new
-    /// one. Items keep their levels; TOC entries are skipped.
+    /// one. Items keep their levels. TOC entries are skipped.
     pub fn set_list(&mut self, style: Option<ListStyle>) -> Result<ChangeSet, EditorError> {
         let Some((si, _)) = self.selected_paragraphs() else {
             return Ok(ChangeSet::default());
         };
-        let group = style.map(|style| {
-            let before = si
-                .checked_sub(1)
-                .and_then(|i| self.doc.paragraph_at(i))
-                .and_then(|p| p.props.list)
-                .filter(|l| l.style == style);
-            let current = self
-                .doc
-                .paragraph_at(si)
-                .and_then(|p| p.props.list)
-                .filter(|l| l.style == style);
-            before
-                .or(current)
-                .map_or_else(|| self.doc.alloc_id().0, |l| l.group)
-        });
-        self.edit_paragraphs(|_, props| {
-            if props.toc_target.is_some() {
-                return props;
-            }
-            let list = match (style, group) {
-                (Some(style), Some(group)) => Some(ListItem {
-                    style,
-                    level: props.list.map_or(0, |l| l.level),
-                    group,
-                }),
-                _ => None,
+        let list = style.map(|style| {
+            let group_at = |index: usize| {
+                let item = self.doc.paragraph_at(index)?.props.list?;
+                (item.style == style).then_some(item.group)
             };
-            ParaProps { list, ..props }
+            let before = si.checked_sub(1).and_then(group_at);
+            let group = before.or_else(|| group_at(si));
+            ListItem {
+                style,
+                level: 0,
+                group: group.unwrap_or_else(|| self.doc.alloc_id().0),
+            }
+        });
+        self.edit_paragraphs(|_, mut props| {
+            if props.toc_target.is_none() {
+                let level = props.list.map_or(0, |l| l.level);
+                props.list = list.map(|item| ListItem { level, ..item });
+            }
+            props
         })
     }
 
     /// True when the caret is in an empty list item.
     fn caret_in_empty_list_item(&self) -> bool {
-        let caret = self.clamp(self.selection.head);
-        self.doc
-            .paragraph(caret.block)
-            .is_some_and(|p| p.is_empty() && p.props.list.is_some())
+        self.caret_paragraph()
+            .is_some_and(|(_, p)| p.is_empty() && p.props.list.is_some())
     }
 
     /// True when Tab should change the list level: the caret is at the start of a list item,
@@ -1893,42 +1518,42 @@ impl Editor {
                 .paragraph_at(i)
                 .is_some_and(|p| p.props.list.is_some())
         };
-        if self.has_selection() {
-            return (si..=ei).any(in_list);
-        }
-        self.clamp(self.selection.head).offset == 0 && in_list(si)
+        let applies = self.has_selection() || self.clamp(self.selection.head).offset == 0;
+        applies && (si..=ei).any(in_list)
     }
 
     /// The selected paragraphs' resolved formatting (see [`ParaSummary`]). O(selected
     /// paragraphs).
     pub fn para_summary(&self) -> ParaSummary {
+        remembered(&self.para_cache, self.summary_key(), || {
+            self.work_out_para_summary()
+        })
+    }
+
+    fn work_out_para_summary(&self) -> ParaSummary {
         let Some((si, ei)) = self.selected_paragraphs() else {
             return ParaSummary::default();
         };
-        let styles = &self.doc.styles;
-        let mut summary: Option<ParaSummary> = None;
-        for index in si..=ei {
-            let Some(p) = self.doc.paragraph_at(index) else {
-                continue;
-            };
-            let r = styles.resolve_props(&p.props);
-            match summary.as_mut() {
-                Some(sum) => sum.merge(&p.props, &r),
-                None => {
-                    let mut sum = ParaSummary::of(&p.props, &r);
-                    let range = self.style_source_range(index);
-                    sum.differs_from_style =
-                        !p.props.format.is_empty() || !p.common_format(range).is_empty();
-                    summary = Some(sum);
-                }
-            }
-        }
-        summary.unwrap_or_default()
+        let selected = (si..=ei).filter_map(|index| self.doc.paragraph_at(index));
+        // Only what the summary shows: a list's group or a contents entry's target differs in
+        // almost every paragraph, and `Met` compares each new format with all those before it.
+        let shown = |p: &Paragraph| ParaProps {
+            style: p.props.style,
+            page_break_before: p.props.page_break_before,
+            list: p.props.list.map(|item| ListItem { group: 0, ..item }),
+            ..ParaProps::default()
+        };
+        let met = Met::new(selected.map(|p| (shown(p), self.doc.styles.resolve_props(&p.props))));
+        let differs_from_style = self.doc.paragraph_at(si).is_some_and(|p| {
+            !p.props.format.is_empty() || !p.common_format(self.style_source_range(si)).is_empty()
+        });
+        met.map(|met| ParaSummary::of(&met, differs_from_style))
+            .unwrap_or_default()
     }
 
     /// Properties for the paragraph Return starts at `at`: at the end of a paragraph whose
     /// style names a next style (a heading followed by body text), that style with no direct
-    /// formatting; otherwise [`ParaProps::for_split_tail`].
+    /// formatting. Otherwise [`ParaProps::for_split_tail`].
     fn split_tail_props(&self, at: DocPosition) -> Option<ParaProps> {
         let p = self.doc.paragraph(at.block)?;
         let mut tail = p.props.for_split_tail(at.offset, p.len());
@@ -1963,13 +1588,7 @@ impl Editor {
         index: usize,
         section: Section,
     ) -> Result<ChangeSet, EditorError> {
-        if self.doc.sections.get(index) == Some(&section) {
-            return Ok(ChangeSet::default());
-        }
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetSection { index, section })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.edit_section_with(index, EditKind::Other, |current| *current = section)
     }
 
     /// Number of text columns in section `index`, clamped to 1..=12, as one undoable step.
@@ -2008,8 +1627,7 @@ impl Editor {
         }
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::SetSection { index, section })?;
-        self.commit(&mut b, kind, Instant::now())?;
-        Ok(b.dirty)
+        self.commit_at(b, kind, Instant::now())
     }
 
     /// Sets the text of section `index`'s header or footer variant, as one undoable step.
@@ -2023,9 +1641,7 @@ impl Editor {
     ) -> Result<ChangeSet, EditorError> {
         self.edit_section_with(index, EditKind::Typing, |section| {
             let set = section.header_footer_mut(kind);
-            if set.default.is_none() {
-                set.default = Some(HeaderFooter::new(""));
-            }
+            show_header_footer(set, true);
             set.get_mut(variant)
                 .get_or_insert_with(|| HeaderFooter::new(""))
                 .text = text;
@@ -2041,14 +1657,7 @@ impl Editor {
         on: bool,
     ) -> Result<ChangeSet, EditorError> {
         self.edit_section_with(index, EditKind::Other, |section| {
-            let set = section.header_footer_mut(kind);
-            if on {
-                if set.default.is_none() {
-                    set.default = Some(HeaderFooter::new(""));
-                }
-            } else {
-                set.default = None;
-            }
+            show_header_footer(section.header_footer_mut(kind), on);
         })
     }
 
@@ -2060,13 +1669,7 @@ impl Editor {
         on: bool,
     ) -> Result<ChangeSet, EditorError> {
         self.edit_section_with(index, EditKind::Other, |section| {
-            for kind in [HfKind::Header, HfKind::Footer] {
-                let set = section.header_footer_mut(kind);
-                set.different_first = on;
-                if on {
-                    set.first.get_or_insert_with(|| HeaderFooter::new(""));
-                }
-            }
+            use_variant(section, HfVariant::First, on);
         })
     }
 
@@ -2078,13 +1681,7 @@ impl Editor {
         on: bool,
     ) -> Result<ChangeSet, EditorError> {
         self.edit_section_with(index, EditKind::Other, |section| {
-            for kind in [HfKind::Header, HfKind::Footer] {
-                let set = section.header_footer_mut(kind);
-                set.different_even_odd = on;
-                if on {
-                    set.even.get_or_insert_with(|| HeaderFooter::new(""));
-                }
-            }
+            use_variant(section, HfVariant::Even, on);
         })
     }
 
@@ -2096,42 +1693,19 @@ impl Editor {
         pt: f32,
     ) -> Result<ChangeSet, EditorError> {
         let pt = pt.max(0.0);
-        if self
-            .doc
-            .sections
-            .iter()
-            .all(|s| (s.header_footer_distance(kind) - pt).abs() < 0.01)
-        {
-            return Ok(ChangeSet::default());
-        }
-        let sections: Vec<Section> = self
-            .doc
-            .sections
-            .iter()
-            .cloned()
-            .map(|mut section| {
-                section.set_header_footer_distance(kind, pt);
-                section
-            })
-            .collect();
-        let mut b = EditBuilder::default();
-        for (index, section) in sections.into_iter().enumerate() {
-            b.apply(&mut self.doc, Operation::SetSection { index, section })?;
-        }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.edit_all_sections(
+            |s| (s.header_footer_distance(kind) - pt).abs() < 0.01,
+            |s| s.set_header_footer_distance(kind, pt),
+        )
     }
 
     /// Typing, deleting or splitting inside a generated table-of-contents entry is refused.
     fn guard_caret(&self) -> Result<(), EditorError> {
         if self.has_selection() {
-            if let Some((start, end)) = self.ordered_selection()
-                && let (Some(si), Some(ei)) =
-                    (self.doc.index_of(start.block), self.doc.index_of(end.block))
-            {
-                return self.guard_range(si, ei);
-            }
-            return Ok(());
+            return match self.selected_paragraphs() {
+                Some((si, ei)) => self.guard_range(si, ei),
+                None => Ok(()),
+            };
         }
         if self.is_toc(self.clamp(self.selection.head).block) {
             return Err(EditorError::ReadOnly);
@@ -2176,7 +1750,7 @@ impl Editor {
     /// update would shift block indices under the undo history).
     ///
     /// The TOC is the first contiguous run of entry paragraphs. Only chapter headings
-    /// (outline level 1) are listed; an empty placeholder entry (target `BlockId(0)`) keeps
+    /// (outline level 1) are listed. An empty placeholder entry (target `BlockId(0)`) keeps
     /// the TOC's place when there are none. Page numbers are not stored: layout resolves
     /// them like a page-number field. Runs only when the edit was structural or touched a
     /// heading, so ordinary typing stays O(1).
@@ -2193,169 +1767,125 @@ impl Editor {
         if !relevant {
             return Ok(());
         }
-        let mut start = None;
-        let mut entries: Vec<(BlockId, BlockId, String, ParaProps)> = Vec::new();
-        for (i, block) in self.doc.body().iter().enumerate() {
-            let Some(p) = block.as_paragraph() else {
-                continue;
-            };
-            match p.props.toc_target {
-                Some(target) => {
-                    start.get_or_insert(i);
-                    entries.push((p.id, target, p.text().to_owned(), p.props));
-                }
-                None if start.is_some() => break,
-                None => {}
-            }
-        }
-        let (Some(start), Some(template)) = (start, entries.first().map(|e| e.3)) else {
+        let body = self.doc.body();
+        let is_entry = |p: &Paragraph| p.props.toc_target.is_some();
+        let first = |block: &Block| block.as_paragraph().is_some_and(is_entry);
+        let Some(start) = body.iter().position(first) else {
             return Ok(());
         };
-        // Every heading level the document styles produce (Heading 1 to 4 and imported
-        // deeper levels) is listed; the entry's own left indent shows its depth.
+        let entries: Vec<&Paragraph> = body
+            .iter()
+            .skip(start)
+            .filter_map(Block::as_paragraph)
+            .take_while(|p| is_entry(p))
+            .collect();
         // The "Contents" title sits just above the first entry and may use a heading style
         // for its look; it is the list's title, not an entry in it.
-        let title_block = start
-            .checked_sub(1)
-            .and_then(|index| self.doc.body().at(index))
-            .and_then(Block::as_paragraph)
-            .map(|p| p.id);
-        let indent_for = |level: u8| -> Option<f32> {
-            (level > 1).then_some(f32::from(level.saturating_sub(1)) * 18.0)
-        };
-        let mut desired: Vec<(BlockId, String, u8)> = self
-            .doc
-            .body()
+        let title_block = start.checked_sub(1).and_then(|index| body.id_at(index));
+        // Every heading level the document styles produce (Heading 1 to 4 and imported
+        // deeper levels) is listed; the entry's own left indent shows its depth.
+        let mut desired: Vec<(BlockId, &str, Option<f32>)> = body
             .iter()
             .filter_map(Block::as_paragraph)
-            .filter(|p| p.props.toc_target.is_none() && Some(p.id) != title_block)
+            .filter(|p| !is_entry(p) && Some(p.id) != title_block)
             .filter_map(|p| {
-                p.props
-                    .outline_level
-                    .filter(|level| (1..=9).contains(level))
-                    .map(|level| (p.id, p.text().to_owned(), level))
+                let level = p.props.outline_level.filter(|l| (1..=9).contains(l))?;
+                let indent = (level > 1).then(|| f32::from(level - 1) * 18.0);
+                Some((p.id, p.text(), indent))
             })
             .collect();
         if desired.is_empty() {
-            desired.push((BlockId(0), String::new(), 1));
-        }
-        let unchanged = entries.len() == desired.len()
-            && entries.iter().zip(&desired).all(|(e, d)| {
-                e.1 == d.0 && e.2 == d.1 && e.3.format.indent_left_pt == indent_for(d.2)
-            });
-        if unchanged {
-            return Ok(());
+            desired.push((BlockId(0), "", None));
         }
         if entries.len() == desired.len() {
-            for ((id, target, text, props), (want_target, want_text, level)) in
-                entries.iter().zip(&desired)
-            {
-                let indent = indent_for(*level);
-                if target != want_target || props.format.indent_left_pt != indent {
-                    b.apply(
-                        &mut self.doc,
-                        Operation::SetParaProps {
-                            block: *id,
-                            props: ParaProps {
-                                toc_target: Some(*want_target),
-                                format: ParaFormat {
-                                    indent_left_pt: indent,
-                                    ..props.format
-                                },
-                                ..*props
-                            },
-                        },
-                    )?;
+            let mut changes = Vec::new();
+            for (entry, (target, text, indent)) in entries.into_iter().zip(desired) {
+                let (block, mut props) = (entry.id, entry.props);
+                if props.toc_target != Some(target) || props.format.indent_left_pt != indent {
+                    props.toc_target = Some(target);
+                    props.format.indent_left_pt = indent;
+                    changes.push(Operation::SetParaProps { block, props });
                 }
-                if text != want_text {
-                    if !text.is_empty() {
-                        b.apply(
-                            &mut self.doc,
-                            Operation::DeleteRange {
-                                block: *id,
-                                range: 0..text.len(),
-                            },
-                        )?;
-                    }
-                    if !want_text.is_empty() {
-                        b.apply(
-                            &mut self.doc,
-                            Operation::InsertText {
-                                block: *id,
-                                offset: 0,
-                                text: want_text.clone(),
-                                format: None,
-                            },
-                        )?;
-                    }
+                if entry.text() != text && !entry.is_empty() {
+                    let range = 0..entry.len();
+                    changes.push(Operation::DeleteRange { block, range });
                 }
+                if entry.text() != text && !text.is_empty() {
+                    changes.push(Operation::InsertText {
+                        block,
+                        offset: 0,
+                        text: text.to_owned(),
+                        format: None,
+                    });
+                }
+            }
+            for op in changes {
+                b.apply(&mut self.doc, op)?;
             }
             return Ok(());
         }
-        for (id, ..) in entries.iter().rev() {
-            b.apply(&mut self.doc, Operation::RemoveBlock { block: *id })?;
-        }
-        for (k, (target, text, level)) in desired.into_iter().enumerate() {
-            let id = self.doc.alloc_id();
-            let mut props = template;
-            props.toc_target = Some(target);
-            props.outline_level = None;
-            props.format.indent_left_pt = indent_for(level);
-            let entry = Paragraph::new(id, text).with_props(props);
-            b.apply(
-                &mut self.doc,
-                Operation::InsertBlock {
-                    index: start + k,
-                    block: Block::Paragraph(entry),
-                },
-            )?;
-        }
-        Ok(())
+        let template = entries[0].props;
+        let new: Vec<(ParaProps, String)> = desired
+            .into_iter()
+            .map(|(target, text, indent)| {
+                let mut props = template;
+                props.toc_target = Some(target);
+                props.outline_level = None;
+                props.format.indent_left_pt = indent;
+                (props, text.to_owned())
+            })
+            .collect();
+        // Entries that stay as they are at the start and the end of the list are left alone, so
+        // one heading more or less does not replace a long list.
+        let same = |(entry, (props, text)): &(&&Paragraph, &(ParaProps, String))| {
+            entry.props == *props && entry.text() == text
+        };
+        let head = entries.iter().zip(&new).take_while(same).count();
+        let rest = entries.len().min(new.len()) - head;
+        let tail = entries.iter().rev().zip(new.iter().rev());
+        let tail = tail.take(rest).take_while(same).count();
+        let old: Vec<BlockId> = entries[head..entries.len() - tail]
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        // After the last entry kept: a table or a box may stand between the entries.
+        let kept = head.checked_sub(1).map(|last| entries[last].id);
+        let at = kept
+            .and_then(|id| body.index_of(id))
+            .map_or(start, |index| index + 1);
+        self.batched(|ed| {
+            for block in old.into_iter().rev() {
+                b.apply(&mut ed.doc, Operation::RemoveBlock { block })?;
+            }
+            for (index, (props, text)) in (at..).zip(&new[head..new.len() - tail]) {
+                ed.insert_paragraph(b, index, text, *props)?;
+            }
+            Ok(())
+        })
     }
 
     /// Replaces byte ranges of one paragraph's text, as one undoable step ("Revert to
-    /// posted" in compare mode). The ranges must not overlap; they are applied from the last
+    /// posted" in compare mode). The ranges must not overlap. They are applied from the last
     /// to the first, so every range is an offset into the paragraph as it is now. Inserted
     /// text takes the formatting of the character before it. The caret lands after the first
     /// replacement.
     pub fn replace_in_paragraph(
         &mut self,
         block: BlockId,
-        edits: &[(std::ops::Range<usize>, String)],
+        edits: &[(Range<usize>, String)],
     ) -> Result<ChangeSet, EditorError> {
-        let mut ordered: Vec<&(std::ops::Range<usize>, String)> = edits.iter().collect();
+        let mut ordered: Vec<&(Range<usize>, String)> = edits.iter().collect();
         ordered.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
         let mut b = EditBuilder::default();
         for (range, text) in &ordered {
-            if !range.is_empty() {
-                b.apply(
-                    &mut self.doc,
-                    Operation::DeleteRange {
-                        block,
-                        range: range.clone(),
-                    },
-                )?;
-            }
-            if !text.is_empty() {
-                b.apply(
-                    &mut self.doc,
-                    Operation::InsertText {
-                        block,
-                        offset: range.start,
-                        text: text.clone(),
-                        format: None,
-                    },
-                )?;
-            }
+            let at = DocPosition::new(block, range.start);
+            b.delete(&mut self.doc, block, range.clone())?;
+            b.insert(&mut self.doc, at, text, None)?;
         }
         if let Some((range, text)) = ordered.last() {
-            self.selection = Selection::caret(DocPosition {
-                block,
-                offset: range.start + text.len(),
-            });
+            self.selection = Selection::caret(DocPosition::new(block, range.start + text.len()));
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
     }
 
     /// Removes the top-level paragraphs `remove` and puts body paragraphs holding `texts` in
@@ -2370,24 +1900,16 @@ impl Editor {
         before: Option<BlockId>,
         texts: &[String],
     ) -> Result<ChangeSet, EditorError> {
-        let index = match remove.first() {
-            Some(first) => self
-                .doc
-                .index_of(*first)
-                .ok_or(ModelError::BlockNotFound(*first))?,
-            None => match (after, before) {
-                (Some(after), _) => {
-                    self.doc
-                        .index_of(after)
-                        .ok_or(ModelError::BlockNotFound(after))?
-                        + 1
-                }
-                (None, Some(before)) => self
-                    .doc
-                    .index_of(before)
-                    .ok_or(ModelError::BlockNotFound(before))?,
-                (None, None) => 0,
-            },
+        // A neighbour in a table stands for the whole table.
+        let index_of = |id: BlockId| {
+            let at = self.doc.location_of(id);
+            at.map(|at| at.block).ok_or(ModelError::BlockNotFound(id))
+        };
+        let index = match (remove.first(), after, before) {
+            (Some(first), _, _) => index_of(*first)?,
+            (None, Some(after), _) => index_of(after)? + 1,
+            (None, None, Some(before)) => index_of(before)?,
+            (None, None, None) => 0,
         };
         let mut b = EditBuilder::default();
         for id in remove.iter().rev() {
@@ -2398,148 +1920,91 @@ impl Editor {
             texts.push("");
         }
         let mut first_new = None;
-        for (k, text) in texts.into_iter().enumerate() {
-            let id = self.doc.alloc_id();
+        for (at, text) in (index..).zip(texts) {
+            let id = self.insert_paragraph(&mut b, at, text, ParaProps::default())?;
             first_new.get_or_insert(id);
-            b.apply(
-                &mut self.doc,
-                Operation::InsertBlock {
-                    index: index + k,
-                    block: Block::Paragraph(Paragraph::new(id, text)),
-                },
-            )?;
         }
         let caret_block = first_new.or_else(|| {
-            let len = self.doc.body().len();
-            (len > 0)
-                .then(|| self.doc.body().id_at(index.min(len - 1)))
-                .flatten()
+            let last = self.doc.body().len().checked_sub(1)?;
+            self.doc.body().id_at(index.min(last))
         });
         if let Some(block) = caret_block {
-            self.selection = Selection::caret(DocPosition { block, offset: 0 });
+            self.selection = Selection::caret(DocPosition::new(block, 0));
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
     }
 
     /// Inserts another document's body after the caret's top-level block, as one undoable
-    /// step (Import Chapter). Every block gets a fresh id; paragraph styles are matched by
-    /// name (a name this document lacks becomes Body); list groups move past the ones in use;
+    /// step (Import Chapter). Every block gets a fresh id. Paragraph styles are matched by
+    /// name (a name this document lacks becomes Body). List groups move past the ones in use,
     /// generated contents entries and bookmarks whose names are taken are left out. Returns
-    /// the change; the caret moves to the start of the first inserted paragraph.
+    /// the change. The caret moves to the start of the first inserted paragraph.
     pub fn insert_document(&mut self, source: &Document) -> Result<ChangeSet, EditorError> {
-        let caret = self.clamp(self.selection.head);
         let at = self
-            .doc
-            .location_of(caret.block)
-            .map_or(self.doc.body().len(), |location| location.block + 1);
-        // Each source style's place in this document's sheet, matched by name.
-        let names: Vec<String> = (0..)
-            .map_while(|i| self.doc.styles.get(StyleId(i)))
-            .map(|style| style.name.to_ascii_lowercase())
-            .collect();
-        let style_map: Vec<StyleId> = (0..)
-            .map_while(|i| source.styles.get(StyleId(i)))
-            .map(|style| {
-                names
-                    .iter()
-                    .position(|name| *name == style.name.to_ascii_lowercase())
-                    .map_or(StyleId::BODY, |i| StyleId(i as u32))
-            })
-            .collect();
-        let style_for = move |id: StyleId| {
-            style_map
-                .get(id.0 as usize)
-                .copied()
-                .unwrap_or(StyleId::BODY)
-        };
-        let list_shift = self.doc.max_list_group() + 1;
-        let mut taken: std::collections::HashSet<String> = self
-            .doc
-            .paragraphs()
-            .flat_map(|p| p.bookmarks().iter().map(|b| b.name.to_ascii_lowercase()))
-            .collect();
-        let mut blocks: Vec<Block> = Vec::new();
-        for block in source.body().iter() {
-            match block {
-                Block::Paragraph(p) if p.props.toc_target.is_some() => {}
-                Block::Paragraph(p) => blocks.push(Block::Paragraph(p.clone())),
-                Block::Table(t) => blocks.push(Block::Table(t.clone())),
-            }
-        }
-        let fix =
-            |p: &mut Paragraph, id: BlockId, taken: &mut std::collections::HashSet<String>| {
-                p.id = id;
-                let mut props = p.props;
-                props.style = style_for(props.style);
-                if let Some(list) = &mut props.list {
-                    list.group = list.group.saturating_add(list_shift);
-                }
-                p.props = props;
-                let kept: Vec<Bookmark> = p
-                    .bookmarks()
-                    .iter()
-                    .filter(|b| taken.insert(b.name.to_ascii_lowercase()))
-                    .cloned()
-                    .collect();
-                if kept.len() != p.bookmarks().len() {
-                    p.set_bookmarks(kept);
-                }
-            };
+            .caret_block_index()
+            .map_or(self.doc.body().len(), |index| index + 1);
+        let mut adopter = Adopter::new(&self.doc, &style_names(source));
+        let is_entry = |p: &Paragraph| p.props.toc_target.is_some();
+        let blocks = source
+            .body()
+            .iter()
+            .filter(|block| !block.as_paragraph().is_some_and(is_entry));
         let mut b = EditBuilder::default();
         let mut first_paragraph = None;
-        for (k, mut block) in blocks.into_iter().enumerate() {
-            match &mut block {
-                Block::Paragraph(p) => {
-                    let id = self.doc.alloc_id();
-                    fix(p, id, &mut taken);
-                    first_paragraph.get_or_insert(id);
-                    b.apply(
-                        &mut self.doc,
-                        Operation::InsertBlock {
-                            index: at + k,
-                            block,
-                        },
-                    )?;
+        for (index, block) in (at..).zip(blocks) {
+            match block.clone() {
+                Block::Paragraph(mut p) => {
+                    p.id = self.doc.alloc_id();
+                    adopter.adopt(&mut p);
+                    first_paragraph.get_or_insert(p.id);
+                    let block = Block::Paragraph(p);
+                    b.apply(&mut self.doc, Operation::InsertBlock { index, block })?;
                 }
-                Block::Table(table) => {
-                    let mut table = table.clone();
+                Block::Table(mut table) => {
                     table.id = self.doc.alloc_id();
-                    for row in &mut table.rows {
-                        for cell in &mut row.cells {
-                            for p in &mut cell.paragraphs {
-                                let id = self.doc.alloc_id();
-                                fix(p, id, &mut taken);
-                            }
-                        }
+                    for p in cell_paragraphs_mut(&mut table) {
+                        p.id = self.doc.alloc_id();
+                        adopter.adopt(p);
                     }
-                    b.apply(
-                        &mut self.doc,
-                        Operation::InsertTable {
-                            index: at + k,
-                            table,
-                        },
-                    )?;
+                    b.apply(&mut self.doc, Operation::InsertTable { index, table })?;
                 }
             }
         }
         if let Some(block) = first_paragraph {
-            self.selection = Selection::caret(DocPosition { block, offset: 0 });
+            self.selection = Selection::caret(DocPosition::new(block, 0));
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
+    }
+
+    /// Applies one operation as an undo step of its own.
+    fn apply_op(&mut self, op: Operation) -> Result<ChangeSet, EditorError> {
+        let mut b = EditBuilder::default();
+        b.apply(&mut self.doc, op)?;
+        self.commit(b)
     }
 
     /// Brings the TOC up to date, then records the transaction.
-    fn commit(
+    fn commit(&mut self, b: EditBuilder) -> Result<ChangeSet, EditorError> {
+        self.commit_at(b, EditKind::Other, Instant::now())
+    }
+
+    fn commit_at(
         &mut self,
-        b: &mut EditBuilder,
+        mut b: EditBuilder,
         kind: EditKind,
         now: Instant,
-    ) -> Result<(), EditorError> {
-        self.sync_toc(b)?;
-        b.record(&mut self.history, kind, now);
-        Ok(())
+    ) -> Result<ChangeSet, EditorError> {
+        self.sync_toc(&mut b)?;
+        Ok(self.record(b, kind, now))
+    }
+
+    /// Puts the transaction in the undo history, unless it did nothing.
+    fn record(&mut self, b: EditBuilder, kind: EditKind, now: Instant) -> ChangeSet {
+        if !b.forward.is_empty() {
+            let entry = HistoryEntry::new(b.forward, b.inverse, kind);
+            self.history.record(entry, now);
+        }
+        b.dirty
     }
 
     // ------------------------------------------------------------ clipboard
@@ -2570,10 +2035,8 @@ impl Editor {
             if let Some((start, _)) = self.ordered_selection() {
                 self.selection = Selection::caret(start);
             }
-            return;
-        }
-        if let Some(pos) = self.previous_position(self.selection.head) {
-            self.move_caret_to(pos, extend);
+        } else if let Some(pos) = self.previous_position(self.selection.head) {
+            self.set_caret(pos, extend);
         }
     }
 
@@ -2582,154 +2045,66 @@ impl Editor {
             if let Some((_, end)) = self.ordered_selection() {
                 self.selection = Selection::caret(end);
             }
-            return;
-        }
-        if let Some(pos) = self.next_position(self.selection.head) {
-            self.move_caret_to(pos, extend);
+        } else if let Some(pos) = self.next_position(self.selection.head) {
+            self.set_caret(pos, extend);
         }
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
-        let caret = self.clamp(self.selection.head);
-        let Some(text) = self.paragraph_text(caret.block) else {
+        let Some((caret, p)) = self.caret_paragraph() else {
             return;
         };
-        let offset = prev_word_boundary(text, caret.offset);
-        if offset == caret.offset {
-            if let Some(prev) = self.previous_block(caret.block) {
-                let end = self.paragraph_text(prev).map_or(0, str::len);
-                self.move_caret_to(
-                    DocPosition {
-                        block: prev,
-                        offset: end,
-                    },
-                    extend,
-                );
-            }
-        } else {
-            self.move_caret_to(
-                DocPosition {
-                    block: caret.block,
-                    offset,
-                },
-                extend,
-            );
+        let offset = prev_word_boundary(p.text(), caret.offset);
+        if offset != caret.offset {
+            self.set_caret(DocPosition::new(caret.block, offset), extend);
+        } else if let Some(prev) = self.previous_block(caret.block) {
+            self.set_caret(self.end_of(prev), extend);
         }
     }
 
     pub fn move_word_right(&mut self, extend: bool) {
-        let caret = self.clamp(self.selection.head);
-        let Some(text) = self.paragraph_text(caret.block) else {
+        let Some((caret, p)) = self.caret_paragraph() else {
             return;
         };
-        let offset = next_word_boundary(text, caret.offset);
-        if offset == caret.offset {
-            if let Some(next) = self.next_block(caret.block) {
-                self.move_caret_to(
-                    DocPosition {
-                        block: next,
-                        offset: 0,
-                    },
-                    extend,
-                );
-            }
-        } else {
-            self.move_caret_to(
-                DocPosition {
-                    block: caret.block,
-                    offset,
-                },
-                extend,
-            );
+        let offset = next_word_boundary(p.text(), caret.offset);
+        if offset != caret.offset {
+            self.set_caret(DocPosition::new(caret.block, offset), extend);
+        } else if let Some(next) = self.next_block(caret.block) {
+            self.set_caret(DocPosition::new(next, 0), extend);
         }
     }
 
     pub fn move_line_start(&mut self, extend: bool) {
         let caret = self.clamp(self.selection.head);
-        self.move_caret_to(
-            DocPosition {
-                block: caret.block,
-                offset: 0,
-            },
-            extend,
-        );
+        self.set_caret(DocPosition::new(caret.block, 0), extend);
     }
 
     pub fn move_line_end(&mut self, extend: bool) {
         let caret = self.clamp(self.selection.head);
-        let len = self.paragraph_text(caret.block).map_or(0, str::len);
-        self.move_caret_to(
-            DocPosition {
-                block: caret.block,
-                offset: len,
-            },
-            extend,
-        );
+        self.set_caret(self.end_of(caret.block), extend);
     }
 
     /// Paragraph-level up/down. Visual-line movement is provided by the app through layout
     /// hit-testing (`set_caret`), because only layout knows where a visual line starts.
     pub fn move_paragraph(&mut self, delta: isize, extend: bool) {
         let caret = self.clamp(self.selection.head);
-        let Some(index) = self.doc.index_of(caret.block) else {
-            return;
-        };
-        let target = index as isize + delta;
-        if target < 0 || target as usize >= self.doc.paragraph_count() {
-            return;
+        let index = self.doc.index_of(caret.block);
+        let target = index.and_then(|index| index.checked_add_signed(delta));
+        if let Some(p) = target.and_then(|index| self.doc.paragraph_at(index)) {
+            self.set_caret(DocPosition::new(p.id, caret.offset), extend);
         }
-        let target = target as usize;
-        let Some(p) = self.doc.paragraph_at(target) else {
-            return;
-        };
-        let offset = floor_char_boundary(p.text(), caret.offset);
-        self.move_caret_to(
-            DocPosition {
-                block: p.id,
-                offset,
-            },
-            extend,
-        );
     }
 
     pub fn move_doc_start(&mut self, extend: bool) {
         if let Some(id) = self.doc.first_id() {
-            self.move_caret_to(
-                DocPosition {
-                    block: id,
-                    offset: 0,
-                },
-                extend,
-            );
+            self.set_caret(DocPosition::new(id, 0), extend);
         }
     }
 
     pub fn move_doc_end(&mut self, extend: bool) {
         if let Some(id) = self.doc.last_id() {
-            let len = self.paragraph_text(id).map_or(0, str::len);
-            self.move_caret_to(
-                DocPosition {
-                    block: id,
-                    offset: len,
-                },
-                extend,
-            );
+            self.set_caret(self.end_of(id), extend);
         }
-    }
-
-    fn move_caret_to(&mut self, pos: DocPosition, extend: bool) {
-        let pos = self.clamp(pos);
-        if extend {
-            if !self.same_cell(self.selection.anchor, pos) {
-                self.preferred_x = None;
-                return;
-            }
-            self.selection.head = pos;
-        } else {
-            self.selection = Selection::caret(pos);
-        }
-        // A horizontal/paragraph move resets the preferred x used by visual movement later.
-        self.preferred_x = None;
     }
 
     /// The x position (page points) that Up/Down aim for, kept across a run of vertical moves
@@ -2741,6 +2116,12 @@ impl Editor {
 
     // ------------------------------------------------------------ tables
 
+    /// Index of the top-level block the caret is in: its paragraph, or the table around it.
+    fn caret_block_index(&self) -> Option<usize> {
+        let caret = self.clamp(self.selection.head);
+        self.doc.location_of(caret.block).map(|at| at.block)
+    }
+
     /// Inserts a fresh `rows`×`columns` table after the caret's block (or after the table the
     /// caret is in) and puts the caret in its first cell. A paragraph follows a table at the
     /// end of the document, so there is always somewhere to type below it.
@@ -2750,58 +2131,36 @@ impl Editor {
         columns: usize,
         width_pt: f32,
     ) -> Result<ChangeSet, EditorError> {
-        let caret = self.clamp(self.selection.head);
-        let block_index =
-            if let Some(cell) = self.doc.location_of(caret.block).and_then(|l| l.table) {
-                self.doc.body().index_of(cell.table)
-            } else {
-                self.doc.body().index_of(caret.block)
-            };
-        let Some(block_index) = block_index else {
+        let Some(block_index) = self.caret_block_index() else {
             return Ok(ChangeSet::default());
         };
         let index = block_index + 1;
         let table = self.doc.new_table(rows, columns, width_pt);
-        let first = table
-            .rows
-            .first()
-            .and_then(|row| row.cells.first())
-            .and_then(|cell| cell.paragraphs.first())
-            .map(|p| p.id);
+        let first = table.rows.first().and_then(first_paragraph_id);
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::InsertTable { index, table })?;
         if self.doc.body().at(index + 1).is_none() {
-            let id = self.doc.alloc_id();
-            b.apply(
-                &mut self.doc,
-                Operation::InsertBlock {
-                    index: index + 1,
-                    block: Block::Paragraph(Paragraph::new(id, "")),
-                },
-            )?;
+            self.insert_paragraph(&mut b, index + 1, "", ParaProps::default())?;
         }
-        b.record(&mut self.history, EditKind::Other, Instant::now());
-        if let Some(id) = first {
-            self.selection = Selection::caret(DocPosition {
-                block: id,
-                offset: 0,
-            });
+        Ok(self.finish_table_edit(b, first.map(|id| DocPosition::new(id, 0))))
+    }
+
+    /// Records a change to a table and puts the caret at `caret`, when there is such a place.
+    /// The contents table lists body headings only, so it needs no update.
+    fn finish_table_edit(&mut self, b: EditBuilder, caret: Option<DocPosition>) -> ChangeSet {
+        if let Some(at) = caret {
+            self.selection = Selection::caret(at);
         }
         self.preferred_x = None;
-        Ok(b.dirty)
+        self.record(b, EditKind::Other, Instant::now())
     }
 
     /// Inserts a text box or chapter item after the caret's block (or after the table or box
     /// the caret is in), so what follows moves down and nothing is overwritten. The caret goes
-    /// into the body, ready to type; a chapter item's title is already filled in and is edited
+    /// into the body, ready to type. A chapter item's title is already filled in and is edited
     /// like any text. A paragraph follows it at the end of the document.
     pub fn insert_box(&mut self, kind: BoxKind, width_pt: f32) -> Result<ChangeSet, EditorError> {
-        let caret = self.clamp(self.selection.head);
-        let block_index = match self.doc.location_of(caret.block).and_then(|l| l.table) {
-            Some(cell) => self.doc.body().index_of(cell.table),
-            None => self.doc.body().index_of(caret.block),
-        };
-        let Some(block_index) = block_index else {
+        let Some(block_index) = self.caret_block_index() else {
             return Ok(ChangeSet::default());
         };
         let mut index = block_index + 1;
@@ -2809,62 +2168,41 @@ impl Editor {
         let mut b = EditBuilder::default();
         // Two tables that touch are one table to RTF and to Word, so a paragraph goes
         // between a box and a table on either side of it.
-        if self
-            .doc
-            .body()
-            .at(block_index)
-            .is_some_and(|block| block.as_table().is_some())
-        {
-            let id = self.doc.alloc_id();
-            b.apply(
-                &mut self.doc,
-                Operation::InsertBlock {
-                    index,
-                    block: Block::Paragraph(Paragraph::new(id, "")),
-                },
-            )?;
+        let is_table = |block: &Block| block.as_table().is_some();
+        if self.doc.body().at(block_index).is_some_and(is_table) {
+            self.insert_paragraph(&mut b, index, "", ParaProps::default())?;
             index += 1;
         }
-        let body = table
-            .rows
-            .last()
-            .and_then(|row| row.cells.first())
-            .and_then(|cell| cell.paragraphs.first())
-            .map(|p| p.id);
+        let body = table.rows.last().and_then(first_paragraph_id);
         b.apply(&mut self.doc, Operation::InsertTable { index, table })?;
-        if self
-            .doc
-            .body()
-            .at(index + 1)
-            .is_none_or(|block| block.as_table().is_some())
-        {
-            let id = self.doc.alloc_id();
-            b.apply(
-                &mut self.doc,
-                Operation::InsertBlock {
-                    index: index + 1,
-                    block: Block::Paragraph(Paragraph::new(id, "")),
-                },
-            )?;
+        if self.doc.body().at(index + 1).is_none_or(is_table) {
+            self.insert_paragraph(&mut b, index + 1, "", ParaProps::default())?;
         }
-        b.record(&mut self.history, EditKind::Other, Instant::now());
-        if let Some(id) = body {
-            self.selection = Selection::caret(DocPosition {
-                block: id,
-                offset: 0,
-            });
-        }
-        self.preferred_x = None;
-        Ok(b.dirty)
+        Ok(self.finish_table_edit(b, body.map(|id| DocPosition::new(id, 0))))
     }
 
-    /// Tab (or Shift+Tab) in a table cell: move to the next (previous) cell; Tab in the last
+    /// The cell the caret is in, with a copy of its table to change.
+    fn caret_table(&self) -> Option<(TableCellLocation, Table)> {
+        let at = self.caret_cell()?;
+        Some((at, self.doc.table(at.table)?.clone()))
+    }
+
+    /// A row of `columns` empty cells.
+    fn empty_row(&mut self, columns: usize) -> TableRow {
+        let cells = (0..columns)
+            .map(|_| TableCell::new(Paragraph::new(self.doc.alloc_id(), "")))
+            .collect();
+        TableRow {
+            cells,
+            min_height_pt: 0.0,
+            keep_together: true,
+        }
+    }
+
+    /// Tab (or Shift+Tab) in a table cell: move to the next (previous) cell. Tab in the last
     /// cell adds a row, as Word does.
     pub fn tab_in_table(&mut self, backwards: bool) -> Result<ChangeSet, EditorError> {
-        let Some(cell) = self.caret_cell() else {
-            return Ok(ChangeSet::default());
-        };
-        let Some(table) = self.doc.table(cell.table).cloned() else {
+        let Some((cell, mut table)) = self.caret_table() else {
             return Ok(ChangeSet::default());
         };
         let target = if backwards {
@@ -2879,20 +2217,9 @@ impl Editor {
         if backwards || table.box_kind().is_some() {
             return Ok(ChangeSet::default());
         }
-        let columns = table.columns().max(1);
-        let mut cells = Vec::with_capacity(columns);
-        for _ in 0..columns {
-            let id = self.doc.alloc_id();
-            cells.push(TableCell::new(Paragraph::new(id, "")));
-        }
-        let mut new = table.clone();
-        let row = new.rows.len();
-        new.rows.push(TableRow {
-            cells,
-            min_height_pt: 0.0,
-            keep_together: true,
-        });
-        self.replace_table_structure(table, new, row, 0)
+        let row = table.rows.len();
+        table.rows.push(self.empty_row(table.columns().max(1)));
+        self.replace_table(table, row, 0)
     }
 
     pub fn insert_row_below(&mut self) -> Result<ChangeSet, EditorError> {
@@ -2904,35 +2231,14 @@ impl Editor {
     }
 
     fn insert_row(&mut self, below: bool) -> Result<ChangeSet, EditorError> {
-        let Some(cell) = self.caret_cell() else {
+        let Some((cell, mut table)) = self.caret_table() else {
             return Ok(ChangeSet::default());
         };
-        let Some(old) = self.doc.table(cell.table).cloned() else {
-            return Ok(ChangeSet::default());
-        };
-        let columns = old.columns().max(1);
-        let mut cells = Vec::with_capacity(columns);
-        for _ in 0..columns {
-            let id = self.doc.alloc_id();
-            cells.push(TableCell::new(Paragraph::new(id, "")));
-        }
-        let row = if below {
-            (cell.row + 1).min(old.rows.len())
-        } else {
-            cell.row
-        };
-        let mut new = old.clone();
-        new.rows.insert(
-            row,
-            TableRow {
-                cells,
-                min_height_pt: 0.0,
-                keep_together: true,
-            },
-        );
-        let caret_cell = cell.cell.min(columns.saturating_sub(1));
+        let columns = table.columns().max(1);
+        let row = (cell.row + usize::from(below)).min(table.rows.len());
+        table.rows.insert(row, self.empty_row(columns));
         let caret_row = if below { row } else { row + 1 };
-        self.replace_table_structure(old, new, caret_row, caret_cell)
+        self.replace_table(table, caret_row, cell.cell.min(columns - 1))
     }
 
     pub fn insert_column_right(&mut self) -> Result<ChangeSet, EditorError> {
@@ -2944,186 +2250,113 @@ impl Editor {
     }
 
     fn insert_column(&mut self, right: bool) -> Result<ChangeSet, EditorError> {
-        let Some(cell) = self.caret_cell() else {
+        let Some((cell, mut table)) = self.caret_table() else {
             return Ok(ChangeSet::default());
         };
-        let Some(old) = self.doc.table(cell.table).cloned() else {
-            return Ok(ChangeSet::default());
-        };
-        let start = old.column_of(cell.row, cell.cell).unwrap_or(0);
-        let at = if right { start + 1 } else { start };
-        let width = old
-            .widths_pt
-            .get(start)
-            .copied()
-            .unwrap_or(72.0)
-            .max(MIN_TABLE_COLUMN_PT);
-        let paragraphs: Vec<Paragraph> = (0..old.rows.len())
-            .map(|_| {
-                let id = self.doc.alloc_id();
-                Paragraph::new(id, "")
-            })
+        let start = table.column_of(cell.row, cell.cell).unwrap_or(0);
+        let at = start + usize::from(right);
+        let width = table.widths_pt.get(start).copied().unwrap_or(72.0);
+        let paragraphs: Vec<Paragraph> = (0..table.rows.len())
+            .map(|_| Paragraph::new(self.doc.alloc_id(), ""))
             .collect();
-        let mut new = old.clone();
-        insert_column_into(&mut new, at, width, &mut paragraphs.into_iter());
-        let target_column = at.min(new.columns().saturating_sub(1));
-        let cell_index = new
-            .cell_at_column(cell.row, target_column)
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        self.replace_table_structure(old, new, cell.row, cell_index)
+        insert_column_into(&mut table, at, width, paragraphs.into_iter());
+        let index = cell_covering(&table, cell.row, at);
+        self.replace_table(table, cell.row, index)
     }
 
     pub fn delete_row(&mut self) -> Result<ChangeSet, EditorError> {
-        let Some(cell) = self.caret_cell() else {
+        let Some((cell, mut table)) = self.caret_table() else {
             return Ok(ChangeSet::default());
         };
-        let Some(old) = self.doc.table(cell.table).cloned() else {
-            return Ok(ChangeSet::default());
-        };
-        if old.box_kind().is_some() {
+        if table.box_kind().is_some() {
             return Ok(ChangeSet::default());
         }
-        if old.rows.len() <= 1 {
+        if table.rows.len() <= 1 {
             return self.delete_table();
         }
-        let mut new = old.clone();
-        new.rows.remove(cell.row);
-        let row = cell.row.min(new.rows.len().saturating_sub(1));
-        let cell_index = cell.cell.min(new.rows[row].cells.len().saturating_sub(1));
-        self.replace_table_structure(old, new, row, cell_index)
+        table.rows.remove(cell.row);
+        let row = cell.row.min(table.rows.len() - 1);
+        let index = cell.cell.min(table.rows[row].cells.len().saturating_sub(1));
+        self.replace_table(table, row, index)
     }
 
     pub fn delete_column(&mut self) -> Result<ChangeSet, EditorError> {
-        let Some(cell) = self.caret_cell() else {
+        let Some((cell, mut table)) = self.caret_table() else {
             return Ok(ChangeSet::default());
         };
-        let Some(old) = self.doc.table(cell.table).cloned() else {
-            return Ok(ChangeSet::default());
-        };
-        if old.box_kind().is_some() {
+        if table.box_kind().is_some() {
             return Ok(ChangeSet::default());
         }
-        if old.columns() <= 1 {
+        if table.columns() <= 1 {
             return self.delete_table();
         }
-        let at = old.column_of(cell.row, cell.cell).unwrap_or(0);
-        let mut new = old.clone();
-        remove_column_from(&mut new, at);
-        let target_column = at.min(new.columns().saturating_sub(1));
-        let cell_index = new
-            .cell_at_column(cell.row, target_column)
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        self.replace_table_structure(old, new, cell.row, cell_index)
+        let at = table.column_of(cell.row, cell.cell).unwrap_or(0);
+        remove_column_from(&mut table, at);
+        let index = cell_covering(&table, cell.row, at);
+        self.replace_table(table, cell.row, index)
     }
 
     pub fn delete_table(&mut self) -> Result<ChangeSet, EditorError> {
         let Some(cell) = self.caret_cell() else {
             return Ok(ChangeSet::default());
         };
-        let block_index = self.doc.body().index_of(cell.table).unwrap_or(0);
-        let next = self
-            .doc
-            .body()
-            .at(block_index + 1)
-            .and_then(Block::as_paragraph)
-            .map(|p| p.id);
-        let prev = block_index
-            .checked_sub(1)
-            .and_then(|index| self.doc.body().at(index))
-            .and_then(Block::as_paragraph)
-            .map(|p| p.id);
+        let body = self.doc.body();
+        let index = body.index_of(cell.table).unwrap_or(0);
+        let paragraph_at = |index: usize| Some(body.at(index)?.as_paragraph()?.id);
+        let neighbour =
+            paragraph_at(index + 1).or_else(|| index.checked_sub(1).and_then(paragraph_at));
         let mut b = EditBuilder::default();
         b.apply(&mut self.doc, Operation::RemoveTable { table: cell.table })?;
         if self.doc.paragraph_count() == 0 {
-            let id = self.doc.alloc_id();
-            b.apply(
-                &mut self.doc,
-                Operation::InsertBlock {
-                    index: 0,
-                    block: Block::Paragraph(Paragraph::new(id, "")),
-                },
-            )?;
+            self.insert_paragraph(&mut b, 0, "", ParaProps::default())?;
         }
-        b.record(&mut self.history, EditKind::Other, Instant::now());
-        let target = next
-            .filter(|id| self.doc.paragraph(*id).is_some())
-            .or(prev)
-            .or_else(|| self.doc.first_id());
-        if let Some(id) = target {
-            let len = self.doc.paragraph(id).map_or(0, Paragraph::len);
-            self.selection = Selection::caret(DocPosition {
-                block: id,
-                offset: len,
-            });
-        }
-        self.preferred_x = None;
-        Ok(b.dirty)
+        let target = neighbour.or_else(|| self.doc.first_id());
+        Ok(self.finish_table_edit(b, target.map(|id| self.end_of(id))))
     }
 
-    fn replace_table_structure(
+    /// Puts the changed copy `new` of a table in its place, with the caret at the start of
+    /// cell `cell` of row `row`.
+    fn replace_table(
         &mut self,
-        old: Table,
         new: Table,
         row: usize,
         cell: usize,
     ) -> Result<ChangeSet, EditorError> {
         // Rows and columns are not added to or taken from a text box or chapter item: its
         // layout (a title row over a body) is what makes it one.
-        if old.box_kind().is_some() {
+        if new.box_kind().is_some() {
             return Ok(ChangeSet::default());
         }
-        let id = old.id;
+        let table = new.id;
         let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::ReplaceTable { table: id, new })?;
-        b.record(&mut self.history, EditKind::Other, Instant::now());
-        let target = self
-            .doc
-            .table(id)
-            .and_then(|t| t.cell(row, cell))
-            .and_then(|c| c.paragraphs.first())
-            .map(|p| DocPosition {
-                block: p.id,
-                offset: 0,
-            });
-        if let Some(pos) = target {
-            self.selection = Selection::caret(pos);
-        }
-        self.preferred_x = None;
-        Ok(b.dirty)
+        b.apply(&mut self.doc, Operation::ReplaceTable { table, new })?;
+        self.move_to_cell(table, row, cell, false);
+        Ok(self.finish_table_edit(b, None))
     }
 
-    fn move_to_cell(&mut self, table: BlockId, row: usize, cell: usize, to_end: bool) -> bool {
+    /// Puts the caret at the start (or end) of a cell, if it exists.
+    fn move_to_cell(&mut self, table: BlockId, row: usize, cell: usize, to_end: bool) {
         let target = self
             .doc
             .table(table)
             .and_then(|t| t.cell(row, cell))
             .and_then(|c| {
                 if to_end {
-                    c.paragraphs.last()
+                    let last = c.paragraphs.last()?;
+                    Some(DocPosition::new(last.id, last.len()))
                 } else {
-                    c.paragraphs.first()
+                    Some(DocPosition::new(c.paragraphs.first()?.id, 0))
                 }
-            })
-            .map(|p| DocPosition {
-                block: p.id,
-                offset: if to_end { p.len() } else { 0 },
             });
-        match target {
-            Some(pos) => {
-                self.selection = Selection::caret(pos);
-                self.preferred_x = None;
-                true
-            }
-            None => false,
+        if let Some(at) = target {
+            self.place_caret(at);
         }
     }
 
     /// The previous cell when the caret is at the start of its cell's first paragraph.
     fn previous_cell_target(&self) -> Option<(BlockId, usize, usize)> {
-        let caret = self.clamp(self.selection.head);
-        let cell = self.doc.location_of(caret.block)?.table?;
+        let (caret, _) = self.caret_paragraph()?;
+        let cell = self.caret_cell()?;
         if caret.offset != 0 || cell.paragraph != 0 {
             return None;
         }
@@ -3134,12 +2367,11 @@ impl Editor {
 
     /// The next cell when the caret is at the end of its cell's last paragraph.
     fn next_cell_target(&self) -> Option<(BlockId, usize, usize)> {
-        let caret = self.clamp(self.selection.head);
-        let cell = self.doc.location_of(caret.block)?.table?;
+        let (caret, p) = self.caret_paragraph()?;
+        let cell = self.caret_cell()?;
         let table = self.doc.table(cell.table)?;
         let paragraphs = table.cell(cell.row, cell.cell)?.paragraphs.len();
-        let len = self.doc.paragraph(caret.block)?.len();
-        if caret.offset < len || cell.paragraph + 1 < paragraphs {
+        if caret.offset < p.len() || cell.paragraph + 1 < paragraphs {
             return None;
         }
         let (row, index) = next_cell(table, cell.row, cell.cell)?;
@@ -3163,7 +2395,7 @@ impl Editor {
     fn after_history_change(&mut self) {
         let head = self.clamp(self.selection.head);
         let anchor = self.clamp(self.selection.anchor);
-        self.selection = Selection { anchor, head };
+        self.selection = Selection::new(anchor, head);
         self.preferred_x = None;
     }
 
@@ -3172,34 +2404,26 @@ impl Editor {
     /// Checks a range given from outside. Unlike [`set_selection`](Self::set_selection) it
     /// never clamps: a bad range is an error, so nothing is edited by surprise.
     fn check_range(&self, start: DocPosition, end: DocPosition) -> Result<(), EditorError> {
+        let invalid = |reason| Err(EditorError::InvalidRange(reason));
         for pos in [start, end] {
-            let p = self
-                .doc
-                .paragraph(pos.block)
-                .ok_or(EditorError::InvalidRange("no such paragraph"))?;
-            if pos.offset > p.len() || !p.text().is_char_boundary(pos.offset) {
-                return Err(EditorError::InvalidRange(
-                    "offset is past the end or inside a character",
-                ));
+            let Some(p) = self.doc.paragraph(pos.block) else {
+                return invalid("no such paragraph");
+            };
+            if !p.text().is_char_boundary(pos.offset) {
+                return invalid("offset is past the end or inside a character");
             }
         }
-        let (Some(si), Some(ei)) = (self.doc.index_of(start.block), self.doc.index_of(end.block))
-        else {
-            return Err(EditorError::InvalidRange("no such paragraph"));
-        };
-        if (si, start.offset) > (ei, end.offset) {
-            return Err(EditorError::InvalidRange("start is after end"));
+        if self.compare(start, end) == Some(Ordering::Greater) {
+            return invalid("start is after end");
         }
         if !self.same_cell(start, end) {
-            return Err(EditorError::InvalidRange(
-                "a range cannot cross a table cell boundary",
-            ));
+            return invalid("a range cannot cross a table cell boundary");
         }
         Ok(())
     }
 
     /// Puts the writer's selection back after an outside edit, when both its ends still exist
-    /// and the edit did not touch their paragraphs; otherwise leaves the caret where the
+    /// and the edit did not touch their paragraphs. Otherwise leaves the caret where the
     /// edit ended.
     fn restore_selection_after(&mut self, saved: Selection, change: &ChangeSet) {
         let untouched = |pos: DocPosition| {
@@ -3226,31 +2450,19 @@ impl Editor {
         self.check_range(start, end)?;
         let saved = self.selection;
         let saved_pending = self.pending.clone();
-        self.selection = Selection {
-            anchor: start,
-            head: end,
-        };
+        self.selection = Selection::new(start, end);
         let now = Instant::now();
         let result = if normalise_newlines(text).is_empty() {
-            if start == end {
-                Ok(ChangeSet::default())
-            } else {
-                self.delete_selection_transaction(now)
-            }
+            self.delete_selection_transaction(now)
         } else {
             self.insert_text_impl(now, text, true)
         };
         self.pending = saved_pending;
-        match result {
-            Ok(change) => {
-                self.restore_selection_after(saved, &change);
-                Ok(change)
-            }
-            Err(e) => {
-                self.selection = saved;
-                Err(e)
-            }
+        match &result {
+            Ok(change) => self.restore_selection_after(saved, change),
+            Err(_) => self.selection = saved,
         }
+        result
     }
 
     /// Gives a word another spelling (a correction made while typing) as one undo step of its
@@ -3258,52 +2470,27 @@ impl Editor {
     pub fn correct_word(
         &mut self,
         block: BlockId,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         replacement: &str,
     ) -> Result<ChangeSet, EditorError> {
-        let at = |offset| DocPosition { block, offset };
+        let at = |offset| DocPosition::new(block, offset);
         self.check_range(at(range.start), at(range.end))?;
         let word = self
-            .doc
-            .paragraph(block)
-            .and_then(|p| p.text().get(range.clone()))
+            .paragraph_text(block)
+            .and_then(|text| text.get(range.clone()))
             .unwrap_or_default();
         // Only the letters that differ are exchanged, so the rest keep what is attached to them.
-        let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
-            a.zip(b)
-                .take_while(|(a, b)| a == b)
-                .map(|(a, _)| a.len_utf8())
-                .sum::<usize>()
-        };
-        let head = same(&mut word.chars(), &mut replacement.chars());
-        let tail = same(
-            &mut word[head..].chars().rev(),
-            &mut replacement[head..].chars().rev(),
+        let head = shared_len(word.chars(), replacement.chars());
+        let tail = shared_len(
+            word[head..].chars().rev(),
+            replacement[head..].chars().rev(),
         );
         let old = range.start + head..range.end - tail;
         let new = &replacement[head..replacement.len() - tail];
         let mut b = EditBuilder::default();
         // The new letters go in after the old ones, whose formatting they take.
-        if !new.is_empty() {
-            b.apply(
-                &mut self.doc,
-                Operation::InsertText {
-                    block,
-                    offset: old.end,
-                    text: new.to_owned(),
-                    format: None,
-                },
-            )?;
-        }
-        if !old.is_empty() {
-            b.apply(
-                &mut self.doc,
-                Operation::DeleteRange {
-                    block,
-                    range: old.clone(),
-                },
-            )?;
-        }
+        b.insert(&mut self.doc, at(old.end), new, None)?;
+        b.delete(&mut self.doc, block, old.clone())?;
         for pos in [&mut self.selection.anchor, &mut self.selection.head] {
             if pos.block == block && pos.offset >= old.end {
                 pos.offset = pos.offset - old.len() + new.len();
@@ -3311,8 +2498,16 @@ impl Editor {
                 pos.offset = old.start;
             }
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.commit(b)
+    }
+
+    /// Runs `f` with `selection` in place of the writer's own, then puts theirs back.
+    fn with_selection<T>(&mut self, selection: Selection, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.selection, selection);
+        let result = f(self);
+        self.selection = saved;
+        self.preferred_x = None;
+        result
     }
 
     /// Lays `patch` over `start..end` as one undo step. An empty range changes nothing (unlike
@@ -3328,15 +2523,9 @@ impl Editor {
         if start == end {
             return Ok(ChangeSet::default());
         }
-        let saved = self.selection;
-        self.selection = Selection {
-            anchor: start,
-            head: end,
-        };
-        let result = self.format_selection(patch);
-        self.selection = saved;
-        self.preferred_x = None;
-        result
+        self.with_selection(Selection::new(start, end), |editor| {
+            editor.format_selection(patch)
+        })
     }
 
     /// Applies paragraph style `style` to the paragraph at `index` as one undo step, leaving
@@ -3346,17 +2535,7 @@ impl Editor {
         index: usize,
         style: StyleId,
     ) -> Result<ChangeSet, EditorError> {
-        let block = self
-            .doc
-            .paragraph_at(index)
-            .map(|p| p.id)
-            .ok_or(EditorError::InvalidRange("no such paragraph"))?;
-        let saved = self.selection;
-        self.selection = Selection::caret(DocPosition { block, offset: 0 });
-        let result = self.set_paragraph_style(style);
-        self.selection = saved;
-        self.preferred_x = None;
-        result
+        self.with_paragraphs_selected(index, index, |editor| editor.set_paragraph_style(style))
     }
 
     /// Runs `f` with paragraphs `first..=last` selected, then puts the writer's selection back.
@@ -3371,31 +2550,13 @@ impl Editor {
                 "first paragraph is after the last",
             ));
         }
-        let from = self
-            .doc
-            .paragraph_at(first)
-            .map(|p| DocPosition {
-                block: p.id,
-                offset: 0,
-            })
-            .ok_or(EditorError::InvalidRange("no such paragraph"))?;
-        let to = self
-            .doc
-            .paragraph_at(last)
-            .map(|p| DocPosition {
-                block: p.id,
-                offset: p.len(),
-            })
-            .ok_or(EditorError::InvalidRange("no such paragraph"))?;
-        let saved = self.selection;
-        self.selection = Selection {
-            anchor: from,
-            head: to,
+        let (Some(from), Some(to)) = (self.doc.paragraph_at(first), self.doc.paragraph_at(last))
+        else {
+            return Err(EditorError::InvalidRange("no such paragraph"));
         };
-        let result = f(self);
-        self.selection = saved;
-        self.preferred_x = None;
-        result
+        let from = DocPosition::new(from.id, 0);
+        let to = DocPosition::new(to.id, to.len());
+        self.with_selection(Selection::new(from, to), f)
     }
 
     /// Lays `patch` over the direct formatting of paragraphs `first..=last` and, when given,
@@ -3428,8 +2589,8 @@ impl Editor {
         self.with_paragraphs_selected(first, last, |editor| editor.set_list(style))
     }
 
-    /// Makes `start..end` (inside one paragraph) a link to `url`; an empty `url` removes the
-    /// links over it. One undo step; the writer's selection is left as it was.
+    /// Makes `start..end` (inside one paragraph) a link to `url`. An empty `url` removes the
+    /// links over it. One undo step. The writer's selection is left as it was.
     pub fn set_link_at(
         &mut self,
         start: DocPosition,
@@ -3442,15 +2603,9 @@ impl Editor {
                 "a link covers some text inside one paragraph",
             ));
         }
-        let saved = self.selection;
-        self.selection = Selection {
-            anchor: start,
-            head: end,
-        };
-        let result = self.set_link(url, "");
-        self.selection = saved;
-        self.preferred_x = None;
-        result
+        self.with_selection(Selection::new(start, end), |editor| {
+            editor.set_link(url, "")
+        })
     }
 
     /// Changes section `index`'s header or footer `variant` as one undo step (see
@@ -3467,11 +2622,10 @@ impl Editor {
             return Err(EditorError::InvalidRange("no such section"));
         }
         self.edit_section_with(index, EditKind::Other, |section| {
-            if edit.text.is_some() || edit.align.is_some() {
-                let set = section.header_footer_mut(kind);
-                if set.default.is_none() {
-                    set.default = Some(HeaderFooter::new(""));
-                }
+            let set = section.header_footer_mut(kind);
+            let touched = edit.text.is_some() || edit.align.is_some();
+            if touched {
+                show_header_footer(set, true);
                 let entry = set
                     .get_mut(variant)
                     .get_or_insert_with(|| HeaderFooter::new(""));
@@ -3483,35 +2637,14 @@ impl Editor {
                 }
             }
             if let Some(on) = edit.enabled {
-                let set = section.header_footer_mut(kind);
-                if on {
-                    if set.default.is_none() {
-                        set.default = Some(HeaderFooter::new(""));
-                    }
-                } else {
-                    set.default = None;
-                }
+                show_header_footer(set, on);
             }
-            let touched = edit.text.is_some() || edit.align.is_some();
-            let first = edit
-                .different_first
-                .or((touched && variant == HfVariant::First).then_some(true));
-            let even = edit
-                .different_even_odd
-                .or((touched && variant == HfVariant::Even).then_some(true));
-            for part in [HfKind::Header, HfKind::Footer] {
-                let set = section.header_footer_mut(part);
-                if let Some(on) = first {
-                    set.different_first = on;
-                    if on {
-                        set.first.get_or_insert_with(|| HeaderFooter::new(""));
-                    }
-                }
-                if let Some(on) = even {
-                    set.different_even_odd = on;
-                    if on {
-                        set.even.get_or_insert_with(|| HeaderFooter::new(""));
-                    }
+            for (setting, part) in [
+                (edit.different_first, HfVariant::First),
+                (edit.different_even_odd, HfVariant::Even),
+            ] {
+                if let Some(on) = setting.or((touched && variant == part).then_some(true)) {
+                    use_variant(section, part, on);
                 }
             }
         })
@@ -3521,6 +2654,17 @@ impl Editor {
 
     fn paragraph_text(&self, block: BlockId) -> Option<&str> {
         self.doc.paragraph(block).map(|p| p.text())
+    }
+
+    /// The end of paragraph `block`.
+    fn end_of(&self, block: BlockId) -> DocPosition {
+        DocPosition::new(block, self.paragraph_text(block).map_or(0, str::len))
+    }
+
+    /// The caret, clamped to a valid place, and its paragraph. `None` in an empty document.
+    fn caret_paragraph(&self) -> Option<(DocPosition, &Paragraph)> {
+        let caret = self.clamp(self.selection.head);
+        Some((caret, self.doc.paragraph(caret.block)?))
     }
 
     /// The cell the caret is in, if it is in a table.
@@ -3546,87 +2690,56 @@ impl Editor {
     }
 
     fn previous_block(&self, block: BlockId) -> Option<BlockId> {
-        // Paragraphs of cells covered by a vertical merge are skipped: they are not laid out.
-        let mut index = self.doc.index_of(block)?;
-        loop {
-            index = index.checked_sub(1)?;
-            let id = self.doc.paragraph_at(index)?.id;
-            if !self.is_covered(id) {
-                return Some(id);
-            }
-        }
+        let index = self.doc.index_of(block)?;
+        (0..index).rev().find_map(|i| self.uncovered_at(i))
     }
 
     fn next_block(&self, block: BlockId) -> Option<BlockId> {
-        let mut index = self.doc.index_of(block)?;
-        loop {
-            index += 1;
-            let id = self.doc.paragraph_at(index)?.id;
-            if !self.is_covered(id) {
-                return Some(id);
-            }
-        }
+        let index = self.doc.index_of(block)?;
+        (index + 1..self.doc.paragraph_count()).find_map(|i| self.uncovered_at(i))
+    }
+
+    /// Paragraph `index`, unless a vertical merge covers its cell: those are not laid out.
+    fn uncovered_at(&self, index: usize) -> Option<BlockId> {
+        let id = self.doc.paragraph_at(index)?.id;
+        (!self.is_covered(id)).then_some(id)
     }
 
     fn previous_position(&self, pos: DocPosition) -> Option<DocPosition> {
         let pos = self.clamp(pos);
         let text = self.paragraph_text(pos.block)?;
         if pos.offset > 0 {
-            return Some(DocPosition {
-                block: pos.block,
-                offset: prev_grapheme(text, pos.offset),
-            });
+            let offset = prev_grapheme(text, pos.offset);
+            return Some(DocPosition::new(pos.block, offset));
         }
-        let prev = self.previous_block(pos.block)?;
-        let end = self.paragraph_text(prev).map_or(0, str::len);
-        Some(DocPosition {
-            block: prev,
-            offset: end,
-        })
+        Some(self.end_of(self.previous_block(pos.block)?))
     }
 
     fn next_position(&self, pos: DocPosition) -> Option<DocPosition> {
         let pos = self.clamp(pos);
         let text = self.paragraph_text(pos.block)?;
         if pos.offset < text.len() {
-            return Some(DocPosition {
-                block: pos.block,
-                offset: next_grapheme(text, pos.offset),
-            });
+            let offset = next_grapheme(text, pos.offset);
+            return Some(DocPosition::new(pos.block, offset));
         }
-        let next = self.next_block(pos.block)?;
-        Some(DocPosition {
-            block: next,
-            offset: 0,
-        })
+        Some(DocPosition::new(self.next_block(pos.block)?, 0))
     }
 
     fn compare(&self, a: DocPosition, b: DocPosition) -> Option<Ordering> {
-        match (self.doc.index_of(a.block), self.doc.index_of(b.block)) {
-            (Some(ia), Some(ib)) => Some(ia.cmp(&ib).then(a.offset.cmp(&b.offset))),
-            _ => None,
-        }
+        let a = (self.doc.index_of(a.block)?, a.offset);
+        let b = (self.doc.index_of(b.block)?, b.offset);
+        Some(a.cmp(&b))
     }
 
     /// Clamps a position to an existing block and a character boundary.
     fn clamp(&self, pos: DocPosition) -> DocPosition {
-        if let Some(p) = self.doc.paragraph(pos.block) {
-            return DocPosition {
-                block: pos.block,
-                offset: floor_char_boundary(p.text(), pos.offset),
-            };
+        if let Some(text) = self.paragraph_text(pos.block) {
+            return DocPosition::new(pos.block, floor_char_boundary(text, pos.offset));
         }
         // A block vanished (for example after an undo): fall back to the document edge.
-        if let (Some(_first), Some(last)) = (self.doc.first_id(), self.doc.last_id()) {
-            let len = self.doc.paragraph(last).map_or(0, |p| p.len());
-            return DocPosition {
-                block: last,
-                offset: len,
-            };
-        }
-        DocPosition {
-            block: BlockId(0),
-            offset: 0,
+        match self.doc.last_id() {
+            Some(last) => self.end_of(last),
+            None => DocPosition::new(BlockId(0), 0),
         }
     }
 }
@@ -3652,137 +2765,238 @@ impl EditBuilder {
         Ok(())
     }
 
-    fn record(&mut self, history: &mut History, kind: EditKind, now: Instant) {
-        let forward = std::mem::take(&mut self.forward);
-        let inverse = std::mem::take(&mut self.inverse);
-        if !forward.is_empty() {
-            history.record(HistoryEntry::new(forward, inverse, kind), now);
+    /// Deletes `range` of `block`. An empty range records nothing.
+    fn delete(
+        &mut self,
+        doc: &mut Document,
+        block: BlockId,
+        range: Range<usize>,
+    ) -> Result<(), EditorError> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        self.apply(doc, Operation::DeleteRange { block, range })
+    }
+
+    /// Inserts `text` at `at`. An empty text records nothing. `format` is as for
+    /// [`Operation::InsertText`].
+    fn insert(
+        &mut self,
+        doc: &mut Document,
+        at: DocPosition,
+        text: &str,
+        format: Option<Vec<Run>>,
+    ) -> Result<(), EditorError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let op = Operation::InsertText {
+            block: at.block,
+            offset: at.offset,
+            text: text.to_owned(),
+            format,
+        };
+        self.apply(doc, op)
+    }
+}
+
+// ---------------------------------------------------------------- document from elsewhere
+
+/// Fits paragraphs of another document into this one (Import Chapter, paste).
+struct Adopter {
+    /// Each source style's place in this document's sheet.
+    styles: Vec<StyleId>,
+    list_shift: u64,
+    /// Lowercased names of the bookmarks this document has by now.
+    bookmarks: HashSet<String>,
+}
+
+impl Adopter {
+    /// `source_styles` are the other document's [`style_names`].
+    fn new(doc: &Document, source_styles: &[String]) -> Self {
+        let own = style_names(doc);
+        let place = |name: &String| own.iter().position(|n| n == name);
+        Self {
+            styles: source_styles
+                .iter()
+                .map(|name| place(name).map_or(StyleId::BODY, |i| StyleId(i as u32)))
+                .collect(),
+            list_shift: doc.max_list_group() + 1,
+            bookmarks: doc
+                .paragraphs()
+                .flat_map(|p| p.bookmarks().iter().map(|b| b.name.to_ascii_lowercase()))
+                .collect(),
+        }
+    }
+
+    /// Matches the paragraph's style by name (one this document lacks becomes Body), moves its
+    /// list past the groups in use and drops bookmarks whose names are taken.
+    fn adopt(&mut self, p: &mut Paragraph) {
+        let style = self.styles.get(p.props.style.0 as usize);
+        p.props.style = style.copied().unwrap_or(StyleId::BODY);
+        if let Some(list) = &mut p.props.list {
+            list.group = list.group.saturating_add(self.list_shift);
+        }
+        let mut kept = p.bookmarks().to_vec();
+        kept.retain(|b| self.bookmarks.insert(b.name.to_ascii_lowercase()));
+        if kept.len() != p.bookmarks().len() {
+            p.set_bookmarks(kept);
+        }
+    }
+}
+
+/// The names of a document's paragraph styles, lowercased, in style order.
+fn style_names(doc: &Document) -> Vec<String> {
+    let styles = doc.styles.paragraph.iter();
+    styles
+        .map(|style| style.name.to_ascii_lowercase())
+        .collect()
+}
+
+// ---------------------------------------------------------------- header and footer helpers
+
+/// Turns a header or footer on (empty, unless it has text already) or off.
+fn show_header_footer(set: &mut HeadersFooters, on: bool) {
+    if on {
+        set.default.get_or_insert_with(|| HeaderFooter::new(""));
+    } else {
+        set.default = None;
+    }
+}
+
+/// Switches the first-page or even-page header and footer of `section` on or off. Turning a
+/// variant on gives both an empty entry to type into.
+fn use_variant(section: &mut Section, variant: HfVariant, on: bool) {
+    for kind in [HfKind::Header, HfKind::Footer] {
+        let set = section.header_footer_mut(kind);
+        match variant {
+            HfVariant::Default => return,
+            HfVariant::First => set.different_first = on,
+            HfVariant::Even => set.different_even_odd = on,
+        }
+        if on {
+            set.get_mut(variant)
+                .get_or_insert_with(|| HeaderFooter::new(""));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- table helpers
+
+fn first_paragraph_id(row: &TableRow) -> Option<BlockId> {
+    Some(row.cells.first()?.paragraphs.first()?.id)
+}
+
+fn cell_paragraphs_mut(table: &mut Table) -> impl Iterator<Item = &mut Paragraph> {
+    let cells = table.rows.iter_mut().flat_map(|row| &mut row.cells);
+    cells.flat_map(|cell| &mut cell.paragraphs)
+}
+
+/// The `(row, cell)` of every cell in reading order, without those covered by a vertical merge.
+fn open_cells(table: &Table) -> impl DoubleEndedIterator<Item = (usize, usize)> {
+    table.rows.iter().enumerate().flat_map(|(r, row)| {
+        let cells = row.cells.iter().enumerate();
+        cells
+            .filter(move |(_, cell)| r == 0 || !cell.merged_into_above)
+            .map(move |(c, _)| (r, c))
+    })
+}
+
+/// The cell after `(row, cell)` in reading order.
+fn next_cell(table: &Table, row: usize, cell: usize) -> Option<(usize, usize)> {
+    open_cells(table).find(|at| *at > (row, cell))
+}
+
+/// The cell before `(row, cell)` in reading order.
+fn previous_cell(table: &Table, row: usize, cell: usize) -> Option<(usize, usize)> {
+    open_cells(table).rfind(|at| *at < (row, cell))
+}
+
+/// Index of the cell of `row` that covers grid column `column` (or the last column).
+fn cell_covering(table: &Table, row: usize, column: usize) -> usize {
+    let column = column.min(table.columns().saturating_sub(1));
+    table
+        .cell_at_column(row, column)
+        .map_or(0, |(index, _)| index)
+}
+
+/// Inserts a grid column at `at`. A cell that spans across the insertion point is widened
+/// instead, so every row still covers the same grid.
+fn insert_column_into(
+    table: &mut Table,
+    at: usize,
+    width_pt: f32,
+    mut paragraphs: impl Iterator<Item = Paragraph>,
+) {
+    let at = at.min(table.widths_pt.len());
+    table
+        .widths_pt
+        .insert(at, width_pt.max(MIN_TABLE_COLUMN_PT));
+    for row in 0..table.rows.len() {
+        let index = table.cell_at_column(row, at).map(|(index, _)| index);
+        let spans = index.is_some_and(|index| table.column_of(row, index) != Some(at));
+        let cells = &mut table.rows[row].cells;
+        match index {
+            Some(index) if spans => {
+                cells[index].col_span = cells[index].col_span.max(1).saturating_add(1);
+            }
+            _ => {
+                let paragraph = paragraphs
+                    .next()
+                    .unwrap_or_else(|| Paragraph::new(BlockId(0), ""));
+                cells.insert(index.unwrap_or(cells.len()), TableCell::new(paragraph));
+            }
+        }
+    }
+}
+
+/// Removes grid column `at`. A spanning cell shrinks by one column instead.
+fn remove_column_from(table: &mut Table, at: usize) {
+    let at = at.min(table.widths_pt.len() - 1);
+    table.widths_pt.remove(at);
+    for row in 0..table.rows.len() {
+        let Some((index, _)) = table.cell_at_column(row, at) else {
+            continue;
+        };
+        let cells = &mut table.rows[row].cells;
+        if cells[index].col_span > 1 {
+            cells[index].col_span -= 1;
+        } else if cells.len() > 1 {
+            cells.remove(index);
         }
     }
 }
 
 // ---------------------------------------------------------------- text helpers
 
-/// The cell after `(row, cell)` in reading order.
-fn next_cell(table: &Table, row: usize, cell: usize) -> Option<(usize, usize)> {
-    // Cells covered by a vertical merge are skipped.
-    let open = |r: usize, c: usize| !(r > 0 && table.rows[r].cells[c].merged_into_above);
-    if let Some(r) = table.rows.get(row) {
-        for c in cell + 1..r.cells.len() {
-            if open(row, c) {
-                return Some((row, c));
-            }
-        }
-    }
-    for (r, row_ref) in table.rows.iter().enumerate().skip(row + 1) {
-        for c in 0..row_ref.cells.len() {
-            if open(r, c) {
-                return Some((r, c));
-            }
-        }
-    }
-    None
+fn first_position(doc: &Document) -> DocPosition {
+    DocPosition::new(doc.first_id().unwrap_or(BlockId(0)), 0)
 }
 
-/// The cell before `(row, cell)` in reading order.
-fn previous_cell(table: &Table, row: usize, cell: usize) -> Option<(usize, usize)> {
-    let open = |r: usize, c: usize| !(r > 0 && table.rows[r].cells[c].merged_into_above);
-    for c in (0..cell.min(table.rows.get(row).map_or(0, |r| r.cells.len()))).rev() {
-        if open(row, c) {
-            return Some((row, c));
-        }
-    }
-    for r in (0..row).rev() {
-        for c in (0..table.rows[r].cells.len()).rev() {
-            if open(r, c) {
-                return Some((r, c));
-            }
-        }
-    }
-    None
+/// The part of `p` between `start` and `end`, which may lie in other paragraphs.
+fn part_between(p: &Paragraph, start: DocPosition, end: DocPosition) -> Range<usize> {
+    let from = if p.id == start.block { start.offset } else { 0 };
+    let to = if p.id == end.block {
+        end.offset
+    } else {
+        p.len()
+    };
+    from..to
 }
 
-/// Inserts a grid column at `at`; a cell that spans across the insertion point is widened
-/// instead, so every row still covers the same grid.
-fn insert_column_into(
-    table: &mut Table,
-    at: usize,
-    width_pt: f32,
-    paragraphs: &mut dyn Iterator<Item = Paragraph>,
-) {
-    let at = at.min(table.widths_pt.len());
-    table
-        .widths_pt
-        .insert(at, width_pt.max(MIN_TABLE_COLUMN_PT));
-    for row in &mut table.rows {
-        let mut column = 0usize;
-        let mut action = None;
-        for (index, cell) in row.cells.iter().enumerate() {
-            let span = usize::from(cell.col_span.max(1));
-            if at > column && at < column + span {
-                action = Some((index, true));
-                break;
-            }
-            if at <= column {
-                action = Some((index, false));
-                break;
-            }
-            column += span;
-        }
-        match action {
-            Some((index, true)) => {
-                row.cells[index].col_span = (usize::from(row.cells[index].col_span.max(1)) + 1)
-                    .min(usize::from(u8::MAX)) as u8;
-            }
-            Some((index, false)) => {
-                let paragraph = paragraphs
-                    .next()
-                    .unwrap_or_else(|| Paragraph::new(BlockId(0), ""));
-                row.cells.insert(index, TableCell::new(paragraph));
-            }
-            None => {
-                let paragraph = paragraphs
-                    .next()
-                    .unwrap_or_else(|| Paragraph::new(BlockId(0), ""));
-                row.cells.push(TableCell::new(paragraph));
-            }
-        }
-    }
+/// `items` without the one at `index`. `None` when there is no such item.
+fn without<T: Clone>(items: &[T], index: usize) -> Option<Vec<T>> {
+    let mut rest = items.to_vec();
+    (index < rest.len()).then(|| rest.remove(index))?;
+    Some(rest)
 }
 
-/// Removes grid column `at`; a spanning cell shrinks by one column instead.
-fn remove_column_from(table: &mut Table, at: usize) {
-    if table.widths_pt.len() <= 1 {
-        return;
-    }
-    let at = at.min(table.widths_pt.len() - 1);
-    table.widths_pt.remove(at);
-    for row in &mut table.rows {
-        let mut column = 0usize;
-        let mut target = None;
-        for (index, cell) in row.cells.iter().enumerate() {
-            let span = usize::from(cell.col_span.max(1));
-            if at >= column && at < column + span {
-                target = Some((index, span));
-                break;
-            }
-            column += span;
-        }
-        if let Some((index, span)) = target {
-            if span > 1 {
-                row.cells[index].col_span = (span - 1) as u8;
-            } else if row.cells.len() > 1 {
-                row.cells.remove(index);
-            }
-        }
-    }
-}
-
-fn first_position(doc: &Document) -> Option<DocPosition> {
-    Some(DocPosition {
-        block: doc.first_id()?,
-        offset: 0,
-    })
+/// The length in bytes of what `a` and `b` start with in common.
+fn shared_len(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+    a.zip(b)
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum()
 }
 
 fn normalise_newlines(text: &str) -> String {
@@ -3850,25 +3064,15 @@ fn word_starts(text: &str) -> Vec<usize> {
 /// The previous word boundary at or before `offset` (`offset` itself when already on one).
 pub fn prev_word_boundary(text: &str, offset: usize) -> usize {
     let offset = floor_char_boundary(text, offset.min(text.len()));
-    let mut prev = 0;
-    for i in word_starts(text) {
-        if i >= offset {
-            break;
-        }
-        prev = i;
-    }
-    prev
+    let starts = word_starts(text).into_iter();
+    starts.take_while(|i| *i < offset).last().unwrap_or(0)
 }
 
 /// The next word boundary after `offset` (`offset` itself when already on the last one).
 pub fn next_word_boundary(text: &str, offset: usize) -> usize {
     let offset = floor_char_boundary(text, offset.min(text.len()));
-    for i in word_starts(text) {
-        if i > offset {
-            return i;
-        }
-    }
-    text.len()
+    let mut starts = word_starts(text).into_iter();
+    starts.find(|i| *i > offset).unwrap_or(text.len())
 }
 
 #[cfg(test)]

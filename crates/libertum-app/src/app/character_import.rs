@@ -575,7 +575,7 @@ fn use_typed(state: &mut ImportState, text: &str) {
     state.stage = Stage::Pick;
 }
 
-/// One request per fandom. A single fandom may use the wiki name the writer typed; with several,
+/// One request per fandom. A single fandom may use the wiki name the writer typed. With several,
 /// each fandom's own name is used.
 fn fetch_requests(state: &ImportState, sites: &[Site]) -> Vec<Request> {
     let typed: Vec<String> = state

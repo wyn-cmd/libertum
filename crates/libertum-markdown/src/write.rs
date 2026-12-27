@@ -12,8 +12,8 @@ use libertum_model::{
     TableCell, VerticalAlign,
 };
 
-use crate::MarkdownAsset;
 use crate::parse::{CodeMeta, Conventions, Hints};
+use crate::{MarkdownAsset, folder_of};
 
 /// A hash of the model content of a group of blocks, including every paragraph version.
 ///
@@ -27,12 +27,9 @@ pub(crate) fn fingerprint_blocks<B: Borrow<Block>>(blocks: &[B]) -> u64 {
         match &mut block {
             Block::Paragraph(paragraph) => strip_images(paragraph, &mut digests),
             Block::Table(table) => {
-                for row in &mut table.rows {
-                    for cell in &mut row.cells {
-                        for paragraph in &mut cell.paragraphs {
-                            strip_images(paragraph, &mut digests);
-                        }
-                    }
+                let cells = table.rows.iter_mut().flat_map(|row| &mut row.cells);
+                for paragraph in cells.flat_map(|cell| &mut cell.paragraphs) {
+                    strip_images(paragraph, &mut digests);
                 }
             }
         }
@@ -85,13 +82,9 @@ impl Sink {
         let stem = document_path
             .and_then(|path| path.file_stem())
             .map(|stem| stem.to_string_lossy().into_owned());
-        let dir = document_path.map(|path| match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        });
         Self {
             stem,
-            dir,
+            dir: document_path.map(|path| folder_of(path).to_path_buf()),
             counter: 0,
             names: HashMap::new(),
             assets: Vec::new(),
@@ -106,7 +99,7 @@ impl Sink {
     }
 
     /// The file name an unnamed image is saved under, `<stem>-image-<n>.<ext>`, picking the
-    /// next free `n`. A file already there with the same bytes (the previous save) is reused;
+    /// next free `n`. A file already there with the same bytes (the previous save) is reused,
     /// one with different bytes is never overwritten.
     fn image_file(&mut self, media: &Media) -> Option<String> {
         let stem = self.stem.clone()?;
@@ -120,20 +113,15 @@ impl Sink {
                 self.counter,
                 media.format().extension()
             );
-            if let Some(dir) = &self.dir {
-                match std::fs::read(dir.join(&name)) {
-                    Ok(existing) if existing == media.bytes() => {
-                        self.names.insert(media.hash(), name.clone());
-                        return Some(name);
-                    }
-                    Ok(_) => continue,
-                    Err(_) => {}
-                }
+            let existing = self.dir.as_ref().map(|dir| std::fs::read(dir.join(&name)));
+            match existing {
+                Some(Ok(bytes)) if bytes != media.bytes() => continue,
+                Some(Ok(_)) => {}
+                _ => self.assets.push(MarkdownAsset {
+                    file_name: name.clone(),
+                    bytes: media.bytes().to_vec(),
+                }),
             }
-            self.assets.push(MarkdownAsset {
-                file_name: name.clone(),
-                bytes: media.bytes().to_vec(),
-            });
             self.names.insert(media.hash(), name.clone());
             return Some(name);
         }
@@ -152,18 +140,8 @@ pub(crate) fn serialise_document(
     serialise_blocks(document, &blocks, hints, conventions, sink)
 }
 
-/// Serialises one imported top-level block, keeping the file's conventions.
-pub(crate) fn serialise_group(
-    document: &Document,
-    blocks: &[&Block],
-    hints: &Hints,
-    conventions: Conventions,
-    sink: &mut Sink,
-) -> String {
-    serialise_blocks(document, blocks, hints, conventions, sink)
-}
-
-fn serialise_blocks(
+/// Serialises `blocks`, which is the whole document or one imported top-level block.
+pub(crate) fn serialise_blocks(
     document: &Document,
     blocks: &[&Block],
     hints: &Hints,
@@ -181,25 +159,14 @@ fn serialise_blocks(
     while index < blocks.len() {
         match blocks[index] {
             Block::Paragraph(paragraph) if paragraph.props.list.is_some() => {
-                let Some(item) = paragraph.props.list else {
-                    index += 1;
-                    continue;
-                };
-                let mut run: Vec<&Paragraph> = Vec::new();
-                let mut at = index;
-                while let Some(Block::Paragraph(next)) = blocks.get(at) {
-                    match next.props.list {
-                        Some(next_item)
-                            if next_item.group == item.group && next_item.style == item.style =>
-                        {
-                            run.push(next);
-                            at += 1;
-                        }
-                        _ => break,
-                    }
-                }
+                let list = |p: &Paragraph| p.props.list.map(|item| (item.group, item.style));
+                let run: Vec<&Paragraph> = blocks[index..]
+                    .iter()
+                    .map_while(|block| block.as_paragraph())
+                    .take_while(|next| list(next) == list(paragraph))
+                    .collect();
                 out.push_str(&writer.list(&run));
-                index = at;
+                index += run.len();
             }
             Block::Paragraph(paragraph) => {
                 out.push_str(&writer.paragraph(paragraph));
@@ -229,8 +196,7 @@ impl Writer<'_> {
         self.document
             .styles
             .get(paragraph.props.style)
-            .map(|style| style.name.as_str())
-            .unwrap_or("")
+            .map_or("", |style| &style.name)
     }
 
     fn paragraph(&mut self, paragraph: &Paragraph) -> String {
@@ -269,18 +235,17 @@ impl Writer<'_> {
     /// and line breaks: the model shows it as one paragraph, so an edit is mapped back onto
     /// the original lines (the unchanged start and end keep their line breaks).
     fn code_block(&self, paragraph: &Paragraph) -> String {
-        let meta: Option<&CodeMeta> = self.hints.code.get(&paragraph.id);
         let text = paragraph.text();
-        let content = match meta {
-            Some(meta) => reflow_code(meta, text),
-            None => text.to_owned(),
+        let (content, fence_char, wanted, info) = match self.hints.code.get(&paragraph.id) {
+            Some(meta) => (
+                reflow_code(meta, text),
+                meta.fence_char,
+                meta.fence_len,
+                meta.info.as_str(),
+            ),
+            None => (text.to_owned(), self.conventions.fence, 3, ""),
         };
-        let (fence_char, wanted, info) = match meta {
-            Some(meta) => (meta.fence_char, meta.fence_len, meta.info.as_str()),
-            None => (self.conventions.fence, 3, ""),
-        };
-        let longest = longest_run(&content, fence_char);
-        let length = wanted.max(longest + 1).max(3);
+        let length = wanted.max(longest_run(&content, fence_char) + 1).max(3);
         let fence = fence_char.to_string().repeat(length);
         let mut out = format!("{fence}{info}\n{content}");
         if !content.is_empty() && !content.ends_with('\n') {
@@ -298,17 +263,13 @@ impl Writer<'_> {
         let links = paragraph.links();
         let images = paragraph.images();
 
+        let runs = paragraph.runs().iter().map(|run| &run.range);
+        let ranges = runs.chain(links.iter().map(|link| &link.range));
         let mut cuts: Vec<usize> = vec![0, length];
-        for run in paragraph.runs() {
-            cuts.push(run.range.start.min(length));
-            cuts.push(run.range.end.min(length));
-        }
-        for link in links {
-            cuts.push(link.range.start.min(length));
-            cuts.push(link.range.end.min(length));
-        }
-        for image in images {
-            cuts.push(image.offset.min(length));
+        cuts.extend(ranges.flat_map(|range| [range.start, range.end]));
+        cuts.extend(images.iter().map(|image| image.offset));
+        for cut in &mut cuts {
+            *cut = length.min(*cut);
         }
         cuts.retain(|cut| text.is_char_boundary(*cut));
         cuts.sort_unstable();
@@ -414,9 +375,7 @@ impl Writer<'_> {
             };
             let level = usize::from(item.level.min(8));
             counters[level] = counters[level].saturating_add(1);
-            for deeper in counters.iter_mut().skip(level + 1) {
-                *deeper = 0;
-            }
+            counters[level + 1..].fill(0);
             let indent = "    ".repeat(level);
             let marker = match item.style {
                 ListStyle::Bullet => self.conventions.bullet.to_string(),
@@ -434,11 +393,7 @@ impl Writer<'_> {
                     )
                 }
             };
-            out.push_str(&indent);
-            out.push_str(&marker);
-            out.push(' ');
-            out.push_str(&self.inline(paragraph));
-            out.push('\n');
+            out.push_str(&format!("{indent}{marker} {}\n", self.inline(paragraph)));
         }
         out.push('\n');
         out
@@ -448,10 +403,7 @@ impl Writer<'_> {
         if cell.merged_into_above {
             return String::new();
         }
-        let mut parts = Vec::new();
-        for paragraph in &cell.paragraphs {
-            parts.push(self.inline(paragraph));
-        }
+        let parts: Vec<String> = cell.paragraphs.iter().map(|p| self.inline(p)).collect();
         parts
             .join(" ")
             .replace('|', "\\|")
@@ -463,9 +415,7 @@ impl Writer<'_> {
         let mut out = Vec::new();
         for cell in cells {
             out.push(self.cell_text(cell));
-            for _ in 1..cell.col_span.max(1) {
-                out.push(String::new());
-            }
+            out.extend((1..cell.col_span).map(|_| String::new()));
         }
         out
     }
@@ -473,43 +423,16 @@ impl Writer<'_> {
     fn table(&mut self, table: &Table) -> String {
         let columns = table.widths_pt.len().max(1);
         let row_line = |cells: &[String]| {
-            let mut text = String::from("|");
-            for index in 0..columns {
-                text.push(' ');
-                text.push_str(cells.get(index).map(String::as_str).unwrap_or(""));
-                text.push_str(" |");
-            }
-            text.push('\n');
-            text
+            let cell = |index| cells.get(index).map_or("", String::as_str);
+            let cells: Vec<&str> = (0..columns).map(cell).collect();
+            format!("| {} |\n", cells.join(" | "))
         };
 
-        let mut out = String::new();
-        let header_count = usize::from(table.header_rows);
-        let header_row = if header_count > 0 {
-            table.rows.first()
-        } else {
-            None
-        };
-        let header_cells = match header_row {
-            Some(row) => self.row_texts(&row.cells),
-            None => vec![String::new(); columns],
-        };
-        out.push_str(&row_line(&header_cells));
+        let header_row = table.rows.first().filter(|_| table.header_rows > 0);
+        let header_cells = header_row.map_or(Vec::new(), |row| self.row_texts(&row.cells));
+        let mut out = row_line(&header_cells);
 
-        // Column alignment is read from the first row, where Markdown keeps it.
-        let mut aligns: Vec<Option<Align>> = Vec::new();
-        if let Some(first) = table.rows.first() {
-            for cell in &first.cells {
-                let align = cell
-                    .paragraphs
-                    .first()
-                    .and_then(|paragraph| paragraph.props.format.align);
-                aligns.push(align);
-                for _ in 1..cell.col_span.max(1) {
-                    aligns.push(None);
-                }
-            }
-        }
+        let aligns = column_aligns(table);
         out.push('|');
         for index in 0..columns {
             out.push_str(match aligns.get(index).copied().flatten() {
@@ -521,8 +444,7 @@ impl Writer<'_> {
         }
         out.push('\n');
 
-        let first_body = usize::from(table.header_rows).min(table.rows.len());
-        for row in table.rows.iter().skip(first_body) {
+        for row in table.rows.iter().skip(usize::from(table.header_rows)) {
             let cells = self.row_texts(&row.cells);
             out.push_str(&row_line(&cells));
         }
@@ -531,8 +453,19 @@ impl Writer<'_> {
     }
 }
 
+/// The alignment of each grid column, read from the first row, where Markdown keeps it.
+pub(crate) fn column_aligns(table: &Table) -> Vec<Option<Align>> {
+    let mut aligns = Vec::new();
+    for cell in table.rows.first().map_or(&[][..], |row| &row.cells) {
+        let first = cell.paragraphs.first();
+        aligns.push(first.and_then(|paragraph| paragraph.props.format.align));
+        aligns.extend((1..cell.col_span).map(|_| None));
+    }
+    aligns
+}
+
 /// How deeply a quote paragraph is nested, from its left indent (36 pt, then 18 pt more per
-/// level; see the importer).
+/// level. See the importer).
 fn quote_depth(paragraph: &Paragraph) -> usize {
     match paragraph.props.format.indent_left_pt {
         Some(indent) if indent.is_finite() => {
@@ -542,44 +475,23 @@ fn quote_depth(paragraph: &Paragraph) -> usize {
     }
 }
 
-fn common_prefix(a: &str, b: &str) -> usize {
-    let mut length = 0usize;
-    for (x, y) in a.chars().zip(b.chars()) {
-        if x != y {
-            break;
-        }
-        length += x.len_utf8();
-    }
-    length
-}
-
-fn common_suffix(a: &str, b: &str) -> usize {
-    let mut length = 0usize;
-    for (x, y) in a.chars().rev().zip(b.chars().rev()) {
-        if x != y {
-            break;
-        }
-        length += x.len_utf8();
-    }
-    length
+/// Bytes that two texts, read from the same end, have in common before they differ.
+fn common_length(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+    a.zip(b)
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum()
 }
 
 fn longest_run(text: &str, character: char) -> usize {
-    let mut longest = 0usize;
-    let mut current = 0usize;
-    for c in text.chars() {
-        if c == character {
-            current += 1;
-            longest = longest.max(current);
-        } else {
-            current = 0;
-        }
-    }
-    longest
+    text.split(|c| c != character)
+        .map(|run| run.chars().count())
+        .max()
+        .unwrap_or(0)
 }
 
 /// Maps the edited one-line text of a code block back onto the original lines. The text the
-/// model holds is the code with its line breaks turned into spaces; whatever is unchanged at
+/// model holds is the code with its line breaks turned into spaces. Whatever is unchanged at
 /// the start and end of it keeps its original line breaks and indentation, and only the
 /// changed stretch in the middle loses its line breaks.
 fn reflow_code(meta: &CodeMeta, now: &str) -> String {
@@ -587,8 +499,8 @@ fn reflow_code(meta: &CodeMeta, now: &str) -> String {
         return meta.literal.clone();
     }
     let shown = meta.shown.as_str();
-    let prefix = common_prefix(shown, now);
-    let suffix = common_suffix(&shown[prefix..], &now[prefix..]);
+    let prefix = common_length(shown.chars(), now.chars());
+    let suffix = common_length(shown[prefix..].chars().rev(), now[prefix..].chars().rev());
     // `shown` is `literal` with each line break replaced by a space (same byte length) and
     // trimmed, so it starts `lead` bytes into the literal.
     let spaced = meta.literal.replace(['\n', '\r'], " ");
@@ -606,12 +518,7 @@ fn link_close(link: &Link) -> String {
     let title = if link.title.is_empty() {
         String::new()
     } else {
-        let escaped = link
-            .title
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace(['\n', '\r'], " ");
-        format!(" \"{escaped}\"")
+        format!(" \"{}\"", escape_title(&link.title))
     };
     format!("]({}{title})", destination(&link.url))
 }
@@ -619,22 +526,18 @@ fn link_close(link: &Link) -> String {
 /// A link or image destination, in angle brackets when it holds anything that would end a
 /// bare destination.
 fn destination(target: &str) -> String {
-    let plain = !target.is_empty()
-        && !target
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>'));
-    if plain {
-        target.to_owned()
-    } else {
-        let inner = target
-            .replace('<', "%3C")
-            .replace('>', "%3E")
-            .replace(['\n', '\r'], "");
-        format!("<{inner}>")
+    let ends_early = |c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>');
+    if !target.is_empty() && !target.contains(ends_early) {
+        return target.to_owned();
     }
+    let inner = target
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace(['\n', '\r'], "");
+    format!("<{inner}>")
 }
 
-fn is_monospace(family: &str) -> bool {
+pub(crate) fn is_monospace(family: &str) -> bool {
     let family = family.to_ascii_lowercase();
     family.contains("courier") || family.contains("mono")
 }
@@ -644,20 +547,13 @@ fn mark_text(text: &str, format: &CharFormat, conventions: Conventions) -> Strin
         return String::new();
     }
     let mut out = if format.family.as_deref().is_some_and(is_monospace) {
-        let ticks = if text.contains("``") {
-            "```"
+        if text.contains("``") {
+            format!("``` {text} ```")
         } else if text.contains('`') {
-            "``"
+            format!("`` {text} ``")
         } else {
-            "`"
-        };
-        let spaced = text.contains('`');
-        let inner = if spaced {
-            format!(" {text} ")
-        } else {
-            text.to_owned()
-        };
-        format!("{ticks}{inner}{ticks}")
+            format!("`{text}`")
+        }
     } else {
         escape_text(text)
     };
@@ -686,62 +582,39 @@ fn mark_text(text: &str, format: &CharFormat, conventions: Conventions) -> Strin
     out
 }
 
-fn escape_text(text: &str) -> String {
+/// Puts a backslash before each of `markers`. Line breaks become spaces.
+fn escape(text: &str, markers: &str) -> String {
     let mut out = String::with_capacity(text.len() + 4);
-    let mut at_start = true;
     for character in text.chars() {
-        match character {
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' => {
-                out.push('\\');
-                out.push(character);
-            }
-            '#' | '-' | '+' | '>' if at_start => {
-                out.push('\\');
-                out.push(character);
-            }
-            '\n' | '\r' => out.push(' '),
-            other => {
-                out.push(other);
-                at_start = false;
-                continue;
-            }
+        if markers.contains(character) {
+            out.push('\\');
         }
-        at_start = false;
+        out.push(match character {
+            '\n' | '\r' => ' ',
+            other => other,
+        });
     }
     out
 }
 
+fn escape_text(text: &str) -> String {
+    let escaped = escape(text, r"\`*_[]<");
+    // These mark a heading, a list or a quote, but only at the start.
+    if text.starts_with(['#', '-', '+', '>']) {
+        return format!("\\{escaped}");
+    }
+    escaped
+}
+
 /// An image title goes inside the link's double quotes.
 fn escape_title(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    for character in title.chars() {
-        match character {
-            '\\' | '"' => {
-                out.push('\\');
-                out.push(character);
-            }
-            '\n' | '\r' => out.push(' '),
-            other => out.push(other),
-        }
-    }
-    out
+    escape(title, r#"\""#)
 }
 
 /// Alt text goes between `![` and `]`: brackets, backslashes and the inline markers that would
 /// change how the text reads back are escaped, and line breaks become spaces.
 fn escape_alt(alt: &str) -> String {
-    let mut out = String::with_capacity(alt.len() + 4);
-    for character in alt.chars() {
-        match character {
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '!' => {
-                out.push('\\');
-                out.push(character);
-            }
-            '\n' | '\r' => out.push(' '),
-            other => out.push(other),
-        }
-    }
-    out
+    escape(alt, r"\`*_[]<!")
 }
 
 #[cfg(test)]

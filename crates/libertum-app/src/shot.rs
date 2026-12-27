@@ -19,7 +19,7 @@ pub fn target() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// A task that fires [`Message::ScreenshotDue`] after the delay; none when the hook is off.
+/// A task that fires [`Message::ScreenshotDue`] after the delay. None when the hook is off.
 pub fn start() -> Option<Task<Message>> {
     target()?;
     let seconds = std::env::var("LIBERTUM_SCREENSHOT_DELAY")

@@ -16,7 +16,7 @@ pub enum MediaLoadError {
     Media(#[from] MediaError),
 }
 
-/// Wraps image bytes for the model. PNG and JPEG are kept byte for byte; other decodable
+/// Wraps image bytes for the model. PNG and JPEG are kept byte for byte. Other decodable
 /// formats are re-encoded as PNG.
 pub fn media_from_bytes(bytes: Vec<u8>) -> Result<Arc<Media>, MediaLoadError> {
     match Media::new(bytes.clone()) {
@@ -24,25 +24,25 @@ pub fn media_from_bytes(bytes: Vec<u8>) -> Result<Arc<Media>, MediaLoadError> {
         Err(MediaError::UnknownFormat) => {
             let decoded = image::load_from_memory(&bytes)
                 .map_err(|error| MediaLoadError::Decode(error.to_string()))?;
-            let mut png = Vec::new();
-            decoded
-                .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-                .map_err(|error| MediaLoadError::Decode(error.to_string()))?;
-            Ok(Arc::new(Media::new(png)?))
+            encode_png(&decoded)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn encode_png(image: &image::DynamicImage) -> Result<Arc<Media>, MediaLoadError> {
+    let mut png = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|error| MediaLoadError::Decode(error.to_string()))?;
+    Ok(Arc::new(Media::new(png)?))
 }
 
 /// Encodes straight RGBA pixels as a PNG [`Media`] (tests, fixtures and examples).
 pub fn png_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Arc<Media>, MediaLoadError> {
     let buffer = image::RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| MediaLoadError::Decode("pixel buffer size mismatch".to_owned()))?;
-    let mut png = Vec::new();
-    buffer
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|error| MediaLoadError::Decode(error.to_string()))?;
-    Ok(Arc::new(Media::new(png)?))
+    encode_png(&buffer.into())
 }
 
 /// A small real PNG (a two-colour checker) for tests and samples.

@@ -8,9 +8,9 @@
 //! manifest.json            format, version, generator, feature list, part list
 //! document.json            the model, one-to-one
 //! view.json                pageless and zoom (the interchange formats have nowhere for it)
-//! checklist.json           the story checklist; only written when it has items
-//! characters.json          the saved characters and the story's fandoms; only written when there are some
-//! audio.json               the story's music and audio links; only written when there are some
+//! checklist.json           the story checklist. Only written when it has items
+//! characters.json          the saved characters and the story's fandoms. Only written when there are some
+//! audio.json               the story's music and audio links. Only written when there are some
 //! audio/<hash>.<ext>       one entry per distinct audio copy the writer chose to keep
 //! media/<hash>.<ext>       one entry per distinct image, named by the model's media hash
 //! extensions/<name>        opaque entries a newer build wrote, kept byte for byte
@@ -21,12 +21,15 @@
 //! can be compared by hash. Image bytes stay out of `document.json`: the model stores an
 //! image's hash there and the bytes live in `media/`, so an edit never rewrites image data.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use libertum_model::{AudioCopy, AudioFormat, Characters, Checklist, Document, Media, Soundtrack};
+use libertum_model::{
+    AudioCopy, AudioFormat, Characters, Checklist, Document, Media, Paragraph, Soundtrack,
+};
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
@@ -131,14 +134,7 @@ pub struct Native {
 impl Native {
     /// A document with the default view state.
     pub fn new(document: Document) -> Self {
-        Self {
-            document,
-            view: ViewState::default(),
-            checklist: Checklist::default(),
-            characters: Characters::default(),
-            audio: Soundtrack::default(),
-            extensions: BTreeMap::new(),
-        }
+        Self::with_view(document, ViewState::default())
     }
 
     pub fn with_view(document: Document, view: ViewState) -> Self {
@@ -213,139 +209,121 @@ impl Native {
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, NativeError> {
-        self.to_bytes_with_level(None)
+        self.package(false)
     }
 
     /// Serialises the package for crash recovery: large documents use fast Deflate (level 1)
-    /// to cut background autosave CPU/battery without changing saved `.lbtd` files.
+    /// and pictures, compressed already, are stored as they are, to cut background autosave
+    /// CPU/battery without changing saved `.lbtd` files.
     pub fn to_recovery_bytes(&self) -> Result<Vec<u8>, NativeError> {
-        let level = (self.document.paragraph_count() >= 2_500).then_some(1);
-        self.to_bytes_with_level(level)
+        self.package(true)
     }
 
-    fn to_bytes_with_level(&self, deflate_level: Option<i64>) -> Result<Vec<u8>, NativeError> {
+    /// The package `bytes` with `view` as the view it records. Every other part is copied as it
+    /// is, still compressed, so this costs little however long the document is.
+    pub fn replace_view(bytes: &[u8], view: &ViewState) -> Result<Vec<u8>, NativeError> {
+        let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+        check_format(&mut archive)?;
+        if matches!(
+            archive.by_name("view.json"),
+            Err(zip::result::ZipError::FileNotFound)
+        ) {
+            let mut native = Self::parse(bytes)?;
+            native.set_view(view.clone());
+            return native.to_bytes();
+        }
+        let options = SimpleFileOptions::default().last_modified_time(DateTime::default());
+        let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(bytes.len())));
+        for index in 0..archive.len() {
+            let part = archive.by_index_raw(index)?;
+            if part.name()? == "view.json" {
+                zip.start_file("view.json", options)?;
+                zip.write_all(&serde_json::to_vec(view)?)?;
+            } else {
+                zip.raw_copy_file(part)?;
+            }
+        }
+        Ok(zip.finish()?.into_inner())
+    }
+
+    fn package(&self, recovery: bool) -> Result<Vec<u8>, NativeError> {
+        let fast = recovery && self.document.paragraph_count() >= 2_500;
         // One entry per distinct image, in hash order.
         let mut media: BTreeMap<u64, Arc<Media>> = BTreeMap::new();
-        for image in self
-            .document
-            .paragraphs()
-            .flat_map(|paragraph| paragraph.images())
-        {
+        for image in self.document.paragraphs().flat_map(Paragraph::images) {
             media
                 .entry(image.media.hash())
                 .or_insert_with(|| image.media.clone());
         }
-        let mut parts = vec![
-            "document.json".to_owned(),
-            "view.json".to_owned(),
-            "manifest.json".to_owned(),
-        ];
+        // A zeroed timestamp and fixed order make the archive byte-identical each save.
+        let stored = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .last_modified_time(DateTime::default());
+        let deflated = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(fast.then_some(1))
+            .last_modified_time(DateTime::default());
+
+        // Everything after the parts every document has.
+        let mut extras: Vec<(String, Cow<'_, [u8]>, SimpleFileOptions)> = Vec::new();
         if !self.checklist.is_empty() {
-            parts.push("checklist.json".to_owned());
+            let json = serde_json::to_vec(&self.checklist)?;
+            extras.push(("checklist.json".to_owned(), json.into(), deflated));
         }
         if !self.characters.is_empty() {
-            parts.push("characters.json".to_owned());
+            let json = serde_json::to_vec(&self.characters)?;
+            extras.push(("characters.json".to_owned(), json.into(), deflated));
         }
         let copies = self.audio.copies();
         if !self.audio.is_empty() {
-            parts.push("audio.json".to_owned());
+            let json = self.audio.to_json();
+            extras.push(("audio.json".to_owned(), json.into(), deflated));
         }
-        parts.extend(
-            copies
-                .values()
-                .map(|copy| format!("audio/{:016x}.{}", copy.hash(), copy.format.extension())),
-        );
-        parts.extend(
-            media
-                .values()
-                .map(|media| format!("media/{:016x}.{}", media.hash(), media.format().extension())),
-        );
-        parts.extend(
-            self.extensions
-                .keys()
-                .map(|name| format!("extensions/{name}")),
-        );
+        for copy in copies.values() {
+            // Already compressed audio gains nothing from deflate.
+            let name = format!("audio/{:016x}.{}", copy.hash(), copy.format.extension());
+            extras.push((name, copy.bytes.as_slice().into(), stored));
+        }
+        for media in media.values() {
+            let name = format!("media/{:016x}.{}", media.hash(), media.format().extension());
+            let options = if recovery { stored } else { deflated };
+            extras.push((name, media.bytes().into(), options));
+        }
+        for (name, bytes) in &self.extensions {
+            extras.push((format!("extensions/{name}"), bytes.into(), deflated));
+        }
+
+        let mut parts = ["document.json", "view.json", "manifest.json"]
+            .map(str::to_owned)
+            .to_vec();
+        parts.extend(extras.iter().map(|(name, ..)| name.clone()));
         let manifest = Manifest {
             format: FORMAT.to_owned(),
             version: VERSION,
             generator: format!("libertum {}", env!("CARGO_PKG_VERSION")),
-            features: FEATURES
-                .iter()
-                .map(|feature| (*feature).to_owned())
-                .collect(),
+            features: FEATURES.map(str::to_owned).to_vec(),
             parts,
         };
 
-        let mut buffer = Cursor::new(Vec::new());
-        {
-            let mut zip = ZipWriter::new(&mut buffer);
-            // A zeroed timestamp and fixed order make the archive byte-identical each save.
-            let stored = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Stored)
-                .last_modified_time(DateTime::default());
-            let deflated = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Deflated)
-                .compression_level(deflate_level)
-                .last_modified_time(DateTime::default());
-            zip.start_file("mimetype", stored)?;
-            zip.write_all(MIMETYPE.as_bytes())?;
-            zip.start_file("manifest.json", deflated)?;
-            zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
-            zip.start_file("document.json", deflated)?;
-            zip.write_all(&serde_json::to_vec(&self.document)?)?;
-            zip.start_file("view.json", deflated)?;
-            zip.write_all(&serde_json::to_vec(&self.view)?)?;
-            if !self.checklist.is_empty() {
-                zip.start_file("checklist.json", deflated)?;
-                zip.write_all(&serde_json::to_vec(&self.checklist)?)?;
-            }
-            if !self.characters.is_empty() {
-                zip.start_file("characters.json", deflated)?;
-                zip.write_all(&serde_json::to_vec(&self.characters)?)?;
-            }
-            if !self.audio.is_empty() {
-                zip.start_file("audio.json", deflated)?;
-                zip.write_all(&self.audio.to_json())?;
-            }
-            for copy in copies.values() {
-                // Already compressed audio gains nothing from deflate.
-                zip.start_file(
-                    format!("audio/{:016x}.{}", copy.hash(), copy.format.extension()),
-                    stored,
-                )?;
-                zip.write_all(&copy.bytes)?;
-            }
-            for media in media.values() {
-                zip.start_file(
-                    format!("media/{:016x}.{}", media.hash(), media.format().extension()),
-                    deflated,
-                )?;
-                zip.write_all(media.bytes())?;
-            }
-            for (name, bytes) in &self.extensions {
-                zip.start_file(format!("extensions/{name}"), deflated)?;
-                zip.write_all(bytes)?;
-            }
-            zip.finish()?;
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("mimetype", stored)?;
+        zip.write_all(MIMETYPE.as_bytes())?;
+        zip.start_file("manifest.json", deflated)?;
+        zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+        zip.start_file("document.json", deflated)?;
+        zip.write_all(&serde_json::to_vec(&self.document)?)?;
+        zip.start_file("view.json", deflated)?;
+        zip.write_all(&serde_json::to_vec(&self.view)?)?;
+        for (name, bytes, options) in extras {
+            zip.start_file(name, options)?;
+            zip.write_all(&bytes)?;
         }
-        Ok(buffer.into_inner())
+        Ok(zip.finish()?.into_inner())
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, NativeError> {
         let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-        if read_entry(&mut archive, "mimetype")?.as_slice() != MIMETYPE.as_bytes() {
-            return Err(NativeError::NotNative);
-        }
-        let manifest: Manifest =
-            serde_json::from_slice(&read_entry(&mut archive, "manifest.json")?)?;
-        if manifest.format != FORMAT {
-            return Err(NativeError::NotNative);
-        }
-        if manifest.version > VERSION {
-            return Err(NativeError::TooNew {
-                found: manifest.version,
-            });
-        }
+        check_format(&mut archive)?;
         let mut document: Document =
             serde_json::from_slice(&read_entry(&mut archive, "document.json")?)?;
         let view = match read_entry(&mut archive, "view.json") {
@@ -356,14 +334,12 @@ impl Native {
         };
 
         // Optional too, and a damaged list never costs the writer the document.
-        let checklist = match read_entry(&mut archive, "checklist.json") {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Checklist::default(),
-        };
-        let characters = match read_entry(&mut archive, "characters.json") {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Characters::default(),
-        };
+        let checklist = read_entry(&mut archive, "checklist.json")
+            .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+            .unwrap_or_default();
+        let characters = read_entry(&mut archive, "characters.json")
+            .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+            .unwrap_or_default();
 
         let audio_json = read_entry(&mut archive, "audio.json").ok();
         let mut audio_copies: BTreeMap<u64, AudioCopy> = BTreeMap::new();
@@ -420,10 +396,9 @@ impl Native {
                 other => NativeError::Damaged(other.to_string()),
             })?;
 
-        let audio = match audio_json {
-            Some(bytes) => Soundtrack::from_json(&bytes, |hash| audio_copies.get(&hash).cloned()),
-            None => Soundtrack::default(),
-        };
+        let audio = audio_json
+            .map(|json| Soundtrack::from_json(&json, |hash| audio_copies.get(&hash).cloned()))
+            .unwrap_or_default();
 
         Ok(Self {
             document,
@@ -434,6 +409,23 @@ impl Native {
             extensions,
         })
     }
+}
+
+/// Refuses a package that is not a Libertum document, or one this build is too old for.
+fn check_format(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<(), NativeError> {
+    if read_entry(archive, "mimetype")?.as_slice() != MIMETYPE.as_bytes() {
+        return Err(NativeError::NotNative);
+    }
+    let manifest: Manifest = serde_json::from_slice(&read_entry(archive, "manifest.json")?)?;
+    if manifest.format != FORMAT {
+        return Err(NativeError::NotNative);
+    }
+    if manifest.version > VERSION {
+        return Err(NativeError::TooNew {
+            found: manifest.version,
+        });
+    }
+    Ok(())
 }
 
 fn read_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Vec<u8>, NativeError> {

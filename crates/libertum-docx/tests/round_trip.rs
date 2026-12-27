@@ -1745,6 +1745,27 @@ fn a_heading_styled_paragraph_gets_its_outline_level_from_the_style() {
     );
 }
 
+#[test]
+fn an_absurd_outline_level_is_held_to_the_last_one() {
+    let level = |written: &str| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:outlineLvl w:val="{written}"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#
+        );
+        let docx = Docx::parse(&body_package(&body)).expect("parse");
+        docx.document()
+            .paragraphs()
+            .next()
+            .unwrap()
+            .props
+            .outline_level
+    };
+    assert_eq!(level("0"), Some(1));
+    assert_eq!(level("8"), Some(9));
+    // 255 overflowed, and 256 came out as a chapter.
+    assert_eq!(level("255"), Some(9));
+    assert_eq!(level("256"), Some(9));
+}
+
 // ------------------------------------------------------------------ table of contents
 
 fn word_toc_fixture() -> Vec<u8> {

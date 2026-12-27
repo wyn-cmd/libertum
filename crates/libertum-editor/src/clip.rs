@@ -6,11 +6,14 @@
 //! the clip's text, so a copy inside Libertum keeps everything and a copy from anywhere else
 //! pastes as plain text.
 
-use std::time::Instant;
+use std::collections::HashSet;
+use std::ops::Range;
 
-use libertum_model::{BlockId, Bookmark, ChangeSet, EditKind, Operation, Paragraph, StyleId};
+use libertum_model::{BlockId, ChangeSet, Operation, Paragraph};
 
-use super::{DocPosition, EditBuilder, Editor, EditorError, Selection, normalise_newlines};
+use super::{
+    Adopter, DocPosition, EditBuilder, Editor, EditorError, normalise_newlines, style_names,
+};
 
 /// A copied stretch of the document: one paragraph per block the selection touched, the first
 /// and last cut to the selection, with the plain text the clipboard holds for it.
@@ -40,44 +43,34 @@ impl Clip {
     }
 }
 
-/// The part of `paragraph` from `from` to `to`, with everything anchored in it.
-fn slice(paragraph: &Paragraph, from: usize, to: usize) -> Paragraph {
-    let to = to.min(paragraph.len());
-    let from = from.min(to);
+/// The part `range` of `paragraph`, with everything anchored in it.
+fn slice(paragraph: &Paragraph, range: Range<usize>) -> Paragraph {
+    let to = range.end.min(paragraph.len());
+    let from = range.start.min(to);
     let mut work = paragraph.clone();
     let _ = work.split_off(to, BlockId(0), None);
     work.split_off(from, BlockId(0), Some(paragraph.props))
 }
 
+/// `own` followed by `added`, each of those moved along by `shift`.
+fn joined<T: Clone>(own: &[T], added: &[T], shift: impl Fn(&mut T)) -> Vec<T> {
+    let mut all = own.to_vec();
+    all.extend_from_slice(added);
+    all[own.len()..].iter_mut().for_each(shift);
+    all
+}
+
 impl Editor {
     /// Copies the selection with its formatting. `None` for a caret.
     pub fn copy_clip(&self) -> Option<Clip> {
-        let (start, end) = self.ordered_selection()?;
-        if start == end {
-            return None;
-        }
-        let plain = self.selected_text()?;
-        let first = self.doc.index_of(start.block)?;
-        let last = self.doc.index_of(end.block)?;
-        let mut paragraphs = Vec::with_capacity(last - first + 1);
-        for i in first..=last {
-            let paragraph = self.doc.paragraph_at(i)?;
-            let from = if i == first { start.offset } else { 0 };
-            let to = if i == last {
-                end.offset
-            } else {
-                paragraph.len()
-            };
-            paragraphs.push(slice(paragraph, from, to));
-        }
-        let style_names = (0..)
-            .map_while(|i| self.doc.styles.get(StyleId(i)))
-            .map(|style| style.name.to_ascii_lowercase())
-            .collect();
+        let (start, end) = self.selected_range()?;
         Some(Clip {
-            plain,
-            paragraphs,
-            style_names,
+            plain: self.selected_text()?,
+            paragraphs: self
+                .pieces(start, end)
+                .map(|(paragraph, range)| slice(paragraph, range))
+                .collect(),
+            style_names: style_names(&self.doc),
         })
     }
 
@@ -85,51 +78,18 @@ impl Editor {
     /// becomes Body), lists moved to a group of their own, no contents entries or section
     /// starts, and no bookmark whose name is taken or cross-reference to one that is missing.
     fn prepare_clip(&self, clip: &Clip) -> Vec<Paragraph> {
-        let names: Vec<String> = (0..)
-            .map_while(|i| self.doc.styles.get(StyleId(i)))
-            .map(|style| style.name.to_ascii_lowercase())
-            .collect();
-        let style_for = |id: StyleId| {
-            clip.style_names
-                .get(id.0 as usize)
-                .and_then(|name| names.iter().position(|n| n == name))
-                .map_or(StyleId::BODY, |i| StyleId(i as u32))
-        };
-        let list_shift = self.doc.max_list_group() + 1;
-        let mut taken: std::collections::HashSet<String> = self
-            .doc
-            .paragraphs()
-            .flat_map(|p| p.bookmarks().iter().map(|b| b.name.to_ascii_lowercase()))
-            .collect();
-        let existing = taken.clone();
+        let mut adopter = Adopter::new(&self.doc, &clip.style_names);
+        let existing: HashSet<String> = adopter.bookmarks.clone();
         clip.paragraphs
             .iter()
             .map(|source| {
                 let mut p = source.clone();
-                let mut props = p.props;
-                props.style = style_for(props.style);
-                props.outline_level = self.doc.styles.outline_level(props.style);
-                props.toc_target = None;
-                props.section_start = false;
-                if let Some(list) = &mut props.list {
-                    list.group = list.group.saturating_add(list_shift);
-                }
-                p.props = props;
-                let kept: Vec<Bookmark> = p
-                    .bookmarks()
-                    .iter()
-                    .filter(|b| taken.insert(b.name.to_ascii_lowercase()))
-                    .cloned()
-                    .collect();
-                if kept.len() != p.bookmarks().len() {
-                    p.set_bookmarks(kept);
-                }
-                let refs: Vec<_> = p
-                    .cross_refs()
-                    .iter()
-                    .filter(|r| existing.contains(&r.target.to_ascii_lowercase()))
-                    .cloned()
-                    .collect();
+                adopter.adopt(&mut p);
+                p.props.outline_level = self.doc.styles.outline_level(p.props.style);
+                p.props.toc_target = None;
+                p.props.section_start = false;
+                let mut refs = p.cross_refs().to_vec();
+                refs.retain(|r| existing.contains(&r.target.to_ascii_lowercase()));
                 if refs.len() != p.cross_refs().len() {
                     p.set_cross_refs(refs);
                 }
@@ -146,106 +106,57 @@ impl Editor {
         at: DocPosition,
         piece: &Paragraph,
     ) -> Result<usize, EditorError> {
-        let block = at.block;
-        let offset = at.offset;
-        if !piece.text().is_empty() {
-            b.apply(
-                &mut self.doc,
-                Operation::InsertText {
-                    block,
-                    offset,
-                    text: piece.text().to_owned(),
-                    format: Some(piece.runs().to_vec()),
-                },
-            )?;
-        }
+        let DocPosition { block, offset } = at;
+        let runs = Some(piece.runs().to_vec());
+        b.insert(&mut self.doc, at, piece.text(), runs)?;
         let Some(target) = self.doc.paragraph(block) else {
             return Ok(piece.len());
         };
+        let moved = |range: &mut Range<usize>| *range = range.start + offset..range.end + offset;
+        let mut anchored = Vec::new();
         if !piece.notes().is_empty() {
-            let mut notes = target.notes().to_vec();
-            notes.extend(piece.notes().iter().cloned().map(|mut note| {
-                note.offset += offset;
-                note
-            }));
-            notes.sort_by_key(|note| note.offset);
-            b.apply(&mut self.doc, Operation::SetNotes { block, notes })?;
+            let notes = joined(target.notes(), piece.notes(), |n| n.offset += offset);
+            anchored.push(Operation::SetNotes { block, notes });
         }
-        let Some(target) = self.doc.paragraph(block) else {
-            return Ok(piece.len());
-        };
         if !piece.links().is_empty() {
-            let mut links = target.links().to_vec();
-            links.extend(piece.links().iter().cloned().map(|mut link| {
-                link.range = link.range.start + offset..link.range.end + offset;
-                link
-            }));
-            b.apply(&mut self.doc, Operation::SetLinks { block, links })?;
+            let links = joined(target.links(), piece.links(), |l| moved(&mut l.range));
+            anchored.push(Operation::SetLinks { block, links });
         }
-        let Some(target) = self.doc.paragraph(block) else {
-            return Ok(piece.len());
-        };
         if !piece.images().is_empty() {
-            let mut images = target.images().to_vec();
-            images.extend(piece.images().iter().cloned().map(|mut image| {
-                image.offset += offset;
-                image
-            }));
-            b.apply(&mut self.doc, Operation::SetImages { block, images })?;
+            let images = joined(target.images(), piece.images(), |i| i.offset += offset);
+            anchored.push(Operation::SetImages { block, images });
         }
-        let Some(target) = self.doc.paragraph(block) else {
-            return Ok(piece.len());
-        };
         if !piece.ruby().is_empty() {
-            let mut ruby = target.ruby().to_vec();
-            ruby.extend(piece.ruby().iter().cloned().map(|mut r| {
-                r.range = r.range.start + offset..r.range.end + offset;
-                r
-            }));
-            b.apply(&mut self.doc, Operation::SetRuby { block, ruby })?;
+            let ruby = joined(target.ruby(), piece.ruby(), |r| moved(&mut r.range));
+            anchored.push(Operation::SetRuby { block, ruby });
         }
-        let Some(target) = self.doc.paragraph(block) else {
-            return Ok(piece.len());
-        };
         if !piece.date_fields().is_empty() {
-            let mut date_fields = target.date_fields().to_vec();
-            date_fields.extend(piece.date_fields().iter().cloned().map(|mut f| {
-                f.range = f.range.start + offset..f.range.end + offset;
-                f
-            }));
-            b.apply(
-                &mut self.doc,
-                Operation::SetDateTimeFields { block, date_fields },
-            )?;
+            let date_fields = joined(target.date_fields(), piece.date_fields(), |f| {
+                moved(&mut f.range);
+            });
+            anchored.push(Operation::SetDateTimeFields { block, date_fields });
         }
-        let Some(target) = self.doc.paragraph(block) else {
-            return Ok(piece.len());
-        };
         if !piece.cross_refs().is_empty() {
-            let mut cross_refs = target.cross_refs().to_vec();
-            cross_refs.extend(piece.cross_refs().iter().cloned().map(|mut r| {
-                r.range = r.range.start + offset..r.range.end + offset;
-                r
-            }));
-            b.apply(&mut self.doc, Operation::SetCrossRefs { block, cross_refs })?;
+            let cross_refs = joined(target.cross_refs(), piece.cross_refs(), |r| {
+                moved(&mut r.range);
+            });
+            anchored.push(Operation::SetCrossRefs { block, cross_refs });
         }
-        let Some(target) = self.doc.paragraph(block) else {
-            return Ok(piece.len());
-        };
         if !piece.bookmarks().is_empty() {
-            let mut bookmarks = target.bookmarks().to_vec();
-            bookmarks.extend(piece.bookmarks().iter().cloned().map(|mut m| {
+            let bookmarks = joined(target.bookmarks(), piece.bookmarks(), |m| {
                 m.offset += offset;
-                m
-            }));
-            b.apply(&mut self.doc, Operation::SetBookmarks { block, bookmarks })?;
+            });
+            anchored.push(Operation::SetBookmarks { block, bookmarks });
+        }
+        for op in anchored {
+            b.apply(&mut self.doc, op)?;
         }
         Ok(piece.len())
     }
 
     /// Pastes a clip at the caret, replacing the selection, as one undoable step. The first
-    /// paragraph joins the paragraph at the caret and keeps that paragraph's style; whole
-    /// paragraphs in between keep their own; the last one joins the text after the caret. Into
+    /// paragraph joins the paragraph at the caret and keeps that paragraph's style. Whole
+    /// paragraphs in between keep their own. The last one joins the text after the caret. Into
     /// an empty paragraph, the first paragraph's own style comes along too. The caret ends
     /// after the pasted text.
     pub fn paste_clip(&mut self, clip: &Clip) -> Result<ChangeSet, EditorError> {
@@ -258,47 +169,23 @@ impl Editor {
         let mut caret = self.delete_selection_into(&mut b)?;
         let tail_props = self.split_tail_props(caret);
         let count = pieces.len();
-        if count > 1
-            && self
-                .doc
-                .paragraph(caret.block)
-                .is_some_and(|p| p.is_empty())
-        {
-            b.apply(
-                &mut self.doc,
-                Operation::SetParaProps {
-                    block: caret.block,
-                    props: pieces[0].props,
-                },
-            )?;
+        let block = caret.block;
+        if count > 1 && self.paragraph_text(block).is_some_and(str::is_empty) {
+            let props = pieces[0].props;
+            b.apply(&mut self.doc, Operation::SetParaProps { block, props })?;
         }
-        for (index, piece) in pieces.iter().enumerate() {
-            if index > 0 {
-                let new_id = self.doc.alloc_id();
-                let props = if index + 1 == count {
-                    tail_props
-                } else {
-                    Some(piece.props)
-                };
-                b.apply(
-                    &mut self.doc,
-                    Operation::SplitBlock {
-                        block: caret.block,
-                        offset: caret.offset,
-                        new_id,
-                        props,
-                    },
-                )?;
-                caret = DocPosition {
-                    block: new_id,
-                    offset: 0,
-                };
+        self.batched(|ed| {
+            for (index, piece) in pieces.iter().enumerate() {
+                if index > 0 {
+                    let last = index + 1 == count;
+                    let props = if last { tail_props } else { Some(piece.props) };
+                    caret = ed.split_block(&mut b, caret, props)?;
+                }
+                caret.offset += ed.insert_piece(&mut b, caret, piece)?;
             }
-            caret.offset += self.insert_piece(&mut b, caret, piece)?;
-        }
-        self.selection = Selection::caret(caret);
-        self.preferred_x = None;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+            Ok::<_, EditorError>(())
+        })?;
+        self.place_caret(caret);
+        self.commit(b)
     }
 }

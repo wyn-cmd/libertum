@@ -64,8 +64,7 @@ use crate::settings::Settings;
 ///
 /// The window is always composited on the GPU when one exists: Iced's tiny-skia compositor
 /// measured ~15 fps while scrolling (docs/spikes.md), so it is only a last-resort fallback.
-/// The Graphics acceleration setting does not affect this; it only picks the page renderer
-/// (CPU raster vs vello).
+/// Pages themselves are always drawn on the CPU.
 ///
 /// Iced 0.14's `iced_renderer::fallback::Compositor` reads the `ICED_BACKEND` environment
 /// variable: a comma-separated, ordered list of backend names (`wgpu`, `tiny-skia`). There is
@@ -103,7 +102,7 @@ fn prefer_low_power_gpu() {
     tracing::info!("graphics power preference set to low");
 }
 
-/// Picks Vulkan when the machine has a Vulkan GPU, otherwise OpenGL (Linux and other Unix; macOS
+/// Picks Vulkan when the machine has a Vulkan GPU, otherwise OpenGL (Linux and other Unix, macOS
 /// uses Metal and Windows is handled by [`limit_wgpu_backends`]).
 ///
 /// Left to itself wgpu loads every backend and may pick either for the same GPU. Vulkan is the
@@ -145,7 +144,7 @@ fn prefer_vulkan_else_opengl() {
 /// Iced 0.14 asks wgpu for every backend unless `WGPU_BACKEND` is set, and each backend loads
 /// its driver. Measured on the development laptop (500-page document at rest): all backends
 /// 279 MB, Vulkan and DX12 only 227 MB. OpenGL on Windows is only a last resort for GPUs
-/// without Vulkan or DX12; those fall through to the tiny-skia compositor. A value the user
+/// without Vulkan or DX12. Those fall through to the tiny-skia compositor. A value the user
 /// has already exported is respected, and other platforms are untouched.
 fn limit_wgpu_backends() {
     #[cfg(windows)]
@@ -233,7 +232,7 @@ fn window_settings() -> window::Settings {
     }
 }
 
-/// The window's application id on Linux; it must equal the desktop entry's file name (without
+/// The window's application id on Linux. It must equal the desktop entry's file name (without
 /// `.desktop`) and its `StartupWMClass`.
 #[cfg(target_os = "linux")]
 const LINUX_APPLICATION_ID: &str = "libertum";
@@ -355,6 +354,7 @@ fn main() -> iced::Result {
     .title(App::title)
     .default_font(platform_font())
     .theme(App::theme)
+    .style(App::style)
     .subscription(App::subscription)
     .window(window_settings())
     // Iced's window-wide 4x MSAA only smooths `canvas` geometry, and Libertum draws none:

@@ -1,7 +1,7 @@
 //! Corrections made while typing, and the record that lets the writer see and undo each one.
 //!
 //! A rule looks at the word that was just finished and may give another spelling of it. [`RULES`]
-//! lists them; `App::type_text` runs them, and everything after that (the undo step, the dotted
+//! lists them. `App::type_text` runs them, and everything after that (the undo step, the dotted
 //! line, the right-click menu, the switch in Settings) is the same for all of them. To add one:
 //! a [`Kind`], its labels, its setting in `Settings::corrects`, and its line in [`RULES`].
 //!
@@ -257,7 +257,7 @@ impl Correction {
     }
 }
 
-/// The most corrections remembered; the oldest go first.
+/// The most corrections remembered. The oldest go first.
 const MAX_KEPT: usize = 256;
 
 /// The corrections made in the open document since it was opened. They are not saved with it.

@@ -1,17 +1,19 @@
 //! Parsing Markdown into the model, and recording the source of every top-level block.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::mem::discriminant;
 use std::path::Path;
 use std::sync::Arc;
 
-use comrak::nodes::{AstNode, ListDelimType, ListType, NodeValue, TableAlignment};
+use comrak::nodes::{
+    AstNode, ListDelimType, ListType, NodeList, NodeTaskItem, NodeValue, TableAlignment,
+};
 use comrak::{Arena, Options, parse_document};
-use libertum_formats_common::media::media_from_bytes;
+use libertum_formats_common::{colour, media::media_from_bytes, percent_decode};
 use libertum_model::{
-    Align, Block, BlockId, Borders, CharFormat, Document, InlineImage, Link, ListItem, ListStyle,
-    MAX_LIST_LEVEL, Media, ParaFormat, ParaProps, Paragraph, ParagraphStyle, Run, StyleId,
-    StyleSheet, Table, TableBorders, TableCell, TableRow, VerticalAlign,
+    Align, Block, BlockId, BorderSides, Borders, CharFormat, Document, InlineImage, Link, ListItem,
+    ListStyle, MAX_LIST_LEVEL, Media, ParaFormat, ParaProps, Paragraph, ParagraphStyle, Run,
+    StyleId, StyleSheet, Table, TableBorders, TableCell, TableRow, VerticalAlign,
 };
 
 use crate::MarkdownError;
@@ -22,14 +24,6 @@ pub(crate) const IMAGE_READING_WIDTH_PT: f32 = 420.0;
 
 /// Largest image file read from disk, bytes. A larger file is left as text with a warning.
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-
-/// One hyperlink in a paragraph's text, kept so an edited paragraph can write it back.
-#[derive(Clone, Debug)]
-pub(crate) struct LinkSpan {
-    pub range: Range<usize>,
-    pub url: String,
-    pub title: String,
-}
 
 /// A fenced code block as it was written, for re-serialising an edited one.
 #[derive(Clone, Debug)]
@@ -54,7 +48,7 @@ pub(crate) struct Hints {
     /// place in the model, and an edited block must write it back.
     pub image_titles: HashMap<String, String>,
     /// The address of a link wrapped around an image, by the image's target. Such a link has
-    /// no text of its own, so it cannot be a [`LinkSpan`].
+    /// no text of its own, so it cannot be a [`Link`].
     pub image_links: HashMap<String, String>,
 }
 
@@ -122,7 +116,7 @@ pub(crate) fn parse(
     let arena = Arena::new();
     let root = parse_document(&arena, source, &options);
 
-    let mut builder = Builder::new(base_dir.map(Path::to_path_buf));
+    let mut builder = Builder::new(base_dir);
     let mut groups = Vec::new();
     let top: Vec<&AstNode> = root.children().collect();
     let starts: Vec<usize> = top
@@ -133,9 +127,7 @@ pub(crate) fn parse(
     for (index, node) in top.iter().enumerate() {
         let before = builder.blocks.len();
         let blocks = builder.build_block(node, 0);
-        for block in blocks {
-            builder.blocks.push(block);
-        }
+        builder.blocks.extend(blocks);
         if builder.blocks.len() == before {
             // Every top-level node keeps one model block, so source slices stay aligned.
             let paragraph = builder.raw_paragraph("");
@@ -159,7 +151,13 @@ pub(crate) fn parse(
         Some(&start) if start <= source.len() => format!("{bom}{}", &source[..start]),
         _ => format!("{bom}{source}"),
     };
-    let conventions = builder.detect_conventions(source);
+    let conventions = Conventions {
+        emphasis: detect_emphasis(source),
+        bullet: builder.first_bullet.unwrap_or('-'),
+        fence: builder.first_fence.unwrap_or('`'),
+        ordered_delim: builder.first_delim.unwrap_or('.'),
+        setext: builder.first_setext.unwrap_or(false),
+    };
 
     let mut document = Document::from_blocks(builder.blocks);
     document.styles = builder.styles;
@@ -177,23 +175,21 @@ fn line_offset(source: &str, line: usize) -> usize {
     if line <= 1 {
         return 0;
     }
-    let mut current = 1usize;
-    for (index, _) in source.match_indices('\n') {
-        current += 1;
-        if current == line {
-            return index + 1;
-        }
-    }
-    source.len()
+    let mut breaks = source.match_indices('\n');
+    breaks
+        .nth(line - 2)
+        .map_or(source.len(), |(index, _)| index + 1)
 }
 
-struct Builder {
+struct Builder<'b> {
     blocks: Vec<Block>,
     styles: StyleSheet,
     next_id: u64,
     next_group: u64,
     warnings: Vec<String>,
-    base_dir: Option<std::path::PathBuf>,
+    /// Where relative image targets are resolved from (`None` when the source has no folder,
+    /// so no image is loaded).
+    base_dir: Option<&'b Path>,
     hints: Hints,
     first_setext: Option<bool>,
     first_bullet: Option<char>,
@@ -204,8 +200,8 @@ struct Builder {
     rule_style: StyleId,
 }
 
-impl Builder {
-    fn new(base_dir: Option<std::path::PathBuf>) -> Self {
+impl<'b> Builder<'b> {
+    fn new(base_dir: Option<&'b Path>) -> Self {
         let mut styles = StyleSheet::default();
         let code_style = add_style(
             &mut styles,
@@ -241,9 +237,9 @@ impl Builder {
                 space_before_pt: Some(2.0),
                 space_after_pt: Some(10.0),
                 borders: Some(Borders {
-                    sides: libertum_model::BorderSides {
+                    sides: BorderSides {
                         bottom: true,
-                        ..libertum_model::BorderSides::NONE
+                        ..BorderSides::NONE
                     },
                     width_pt: 0.75,
                     colour: [150, 150, 150, 255],
@@ -282,17 +278,6 @@ impl Builder {
         }
     }
 
-    fn detect_conventions(&self, source: &str) -> Conventions {
-        let emphasis = detect_emphasis(source);
-        Conventions {
-            emphasis,
-            bullet: self.first_bullet.unwrap_or('-'),
-            fence: self.first_fence.unwrap_or('`'),
-            ordered_delim: self.first_delim.unwrap_or('.'),
-            setext: self.first_setext.unwrap_or(false),
-        }
-    }
-
     fn paragraph(&mut self, text: String, runs: Vec<Run>, mut props: ParaProps) -> Paragraph {
         if props.format.space_after_pt.is_none() {
             props.format.space_after_pt = Some(6.0);
@@ -311,15 +296,12 @@ impl Builder {
     fn build_block<'a>(&mut self, node: &'a AstNode<'a>, quote_depth: u8) -> Vec<Block> {
         let value = node.data().value.clone();
         match value {
-            NodeValue::Paragraph => vec![Block::Paragraph(self.inline_paragraph(
-                node,
-                self.body_props(quote_depth),
-                None,
-            ))],
+            NodeValue::Paragraph => {
+                let props = body_props(quote_depth);
+                vec![Block::Paragraph(self.inline_paragraph(node, props, None))]
+            }
             NodeValue::Heading(heading) => {
-                if self.first_setext.is_none() {
-                    self.first_setext = Some(heading.setext);
-                }
+                self.first_setext.get_or_insert(heading.setext);
                 let level = heading.level.clamp(1, 9);
                 let style = match level {
                     1 => StyleId::HEADING_1,
@@ -338,71 +320,55 @@ impl Builder {
                     style: self.rule_style,
                     ..ParaProps::default()
                 };
-                vec![Block::Paragraph(self.paragraph(
-                    String::new(),
-                    Vec::new(),
-                    props,
-                ))]
+                let rule = self.paragraph(String::new(), Vec::new(), props);
+                vec![Block::Paragraph(rule)]
             }
-            NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => {
-                let mut out = Vec::new();
-                for child in node.children() {
-                    out.extend(self.build_block(child, quote_depth.saturating_add(1)));
-                }
-                out
-            }
+            NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => node
+                .children()
+                .flat_map(|child| self.build_block(child, quote_depth.saturating_add(1)))
+                .collect(),
             NodeValue::List(list) => self.build_list(node, &list, 0, quote_depth, None),
             NodeValue::Item(_) | NodeValue::TaskItem(_) => {
-                self.build_list(node, &empty_list(), 0, quote_depth, None)
+                let list = NodeList {
+                    bullet_char: b'-',
+                    ..NodeList::default()
+                };
+                self.build_list(node, &list, 0, quote_depth, None)
             }
             NodeValue::Table(_) => vec![Block::Table(self.build_table(node))],
             NodeValue::CodeBlock(code) => {
-                if self.first_fence.is_none() {
-                    self.first_fence = Some(code.fence_char as char);
-                }
+                let first_fence = *self.first_fence.get_or_insert(code.fence_char as char);
                 self.warn("a code block is shown as a single paragraph; its original fences are kept until it is edited");
-                let text = code.literal.replace(['\n', '\r'], " ").trim().to_owned();
+                let text = one_line(&code.literal);
                 let props = ParaProps {
                     style: self.code_style,
                     ..ParaProps::default()
                 };
                 let paragraph = self.paragraph(text.clone(), Vec::new(), props);
-                let fence_char = if code.fenced {
-                    code.fence_char as char
+                let (fence_char, fence_len) = if code.fenced {
+                    (code.fence_char as char, code.fence_length.max(3))
                 } else {
-                    self.first_fence.unwrap_or('`')
+                    (first_fence, 3)
                 };
                 self.hints.code.insert(
                     paragraph.id,
                     CodeMeta {
                         fence_char,
-                        fence_len: if code.fenced {
-                            code.fence_length.max(3)
-                        } else {
-                            3
-                        },
-                        info: code.info.clone(),
-                        literal: code.literal.clone(),
+                        fence_len,
+                        info: code.info,
+                        literal: code.literal,
                         shown: text,
                     },
                 );
                 vec![Block::Paragraph(paragraph)]
             }
             NodeValue::HtmlBlock(html) => {
-                let text = html.literal.replace(['\n', '\r'], " ").trim().to_owned();
-                let props = ParaProps {
-                    style: self.raw_style,
-                    ..ParaProps::default()
-                };
-                vec![Block::Paragraph(self.paragraph(text, Vec::new(), props))]
+                vec![Block::Paragraph(
+                    self.raw_paragraph(&one_line(&html.literal)),
+                )]
             }
             NodeValue::FrontMatter(front) => {
-                let text = front.replace(['\n', '\r'], " ").trim().to_owned();
-                let props = ParaProps {
-                    style: self.raw_style,
-                    ..ParaProps::default()
-                };
-                vec![Block::Paragraph(self.paragraph(text, Vec::new(), props))]
+                vec![Block::Paragraph(self.raw_paragraph(&one_line(&front)))]
             }
             NodeValue::FootnoteDefinition(footnote) => {
                 let mut out = Vec::new();
@@ -431,21 +397,6 @@ impl Builder {
         }
     }
 
-    fn body_props(&self, quote_depth: u8) -> ParaProps {
-        if quote_depth == 0 {
-            return ParaProps::default();
-        }
-        let indent = 36.0 + f32::from(quote_depth.saturating_sub(1)) * 18.0;
-        ParaProps {
-            style: StyleId::QUOTE,
-            format: ParaFormat {
-                indent_left_pt: Some(indent),
-                ..ParaFormat::default()
-            },
-            ..ParaProps::default()
-        }
-    }
-
     fn inline_paragraph<'a>(
         &mut self,
         node: &'a AstNode<'a>,
@@ -456,18 +407,8 @@ impl Builder {
         if let Some(prefix) = prefix {
             text.push(prefix, &CharFormat::default());
         }
-        self.read_inline(node, &mut text);
+        self.inline_text(node, &CharFormat::default(), &mut text);
         self.finish(text, props)
-    }
-
-    fn read_inline<'a>(&mut self, node: &'a AstNode<'a>, out: &mut TextBuf) {
-        let mut cx = InlineCx {
-            warnings: &mut self.warnings,
-            base_dir: self.base_dir.as_deref(),
-            image_titles: &mut self.hints.image_titles,
-            image_links: &mut self.hints.image_links,
-        };
-        inline_text(node, &CharFormat::default(), out, &mut cx);
     }
 
     /// Builds the paragraph for read inline content: text, runs, images, and the links
@@ -484,12 +425,7 @@ impl Builder {
             paragraph.set_images(images);
         }
         if !links.is_empty() {
-            paragraph.set_links(
-                links
-                    .into_iter()
-                    .map(|span| Link::new(span.range, span.url).with_title(span.title))
-                    .collect(),
-            );
+            paragraph.set_links(links);
         }
         paragraph
     }
@@ -497,37 +433,31 @@ impl Builder {
     fn build_list<'a>(
         &mut self,
         node: &'a AstNode<'a>,
-        list: &comrak::nodes::NodeList,
+        list: &NodeList,
         level: u8,
         quote_depth: u8,
         group: Option<u64>,
     ) -> Vec<Block> {
-        if self.first_bullet.is_none() && list.list_type == ListType::Bullet {
-            self.first_bullet = Some(list.bullet_char as char);
-        }
-        if self.first_delim.is_none() && list.list_type == ListType::Ordered {
-            self.first_delim = Some(match list.delimiter {
-                ListDelimType::Paren => ')',
-                ListDelimType::Period => '.',
-            });
-        }
         let group = group.unwrap_or_else(|| {
             let group = self.next_group;
             self.next_group += 1;
             group
         });
-        let style = if list.list_type == ListType::Ordered {
-            ListStyle::Numbered
-        } else {
-            ListStyle::Bullet
-        };
         let level = level.min(MAX_LIST_LEVEL);
-        if list.list_type == ListType::Ordered {
+        let style = if list.list_type == ListType::Ordered {
+            self.first_delim.get_or_insert(match list.delimiter {
+                ListDelimType::Paren => ')',
+                ListDelimType::Period => '.',
+            });
             self.hints
                 .list_starts
                 .entry((group, level))
                 .or_insert(list.start);
-        }
+            ListStyle::Numbered
+        } else {
+            self.first_bullet.get_or_insert(list.bullet_char as char);
+            ListStyle::Bullet
+        };
         let item = ListItem {
             style,
             level,
@@ -544,35 +474,21 @@ impl Builder {
         };
 
         for item_node in children {
-            let mut prefix = None;
-            if let NodeValue::TaskItem(task) = &item_node.data().value {
-                prefix = Some(if task.symbol.is_some() {
-                    "[x] ".to_owned()
-                } else {
-                    "[ ] ".to_owned()
-                });
-            }
-            let mut first = true;
+            // The tick box goes in front of the item's first paragraph.
+            let mut prefix = match &item_node.data().value {
+                NodeValue::TaskItem(task) => Some(tick_box(task)),
+                _ => None,
+            };
             let mut made = false;
             for child in item_node.children() {
                 match &child.data().value {
                     NodeValue::Paragraph => {
-                        let props = if quote_depth > 0 {
-                            self.body_props(quote_depth)
-                        } else {
-                            ParaProps::default()
-                        };
                         let props = ParaProps {
                             list: Some(item),
-                            ..props
+                            ..body_props(quote_depth)
                         };
-                        let prefix = if first { prefix.take() } else { None };
-                        out.push(Block::Paragraph(self.inline_paragraph(
-                            child,
-                            props,
-                            prefix.as_deref(),
-                        )));
-                        first = false;
+                        let paragraph = self.inline_paragraph(child, props, prefix.take());
+                        out.push(Block::Paragraph(paragraph));
                         made = true;
                     }
                     NodeValue::List(nested) => {
@@ -585,28 +501,18 @@ impl Builder {
                         ));
                     }
                     NodeValue::TaskItem(task) => {
-                        let prefix = if task.symbol.is_some() {
-                            "[x] "
-                        } else {
-                            "[ ] "
-                        };
                         let props = ParaProps {
                             list: Some(item),
                             ..ParaProps::default()
                         };
-                        out.push(Block::Paragraph(self.inline_paragraph(
-                            child,
-                            props,
-                            Some(prefix),
-                        )));
+                        let paragraph = self.inline_paragraph(child, props, Some(tick_box(task)));
+                        out.push(Block::Paragraph(paragraph));
                         made = true;
                     }
                     NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => {
                         out.extend(self.build_block(child, quote_depth.saturating_add(1)));
                     }
-                    _ => {
-                        out.extend(self.build_block(child, quote_depth));
-                    }
+                    _ => out.extend(self.build_block(child, quote_depth)),
                 }
             }
             if !made {
@@ -615,11 +521,8 @@ impl Builder {
                     list: Some(item),
                     ..ParaProps::default()
                 };
-                out.push(Block::Paragraph(self.paragraph(
-                    prefix.take().unwrap_or_default(),
-                    Vec::new(),
-                    props,
-                )));
+                let text = prefix.unwrap_or_default().to_owned();
+                out.push(Block::Paragraph(self.paragraph(text, Vec::new(), props)));
             }
         }
         out
@@ -643,48 +546,25 @@ impl Builder {
             }
             let mut cells = Vec::new();
             for (index, cell) in child.children().enumerate() {
-                let align = alignments
-                    .get(index)
-                    .copied()
-                    .unwrap_or(TableAlignment::None);
-                let mut text = TextBuf::default();
-                self.read_inline(cell, &mut text);
+                let align = match alignments.get(index) {
+                    Some(TableAlignment::Center) => Some(Align::Centre),
+                    Some(TableAlignment::Right) => Some(Align::End),
+                    Some(TableAlignment::Left) => Some(Align::Start),
+                    Some(TableAlignment::None) | None => None,
+                };
                 let props = ParaProps {
                     format: ParaFormat {
-                        align: match align {
-                            TableAlignment::Center => Some(Align::Centre),
-                            TableAlignment::Right => Some(Align::End),
-                            TableAlignment::Left => Some(Align::Start),
-                            TableAlignment::None => None,
-                        },
+                        align,
                         ..ParaFormat::default()
                     },
                     ..ParaProps::default()
                 };
-                let paragraph = self.finish(text, props);
-                cells.push(TableCell::new(paragraph));
+                cells.push(TableCell::new(self.inline_paragraph(cell, props, None)));
             }
-            while cells.len() < columns {
-                let paragraph = self.paragraph(String::new(), Vec::new(), ParaProps::default());
-                cells.push(TableCell::new(paragraph));
-            }
-            rows.push(TableRow {
-                cells,
-                min_height_pt: 0.0,
-                keep_together: true,
-            });
+            rows.push(self.table_row(cells, columns));
         }
         if rows.is_empty() {
-            let mut cells = Vec::new();
-            for _ in 0..columns {
-                let paragraph = self.paragraph(String::new(), Vec::new(), ParaProps::default());
-                cells.push(TableCell::new(paragraph));
-            }
-            rows.push(TableRow {
-                cells,
-                min_height_pt: 0.0,
-                keep_together: true,
-            });
+            rows.push(self.table_row(Vec::new(), columns));
         }
         Table {
             style: None,
@@ -695,19 +575,165 @@ impl Builder {
             borders: TableBorders::default(),
         }
     }
+
+    /// A row of `cells`, filled up with empty ones to `columns`.
+    fn table_row(&mut self, mut cells: Vec<TableCell>, columns: usize) -> TableRow {
+        for _ in cells.len()..columns {
+            let paragraph = self.paragraph(String::new(), Vec::new(), ParaProps::default());
+            cells.push(TableCell::new(paragraph));
+        }
+        TableRow {
+            cells,
+            min_height_pt: 0.0,
+            keep_together: true,
+        }
+    }
+
+    /// Maps inline Markdown to text and direct character formatting. An image that can be loaded
+    /// becomes an anchored image. One that cannot is flattened to its alt text with a warning.
+    /// A link is shown as its text, and its address is remembered for writing the paragraph back.
+    /// The inline HTML that `write.rs` emits for underline, superscript, subscript and colour is
+    /// read back as that formatting. Other raw HTML stays text.
+    fn inline_text<'a>(&mut self, node: &'a AstNode<'a>, format: &CharFormat, out: &mut TextBuf) {
+        // Open HTML tags, innermost last. `current` is always `format` with the stack applied.
+        let mut stack: Vec<HtmlKind> = Vec::new();
+        let mut current = format.clone();
+        for child in node.children() {
+            let value = child.data().value.clone();
+            match value {
+                NodeValue::Text(text) => out.push(&text, &current),
+                NodeValue::SoftBreak | NodeValue::LineBreak => out.push(" ", &current),
+                NodeValue::Code(code) => {
+                    let code_format = CharFormat {
+                        family: Some(Arc::from("Courier New")),
+                        ..current.clone()
+                    };
+                    out.push(&code.literal, &code_format);
+                }
+                NodeValue::Strong => {
+                    let bold = current.overlay(&CharFormat::bold());
+                    self.inline_text(child, &bold, out);
+                }
+                NodeValue::Emph => {
+                    let italic = CharFormat {
+                        italic: Some(true),
+                        ..current.clone()
+                    };
+                    self.inline_text(child, &italic, out);
+                }
+                NodeValue::Strikethrough => {
+                    let strike = CharFormat {
+                        strikethrough: Some(true),
+                        ..current.clone()
+                    };
+                    self.inline_text(child, &strike, out);
+                }
+                NodeValue::Link(link) => {
+                    let images_before = out.images.len();
+                    let start = out.text.len();
+                    self.inline_text(child, &current, out);
+                    let end = out.text.len();
+                    if end > start {
+                        out.links
+                            .push(Link::new(start..end, &link.url).with_title(&link.title));
+                    }
+                    // A link around an image alone adds no text, so it has no `Link`; keep
+                    // the address on the image instead, by its target.
+                    for image in &out.images[images_before..] {
+                        if !image.name.is_empty() {
+                            self.hints
+                                .image_links
+                                .entry(image.name.clone())
+                                .or_insert_with(|| link.url.clone());
+                        }
+                    }
+                }
+                NodeValue::Image(link) => {
+                    let Some(base_dir) = self.base_dir else {
+                        self.warn("an image was flattened to its alt text");
+                        self.inline_text(child, &current, out);
+                        continue;
+                    };
+                    match load_image(base_dir, &link.url) {
+                        Ok(media) => {
+                            let mut alt = String::new();
+                            plain_text(child, &mut alt);
+                            let mut image =
+                                InlineImage::fitted(out.text.len(), media, IMAGE_READING_WIDTH_PT);
+                            image.alt = alt;
+                            image.name = link.url.clone();
+                            out.images.push(image);
+                            if !link.title.is_empty() {
+                                self.hints
+                                    .image_titles
+                                    .entry(link.url.clone())
+                                    .or_insert_with(|| link.title.clone());
+                            }
+                        }
+                        Err(reason) => {
+                            let shown: String = link.url.chars().take(80).collect();
+                            self.warn(format!(
+                                "the image \"{shown}\" was not loaded ({reason}); its alt text is shown instead"
+                            ));
+                            self.inline_text(child, &current, out);
+                        }
+                    }
+                }
+                NodeValue::HtmlInline(html) => match html_tag(&html) {
+                    Some((false, kind)) => {
+                        stack.push(kind);
+                        current = apply_html(format, &stack);
+                    }
+                    Some((true, kind)) => {
+                        if let Some(position) = stack
+                            .iter()
+                            .rposition(|open| discriminant(open) == discriminant(&kind))
+                        {
+                            stack.truncate(position);
+                            current = apply_html(format, &stack);
+                        } else {
+                            // A closing tag with nothing open is not formatting: show it.
+                            out.push(&html, &current);
+                        }
+                    }
+                    None => out.push(&html, &current),
+                },
+                NodeValue::FootnoteReference(reference) => {
+                    out.push(&format!("[^{}]", reference.name), &current);
+                }
+                NodeValue::Math(math) => out.push(&math.literal, &current),
+                _ => self.inline_text(child, &current, out),
+            }
+        }
+    }
 }
 
-fn empty_list() -> comrak::nodes::NodeList {
-    comrak::nodes::NodeList {
-        list_type: ListType::Bullet,
-        marker_offset: 0,
-        padding: 2,
-        start: 1,
-        delimiter: ListDelimType::Period,
-        bullet_char: b'-',
-        tight: true,
-        is_task_list: false,
+/// The style and indent of a paragraph `quote_depth` block quotes deep.
+fn body_props(quote_depth: u8) -> ParaProps {
+    if quote_depth == 0 {
+        return ParaProps::default();
     }
+    ParaProps {
+        style: StyleId::QUOTE,
+        format: ParaFormat {
+            indent_left_pt: Some(36.0 + f32::from(quote_depth - 1) * 18.0),
+            ..ParaFormat::default()
+        },
+        ..ParaProps::default()
+    }
+}
+
+fn tick_box(task: &NodeTaskItem) -> &'static str {
+    if task.symbol.is_some() {
+        "[x] "
+    } else {
+        "[ ] "
+    }
+}
+
+/// A block's text as one line, which is how a paragraph shows it.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ").trim().to_owned()
 }
 
 fn add_style(styles: &mut StyleSheet, name: &str, char: CharFormat, para: ParaFormat) -> StyleId {
@@ -727,7 +753,7 @@ struct TextBuf {
     text: String,
     runs: Vec<Run>,
     images: Vec<InlineImage>,
-    links: Vec<LinkSpan>,
+    links: Vec<Link>,
 }
 
 impl TextBuf {
@@ -744,41 +770,19 @@ impl TextBuf {
     }
 }
 
-/// What inline reading needs beyond the node: where to report, and where relative image
-/// targets are resolved from (`None` when the source has no folder, so no image is loaded).
-struct InlineCx<'a> {
-    warnings: &'a mut Vec<String>,
-    base_dir: Option<&'a Path>,
-    image_titles: &'a mut HashMap<String, String>,
-    image_links: &'a mut HashMap<String, String>,
-}
-
-impl InlineCx<'_> {
-    fn warn(&mut self, message: String) {
-        if self.warnings.len() < 100 {
-            self.warnings.push(message);
-        }
-    }
-}
-
 /// True for a target that is a URL rather than a file path (`https:`, `data:`, `file:`,
 /// `//host/..`). A single letter before the colon is a Windows drive, not a scheme.
 fn is_remote_target(target: &str) -> bool {
     if target.starts_with("//") {
         return true;
     }
-    let Some(colon) = target.find(':') else {
+    let Some((scheme, _)) = target.split_once(':') else {
         return false;
     };
-    let scheme = &target[..colon];
     scheme.len() >= 2
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-fn percent_decode(text: &str) -> String {
-    libertum_formats_common::percent_decode(text)
 }
 
 /// Loads the image a Markdown target names. Never touches the network: a URL is refused.
@@ -790,30 +794,17 @@ fn load_image(base_dir: &Path, target: &str) -> Result<Arc<Media>, String> {
         return Err("remote images are not downloaded".to_owned());
     }
     let decoded = percent_decode(target);
-    let mut found = None;
-    for candidate in [target, decoded.as_str()] {
-        let path = Path::new(candidate);
-        let full = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            base_dir.join(path)
-        };
-        if full.is_file() {
-            found = Some(full);
-            break;
-        }
-    }
-    let Some(path) = found else {
-        return Err("the file was not found".to_owned());
-    };
-    let size = std::fs::metadata(&path)
-        .map_err(|error| format!("the file could not be read ({error})"))?
-        .len();
-    if size > MAX_IMAGE_BYTES {
+    // Joining an absolute path gives that path.
+    let path = [target, &decoded]
+        .into_iter()
+        .map(|candidate| base_dir.join(candidate))
+        .find(|path| path.is_file())
+        .ok_or("the file was not found")?;
+    let unreadable = |error| format!("the file could not be read ({error})");
+    if std::fs::metadata(&path).map_err(unreadable)?.len() > MAX_IMAGE_BYTES {
         return Err("the file is larger than 32 MiB".to_owned());
     }
-    let bytes =
-        std::fs::read(&path).map_err(|error| format!("the file could not be read ({error})"))?;
+    let bytes = std::fs::read(&path).map_err(unreadable)?;
     media_from_bytes(bytes).map_err(|error| error.to_string())
 }
 
@@ -849,12 +840,8 @@ fn html_tag(literal: &str) -> Option<(bool, HtmlKind)> {
         None => (false, tag.strip_prefix('<')?),
     };
     let rest = rest.strip_suffix('>')?.trim();
-    let name = rest
-        .split(|character: char| character.is_whitespace())
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let kind = match name.as_str() {
+    let name = rest.split_whitespace().next().unwrap_or("");
+    let kind = match name.to_ascii_lowercase().as_str() {
         "u" => HtmlKind::Underline,
         "sup" => HtmlKind::Superscript,
         "sub" => HtmlKind::Subscript,
@@ -878,33 +865,15 @@ fn style_colour(attributes: &str) -> Option<[u8; 4]> {
         .chars()
         .take_while(|character| *character == '#' || character.is_ascii_hexdigit())
         .collect();
-    parse_hex_colour(&value)
-}
-
-fn parse_hex_colour(value: &str) -> Option<[u8; 4]> {
-    let hex = value.trim().trim_start_matches('#');
-    let byte = |pair: &str| u8::from_str_radix(pair, 16).ok();
-    match hex.len() {
-        3 => {
-            let mut rgba = [255u8; 4];
-            for (index, character) in hex.chars().enumerate() {
-                rgba[index] = (character.to_digit(16)? as u8) * 17;
-            }
-            Some(rgba)
-        }
-        6 => Some([
-            byte(hex.get(0..2)?)?,
-            byte(hex.get(2..4)?)?,
-            byte(hex.get(4..6)?)?,
-            255,
-        ]),
-        _ => None,
+    let hex = value.trim_start_matches('#');
+    if hex.len() != 3 {
+        return colour::parse(hex);
     }
-}
-
-/// Whether two HTML tags are of the same kind (a colour closer need not carry its colour).
-fn same_tag(one: HtmlKind, other: HtmlKind) -> bool {
-    std::mem::discriminant(&one) == std::mem::discriminant(&other)
+    let mut rgba = [255; 4];
+    for (channel, digit) in rgba.iter_mut().zip(hex.chars()) {
+        *channel = digit.to_digit(16)? as u8 * 17;
+    }
+    Some(rgba)
 }
 
 /// The formatting in force with `stack` applied on top of `base`.
@@ -921,150 +890,15 @@ fn apply_html(base: &CharFormat, stack: &[HtmlKind]) -> CharFormat {
     format
 }
 
-/// Maps inline Markdown to text and direct character formatting. An image that can be loaded
-/// becomes an anchored image; one that cannot is flattened to its alt text with a warning.
-/// A link is shown as its text, and its address is remembered for writing the paragraph back.
-/// The inline HTML that `write.rs` emits for underline, superscript, subscript and colour is
-/// read back as that formatting; other raw HTML stays text.
-fn inline_text<'a>(
-    node: &'a AstNode<'a>,
-    format: &CharFormat,
-    out: &mut TextBuf,
-    cx: &mut InlineCx<'_>,
-) {
-    // Open HTML tags, innermost last. `current` is always `format` with the stack applied.
-    let mut stack: Vec<HtmlKind> = Vec::new();
-    let mut current = format.clone();
-    for child in node.children() {
-        let value = child.data().value.clone();
-        match value {
-            NodeValue::Text(text) => out.push(&text, &current),
-            NodeValue::SoftBreak => out.push(" ", &current),
-            NodeValue::LineBreak => out.push(" ", &current),
-            NodeValue::Code(code) => {
-                let code_format = current.overlay(&CharFormat {
-                    family: Some(Arc::from("Courier New")),
-                    ..CharFormat::default()
-                });
-                out.push(&code.literal, &code_format);
-            }
-            NodeValue::Strong => {
-                let bold = current.overlay(&CharFormat::bold());
-                inline_text(child, &bold, out, cx);
-            }
-            NodeValue::Emph => {
-                let italic = current.overlay(&CharFormat {
-                    italic: Some(true),
-                    ..CharFormat::default()
-                });
-                inline_text(child, &italic, out, cx);
-            }
-            NodeValue::Strikethrough => {
-                let strike = current.overlay(&CharFormat {
-                    strikethrough: Some(true),
-                    ..CharFormat::default()
-                });
-                inline_text(child, &strike, out, cx);
-            }
-            NodeValue::Link(link) => {
-                let images_before = out.images.len();
-                let start = out.text.len();
-                inline_text(child, &current, out, cx);
-                let end = out.text.len();
-                if end > start {
-                    out.links.push(LinkSpan {
-                        range: start..end,
-                        url: link.url.clone(),
-                        title: link.title.clone(),
-                    });
-                }
-                // A link around an image alone adds no text, so it has no `LinkSpan`; keep
-                // the address on the image instead, by its target.
-                for image in &out.images[images_before..] {
-                    if !image.name.is_empty() {
-                        cx.image_links
-                            .entry(image.name.clone())
-                            .or_insert_with(|| link.url.clone());
-                    }
-                }
-            }
-            NodeValue::Image(link) => {
-                let Some(base_dir) = cx.base_dir else {
-                    cx.warn("an image was flattened to its alt text".to_owned());
-                    inline_text(child, &current, out, cx);
-                    continue;
-                };
-                match load_image(base_dir, &link.url) {
-                    Ok(media) => {
-                        let mut alt = String::new();
-                        plain_text(child, &mut alt);
-                        let mut image =
-                            InlineImage::fitted(out.text.len(), media, IMAGE_READING_WIDTH_PT);
-                        image.alt = alt;
-                        image.name = link.url.clone();
-                        out.images.push(image);
-                        if !link.title.is_empty() {
-                            cx.image_titles
-                                .entry(link.url.clone())
-                                .or_insert_with(|| link.title.clone());
-                        }
-                    }
-                    Err(reason) => {
-                        let shown: String = link.url.chars().take(80).collect();
-                        cx.warn(format!(
-                            "the image \"{shown}\" was not loaded ({reason}); its alt text is shown instead"
-                        ));
-                        inline_text(child, &current, out, cx);
-                    }
-                }
-            }
-            NodeValue::HtmlInline(html) => match html_tag(&html) {
-                Some((false, kind)) => {
-                    stack.push(kind);
-                    current = apply_html(format, &stack);
-                }
-                Some((true, kind)) => {
-                    if let Some(position) = stack.iter().rposition(|open| same_tag(*open, kind)) {
-                        stack.truncate(position);
-                        current = apply_html(format, &stack);
-                    } else {
-                        // A closing tag with nothing open is not formatting: show it.
-                        out.push(&html, &current);
-                    }
-                }
-                None => out.push(&html, &current),
-            },
-            NodeValue::FootnoteReference(reference) => {
-                out.push(&format!("[^{}]", reference.name), &current);
-            }
-            NodeValue::Math(math) => out.push(&math.literal, &current),
-            _ => inline_text(child, &current, out, cx),
-        }
-    }
-}
-
 fn detect_emphasis(source: &str) -> char {
-    let double_star = source.find("**");
-    let double_under = source.find("__");
-    match (double_star, double_under) {
-        (Some(star), Some(under)) => {
-            if under < star {
-                '_'
-            } else {
-                '*'
-            }
-        }
-        (Some(_), None) => '*',
-        (None, Some(_)) => '_',
-        (None, None) => {
-            if source
-                .find('_')
-                .is_some_and(|under| source.find('*').is_none_or(|star| under < star))
-            {
-                '_'
-            } else {
-                '*'
-            }
-        }
+    // Bold is the better witness: a lone `*` or `_` need not be a marker.
+    let (star, under) = match (source.find("**"), source.find("__")) {
+        (None, None) => (source.find('*'), source.find('_')),
+        found => found,
+    };
+    if under.is_some_and(|under| star.is_none_or(|star| under < star)) {
+        '_'
+    } else {
+        '*'
     }
 }

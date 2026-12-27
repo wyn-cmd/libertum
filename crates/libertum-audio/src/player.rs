@@ -132,12 +132,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Command::Quit);
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -175,9 +170,27 @@ impl Worker {
         }
     }
 
-    fn close_sink(&mut self) {
-        // Dropping the device flushes what is queued and closes it.
+    /// Stops the sound and closes the device: dropping it flushes what is queued.
+    fn silence(&mut self) {
         self.sink = None;
+        self.playing = false;
+    }
+
+    /// Ends playing because the device failed.
+    fn fail(&mut self, error: String) {
+        self.silence();
+        self.update(|s| {
+            s.error = Some(error);
+            s.playing = false;
+        });
+    }
+
+    /// Moves the clip to `to` and counts frames from there.
+    fn seek(&mut self, to: Duration) {
+        if let Some((_, clip)) = &mut self.clip {
+            self.base = clip.seek(to);
+        }
+        self.written = 0;
     }
 
     fn open_sink(&mut self) -> bool {
@@ -190,24 +203,19 @@ impl Worker {
                 true
             }
             Err(error) => {
-                self.update(|s| {
-                    s.error = Some(error);
-                    s.playing = false;
-                });
+                self.fail(error);
                 false
             }
         }
     }
 
     fn start_at(&mut self, at: Duration) {
-        if let Some((_, clip)) = &mut self.clip {
-            self.base = if at.is_zero() {
-                Duration::ZERO
-            } else {
-                clip.seek(at)
-            };
+        if at.is_zero() {
+            self.base = at;
+            self.written = 0;
+        } else {
+            self.seek(at);
         }
-        self.written = 0;
         self.playing = self.open_sink();
         let (playing, base) = (self.playing, self.base);
         self.update(|s| {
@@ -224,43 +232,31 @@ impl Worker {
                 extension,
                 from,
             } => {
-                self.close_sink();
-                self.playing = false;
+                self.silence();
+                let mut fresh = Snapshot {
+                    clip: Some(clip),
+                    ..Snapshot::default()
+                };
                 match Clip::open(bytes, &extension) {
                     Ok(opened) => {
-                        let duration = opened.duration;
+                        fresh.duration = opened.duration;
                         self.clip = Some((clip, opened));
-                        self.update(|s| {
-                            *s = Snapshot {
-                                clip: Some(clip),
-                                duration,
-                                ..Snapshot::default()
-                            };
-                        });
+                        self.update(|s| *s = fresh);
                         self.start_at(from);
                     }
                     Err(error) => {
                         self.clip = None;
-                        self.update(|s| {
-                            *s = Snapshot {
-                                clip: Some(clip),
-                                error: Some(error.to_string()),
-                                ..Snapshot::default()
-                            };
-                        });
+                        fresh.error = Some(error.to_string());
+                        self.update(|s| *s = fresh);
                     }
                 }
             }
             Command::Pause => {
                 if self.playing {
                     let at = self.position();
-                    self.close_sink();
-                    self.playing = false;
+                    self.silence();
                     // Resuming starts again from exactly here.
-                    if let Some((_, clip)) = &mut self.clip {
-                        self.base = clip.seek(at);
-                    }
-                    self.written = 0;
+                    self.seek(at);
                     let base = self.base;
                     self.update(|s| {
                         s.playing = false;
@@ -271,15 +267,18 @@ impl Worker {
             Command::Resume => {
                 if !self.playing && self.clip.is_some() {
                     let ended = self.shared.lock().map(|s| s.ended).unwrap_or(false);
-                    let at = if ended { Duration::ZERO } else { self.base };
+                    if ended {
+                        // The decoder is at the end of the clip: `start_at` does not move it to
+                        // the beginning, where a clip just opened already is.
+                        self.seek(Duration::ZERO);
+                    }
                     self.update(|s| s.ended = false);
-                    self.start_at(at);
+                    self.start_at(self.base);
                 }
             }
             Command::Seek(to) => {
-                if let Some((_, clip)) = &mut self.clip {
-                    self.base = clip.seek(to);
-                    self.written = 0;
+                if self.clip.is_some() {
+                    self.seek(to);
                     if let Some(sink) = &mut self.sink {
                         sink.flush();
                     }
@@ -291,15 +290,11 @@ impl Worker {
                 }
             }
             Command::Stop => {
-                self.close_sink();
-                self.playing = false;
+                self.silence();
                 self.clip = None;
                 self.update(|s| *s = Snapshot::default());
             }
-            Command::Quit => {
-                self.close_sink();
-                return false;
-            }
+            Command::Quit => return false,
         }
         true
     }
@@ -319,12 +314,7 @@ impl Worker {
                     None => Some("the sound device closed".to_owned()),
                 };
                 if let Some(error) = failed {
-                    self.close_sink();
-                    self.playing = false;
-                    self.update(|s| {
-                        s.error = Some(error);
-                        s.playing = false;
-                    });
+                    self.fail(error);
                     return None;
                 }
                 self.written += (samples.len() / channels) as u64;
@@ -353,8 +343,7 @@ impl Worker {
                     }
                 }
                 if pending.is_none() {
-                    self.close_sink();
-                    self.playing = false;
+                    self.silence();
                     let total = self.clip.as_ref().and_then(|(_, c)| c.duration);
                     let at = total.unwrap_or(self.base);
                     self.update(|s| {
@@ -383,7 +372,7 @@ fn run(rx: mpsc::Receiver<Command>, shared: Arc<Mutex<Snapshot>>, opener: Opener
         let command = if worker.playing {
             match rx.try_recv() {
                 Ok(command) => Some(command),
-                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Empty) => worker.step(&rx),
                 Err(TryRecvError::Disconnected) => break,
             }
         } else {
@@ -392,19 +381,10 @@ fn run(rx: mpsc::Receiver<Command>, shared: Arc<Mutex<Snapshot>>, opener: Opener
                 Err(_) => break,
             }
         };
-        if let Some(command) = command {
-            if !worker.handle(command) {
-                break;
-            }
-            continue;
-        }
-        if let Some(pending) = worker.step(&rx)
-            && !worker.handle(pending)
-        {
+        if command.is_some_and(|command| !worker.handle(command)) {
             break;
         }
     }
-    worker.close_sink();
 }
 
 #[cfg(test)]
@@ -522,6 +502,20 @@ mod tests {
             0,
             "the device is released at the end"
         );
+    }
+
+    #[test]
+    fn play_after_the_end_starts_again_from_the_beginning() {
+        let (mut player, counters) = player(false);
+        player.play(7, Arc::new(wav(8000, 2)), "wav", Duration::ZERO);
+        wait(&player, |s| s.ended);
+        for heard in [32_000, 48_000] {
+            player.resume();
+            wait(&player, |s| {
+                s.ended && counters.frames.load(Ordering::SeqCst) >= heard
+            });
+            assert_eq!(counters.frames.load(Ordering::SeqCst), heard);
+        }
     }
 
     #[test]

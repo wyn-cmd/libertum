@@ -76,7 +76,7 @@ pub struct Spa {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
-    /// Bits 1-2: horizontal base (0 margin, 1 page, 2 column); bits 3-4: vertical base
+    /// Bits 1-2: horizontal base (0 margin, 1 page, 2 column). Bits 3-4: vertical base
     /// (0 margin, 1 page, 2 paragraph).
     pub flags: u16,
 }

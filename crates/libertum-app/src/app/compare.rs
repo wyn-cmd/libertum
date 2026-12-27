@@ -4,7 +4,7 @@
 //! - A chapter's "last posted" copy is plain text kept in the document's history folder
 //!   (`libertum_library::save_posted`). Nothing is uploaded anywhere.
 //! - Comparing runs on a task, off the UI thread, when the mode starts and after every
-//!   change it makes; never on the keystroke path (typing is blocked while it is on).
+//!   change it makes. Never on the keystroke path (typing is blocked while it is on).
 //! - Each change can be kept (its mark is dismissed) or reverted (the posted text is put
 //!   back as one undoable edit). Front matter before the first chapter heading belongs to
 //!   no chapter and is not compared.

@@ -5,16 +5,18 @@
 //! (a menu item, a pane button, a save), so the cross-reference commands may scan the
 //! document.
 
+use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
 
 use libertum_model::{
     Align, Block, BlockId, ChangeSet, CrossRef, CrossRefKind, DateTimeField, DateTimeFormat,
-    DateTimeSource, EditKind, InlineImage, Link, MAX_IMAGE_PT, MIN_IMAGE_PT, Media, MediaLink,
-    Operation, Paragraph, Ruby, Run, Table, TableCell, TableStyle,
+    DateTimeSource, InlineImage, Link, MAX_IMAGE_PT, MIN_IMAGE_PT, Media, MediaLink, Operation,
+    ParaProps, Paragraph, Ruby, Run, Table, TableCell, TableStyle,
 };
 
-use super::{DocPosition, EditBuilder, Editor, EditorError, Selection};
+use super::{
+    DocPosition, EditBuilder, Editor, EditorError, Selection, cell_paragraphs_mut, without,
+};
 
 /// Shown for a page reference whose target is not paginated yet or no longer exists.
 pub const UNKNOWN_PAGE: &str = "?";
@@ -22,35 +24,35 @@ pub const UNKNOWN_PAGE: &str = "?";
 impl Editor {
     // ------------------------------------------------------------ ruby
 
+    /// The paragraph and the part of it the Ruby and Link commands apply to: the selection when
+    /// it lies in one paragraph, else what `around` finds at the caret.
+    fn command_target(
+        &self,
+        around: impl Fn(&Paragraph, usize) -> Option<Range<usize>>,
+    ) -> Option<(&Paragraph, Range<usize>)> {
+        let (start, end) = self.ordered_selection()?;
+        let paragraph = self.doc.paragraph(start.block)?;
+        if start == end {
+            return Some((paragraph, around(paragraph, start.offset)?));
+        }
+        let len = paragraph.len();
+        let range = start.offset.min(len)..end.offset.min(len);
+        (start.block == end.block && !range.is_empty()).then_some((paragraph, range))
+    }
+
     /// The text the Ruby field applies to: the selection when it lies in one paragraph, else
     /// the ruby the caret is in. Returns the paragraph, the byte range and the reading now set
     /// over it (empty when there is none).
-    pub fn ruby_target(&self) -> Option<(BlockId, std::ops::Range<usize>, String)> {
-        let (start, end) = self.ordered_selection()?;
-        let paragraph = self.doc.paragraph(start.block)?;
-        if start.block == end.block && start.offset < end.offset {
-            let range = start.offset.min(paragraph.len())..end.offset.min(paragraph.len());
-            if range.start >= range.end {
-                return None;
-            }
-            // The reading already over exactly this text, if any.
-            let current = paragraph
-                .ruby()
-                .iter()
-                .find(|r| r.range == range)
-                .map(|r| r.text.clone())
-                .unwrap_or_default();
-            return Some((start.block, range, current));
-        }
-        if start == end {
-            let r = paragraph.ruby_at(start.offset)?;
-            return Some((start.block, r.range.clone(), r.text.clone()));
-        }
-        None
+    pub fn ruby_target(&self) -> Option<(BlockId, Range<usize>, String)> {
+        let (p, range) = self.command_target(|p, at| Some(p.ruby_at(at)?.range.clone()))?;
+        // The reading already over exactly this text, if any.
+        let current = p.ruby().iter().find(|r| r.range == range);
+        let reading = current.map(|r| r.text.clone()).unwrap_or_default();
+        Some((p.id, range, reading))
     }
 
     /// Sets the reading over the Ruby field's target (see [`ruby_target`](Self::ruby_target)),
-    /// replacing any ruby that overlaps it; an empty reading removes it. One undo step.
+    /// replacing any ruby that overlaps it. An empty reading removes it. One undo step.
     pub fn set_ruby(&mut self, reading: &str) -> Result<ChangeSet, EditorError> {
         let Some((block, range, _)) = self.ruby_target() else {
             return Ok(ChangeSet::default());
@@ -61,19 +63,12 @@ impl Editor {
         if paragraph.props.toc_target.is_some() {
             return Err(EditorError::ReadOnly);
         }
-        let mut ruby: Vec<Ruby> = paragraph
-            .ruby()
-            .iter()
-            .filter(|r| r.range.end <= range.start || r.range.start >= range.end)
-            .cloned()
-            .collect();
+        let mut ruby = paragraph.ruby().to_vec();
+        ruby.retain(|r| r.range.end <= range.start || r.range.start >= range.end);
         if !reading.is_empty() {
             ruby.push(Ruby::new(range, reading));
         }
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetRuby { block, ruby })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.apply_op(Operation::SetRuby { block, ruby })
     }
 
     // ------------------------------------------------------------ links
@@ -81,28 +76,15 @@ impl Editor {
     /// What the Link command applies to: the selection when it lies in one paragraph, else the
     /// link the caret is in. Returns the paragraph, the byte range, the text now there and the
     /// link already covering exactly that range or the caret, if any.
-    pub fn link_target(&self) -> Option<(BlockId, std::ops::Range<usize>, String, Option<Link>)> {
-        let (start, end) = self.ordered_selection()?;
-        let paragraph = self.doc.paragraph(start.block)?;
-        if start.block == end.block && start.offset < end.offset {
-            let range = start.offset.min(paragraph.len())..end.offset.min(paragraph.len());
-            if range.start >= range.end {
-                return None;
-            }
-            let text = paragraph.text().get(range.clone())?.to_owned();
-            let existing = paragraph.links().iter().find(|l| l.range == range).cloned();
-            return Some((start.block, range, text, existing));
-        }
-        if start == end {
-            let l = paragraph.link_at(start.offset)?;
-            let text = paragraph.text().get(l.range.clone())?.to_owned();
-            return Some((start.block, l.range.clone(), text, Some(l.clone())));
-        }
-        None
+    pub fn link_target(&self) -> Option<(BlockId, Range<usize>, String, Option<Link>)> {
+        let (p, range) = self.command_target(|p, at| Some(p.link_at(at)?.range.clone()))?;
+        let text = p.text().get(range.clone())?.to_owned();
+        let existing = p.links().iter().find(|l| l.range == range).cloned();
+        Some((p.id, range, text, existing))
     }
 
     /// Makes the link command's target (see [`link_target`](Self::link_target)) open `url`,
-    /// replacing any link that overlaps it; an empty address removes the link. One undo step.
+    /// replacing any link that overlaps it. An empty address removes the link. One undo step.
     pub fn set_link(&mut self, url: &str, title: &str) -> Result<ChangeSet, EditorError> {
         let Some((block, range, _, _)) = self.link_target() else {
             return Ok(ChangeSet::default());
@@ -138,7 +120,7 @@ impl Editor {
     fn replace_links(
         &mut self,
         block: BlockId,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         url: &str,
         title: &str,
     ) -> Result<ChangeSet, EditorError> {
@@ -148,19 +130,12 @@ impl Editor {
         if paragraph.props.toc_target.is_some() {
             return Err(EditorError::ReadOnly);
         }
-        let mut links: Vec<Link> = paragraph
-            .links()
-            .iter()
-            .filter(|l| l.range.end <= range.start || l.range.start >= range.end)
-            .cloned()
-            .collect();
+        let mut links = paragraph.links().to_vec();
+        links.retain(|l| l.range.end <= range.start || l.range.start >= range.end);
         if !url.is_empty() {
             links.push(Link::new(range, url).with_title(title));
         }
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetLinks { block, links })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.apply_op(Operation::SetLinks { block, links })
     }
 
     // ------------------------------------------------------------ images
@@ -251,122 +226,54 @@ impl Editor {
         align: Option<Align>,
     ) -> Result<ChangeSet, EditorError> {
         self.guard_caret()?;
-        let caret = self.clamp(self.selection.head);
-        let Some(paragraph) = self.doc.paragraph(caret.block) else {
+        let Some((caret, paragraph)) = self.caret_paragraph() else {
             return Ok(ChangeSet::default());
         };
-        if paragraph.props.toc_target.is_some() {
-            return Err(EditorError::ReadOnly);
-        }
-
-        let text_len = paragraph.text().len();
-        let own_props = paragraph.props;
-        let in_table = self.doc.index_of(caret.block).is_none();
-        let mut b = EditBuilder::default();
-        // Where the player's own paragraph goes.
-        let index = if in_table {
+        let block = caret.block;
+        let text_len = paragraph.len();
+        let empty_line = text_len == 0 && paragraph.images().is_empty();
+        let mut props = paragraph.props;
+        let Some(caret_index) = self.doc.body().index_of(block) else {
             // Inside a table cell there is no body position: it goes in the cell's paragraph.
             let mut images = paragraph.images().to_vec();
             images.push(image);
-            b.apply(
-                &mut self.doc,
-                Operation::SetImages {
-                    block: caret.block,
-                    images,
-                },
-            )?;
-            self.commit(&mut b, EditKind::Other, Instant::now())?;
-            return Ok(b.dirty);
-        } else if text_len == 0 && paragraph.images().is_empty() {
+            return self.apply_op(Operation::SetImages { block, images });
+        };
+        let mut b = EditBuilder::default();
+        // Where the player's own paragraph goes.
+        let index = if empty_line {
             // An empty line becomes the player's line.
             let images = vec![image];
-            b.apply(
-                &mut self.doc,
-                Operation::SetImages {
-                    block: caret.block,
-                    images,
-                },
-            )?;
-            if let Some(align) = align {
-                let mut props = own_props;
-                props.format.align = Some(align);
-                b.apply(
-                    &mut self.doc,
-                    Operation::SetParaProps {
-                        block: caret.block,
-                        props,
-                    },
-                )?;
+            b.apply(&mut self.doc, Operation::SetImages { block, images })?;
+            if align.is_some() {
+                props.format.align = align;
+                b.apply(&mut self.doc, Operation::SetParaProps { block, props })?;
             }
-            let index = self.doc.index_of(caret.block).unwrap_or(0);
-            let next = self.following_paragraph(&mut b, index)?;
-            self.commit(&mut b, EditKind::Other, Instant::now())?;
-            self.selection = Selection::caret(DocPosition {
-                block: next,
-                offset: 0,
-            });
-            self.preferred_x = None;
-            return Ok(b.dirty);
-        } else if caret.offset == 0 {
-            self.doc.index_of(caret.block).unwrap_or(0)
-        } else if caret.offset >= text_len {
-            self.doc.index_of(caret.block).unwrap_or(0) + 1
+            caret_index
         } else {
-            let tail = self.doc.alloc_id();
-            b.apply(
-                &mut self.doc,
-                Operation::SplitBlock {
-                    block: caret.block,
-                    offset: caret.offset,
-                    new_id: tail,
-                    props: None,
-                },
-            )?;
-            self.doc.index_of(tail).unwrap_or(0)
+            let index = if caret.offset == 0 {
+                caret_index
+            } else if caret.offset >= text_len {
+                caret_index + 1
+            } else {
+                self.split_block(&mut b, caret, None)?;
+                caret_index + 1
+            };
+            let mut line = Paragraph::new(self.doc.alloc_id(), "");
+            line.set_images(vec![image]);
+            line.props.format.align = align;
+            let block = Block::Paragraph(line);
+            b.apply(&mut self.doc, Operation::InsertBlock { index, block })?;
+            index
         };
-        let id = self.doc.alloc_id();
-        let mut line = Paragraph::new(id, "");
-        line.set_images(vec![image]);
-        if let Some(align) = align {
-            line.props.format.align = Some(align);
-        }
-        b.apply(
-            &mut self.doc,
-            Operation::InsertBlock {
-                index,
-                block: Block::Paragraph(line),
-            },
-        )?;
-        // The caret goes to the text after the player; when there is none, a new empty line.
-        let landing = self.following_paragraph(&mut b, index)?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        self.selection = Selection::caret(DocPosition {
-            block: landing,
-            offset: 0,
-        });
-        self.preferred_x = None;
-        Ok(b.dirty)
-    }
-
-    /// The paragraph after body position `index`, adding an empty one when the next block is
-    /// not a paragraph (or there is none), so the writer can keep typing after a player.
-    fn following_paragraph(
-        &mut self,
-        b: &mut EditBuilder,
-        index: usize,
-    ) -> Result<BlockId, EditorError> {
-        if let Some(Block::Paragraph(next)) = self.doc.body().at(index + 1) {
-            return Ok(next.id);
-        }
-        let id = self.doc.alloc_id();
-        b.apply(
-            &mut self.doc,
-            Operation::InsertBlock {
-                index: index + 1,
-                block: Block::Paragraph(Paragraph::new(id, "")),
-            },
-        )?;
-        Ok(id)
+        // The caret goes to the text after the player; when there is none (the next block is
+        // not a paragraph, or there is no next block), to a new empty line.
+        let next = match self.doc.body().at(index + 1) {
+            Some(Block::Paragraph(next)) => next.id,
+            _ => self.insert_paragraph(&mut b, index + 1, "", ParaProps::default())?,
+        };
+        self.place_caret(DocPosition::new(next, 0));
+        self.commit(b)
     }
 
     /// Swaps the picture of image `index` in `block` for `media` (a preview that has now been
@@ -387,6 +294,16 @@ impl Editor {
         })
     }
 
+    /// The caret and its paragraph, for something to be inserted there: an error in a contents
+    /// entry, which is generated.
+    fn insertion_point(&self) -> Result<Option<(DocPosition, &Paragraph)>, EditorError> {
+        let point = self.caret_paragraph();
+        if point.is_some_and(|(_, p)| p.props.toc_target.is_some()) {
+            return Err(EditorError::ReadOnly);
+        }
+        Ok(point)
+    }
+
     fn insert_image_with(
         &mut self,
         media: Arc<Media>,
@@ -394,13 +311,9 @@ impl Editor {
         name: &str,
         alt: &str,
     ) -> Result<ChangeSet, EditorError> {
-        let caret = self.clamp(self.selection.head);
-        let Some(paragraph) = self.doc.paragraph(caret.block) else {
+        let Some((caret, paragraph)) = self.insertion_point()? else {
             return Ok(ChangeSet::default());
         };
-        if paragraph.props.toc_target.is_some() {
-            return Err(EditorError::ReadOnly);
-        }
         let mut image = InlineImage::fitted(caret.offset, media, max_width_pt);
         image.name = name.to_owned();
         image.alt = alt.to_owned();
@@ -408,16 +321,8 @@ impl Editor {
         // After any image already at this offset, so repeated inserts keep their order.
         let at = images.partition_point(|i| i.offset <= caret.offset);
         images.insert(at, image);
-        let mut b = EditBuilder::default();
-        b.apply(
-            &mut self.doc,
-            Operation::SetImages {
-                block: caret.block,
-                images,
-            },
-        )?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        let block = caret.block;
+        self.apply_op(Operation::SetImages { block, images })
     }
 
     /// The images of the caret's paragraph, with the paragraph's id (the inspector's Image
@@ -428,7 +333,7 @@ impl Editor {
         (block, images)
     }
 
-    /// Number of inline images in the document (O(paragraphs); tests and the status line).
+    /// Number of inline images in the document (O(paragraphs), tests and the status line).
     pub fn image_count(&self) -> usize {
         self.doc.paragraphs().map(|p| p.images().len()).sum()
     }
@@ -463,18 +368,11 @@ impl Editor {
 
     /// Removes image `index` from `block`.
     pub fn remove_image(&mut self, block: BlockId, index: usize) -> Result<ChangeSet, EditorError> {
-        let Some(paragraph) = self.doc.paragraph(block) else {
-            return Ok(ChangeSet::default());
-        };
-        if index >= paragraph.images().len() {
-            return Ok(ChangeSet::default());
+        let paragraph = self.doc.paragraph(block);
+        match paragraph.and_then(|p| without(p.images(), index)) {
+            Some(images) => self.apply_op(Operation::SetImages { block, images }),
+            None => Ok(ChangeSet::default()),
         }
-        let mut images = paragraph.images().to_vec();
-        images.remove(index);
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetImages { block, images })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
     }
 
     fn edit_image(
@@ -496,27 +394,24 @@ impl Editor {
         if *image == before {
             return Ok(ChangeSet::default());
         }
-        let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetImages { block, images })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        self.apply_op(Operation::SetImages { block, images })
     }
 
     // ------------------------------------------------------------ cross-references
 
     /// Every cross-reference in document order, with its paragraph and index in it.
     pub fn cross_refs(&self) -> Vec<(BlockId, usize, CrossRef)> {
-        let mut out = Vec::new();
-        for paragraph in self.doc.paragraphs() {
-            for (index, cross_ref) in paragraph.cross_refs().iter().enumerate() {
-                out.push((paragraph.id, index, cross_ref.clone()));
-            }
-        }
-        out
+        self.doc
+            .paragraphs()
+            .flat_map(|p| {
+                let cross_refs = p.cross_refs().iter().enumerate();
+                cross_refs.map(|(index, cross_ref)| (p.id, index, cross_ref.clone()))
+            })
+            .collect()
     }
 
     /// What a reference to bookmark `target` shows now. `page_of` gives the page number of
-    /// a paragraph (the app asks the layout); `None` there shows [`UNKNOWN_PAGE`]. Returns
+    /// a paragraph (the app asks the layout). `None` there shows [`UNKNOWN_PAGE`]. Returns
     /// `None` when no bookmark has that name.
     ///
     /// A text reference shows the bookmark's paragraph, without the text of any
@@ -532,27 +427,20 @@ impl Editor {
             .doc
             .paragraphs()
             .find(|p| p.bookmark(target).is_some())?;
-        Some(match kind {
-            CrossRefKind::Page => {
-                page_of(paragraph.id).map_or_else(|| UNKNOWN_PAGE.to_owned(), |n| n.to_string())
-            }
-            CrossRefKind::Text => {
-                let text = paragraph.text();
-                let mut out = String::with_capacity(text.len());
-                let mut at = 0usize;
-                for r in paragraph.cross_refs() {
-                    out.push_str(text.get(at..r.range.start).unwrap_or(""));
-                    at = r.range.end;
-                }
-                out.push_str(text.get(at..).unwrap_or(""));
-                let out = out.trim();
-                if out.is_empty() {
-                    target.to_owned()
-                } else {
-                    out.to_owned()
-                }
-            }
-        })
+        if kind == CrossRefKind::Page {
+            let page = page_of(paragraph.id);
+            return Some(page.map_or_else(|| UNKNOWN_PAGE.to_owned(), |n| n.to_string()));
+        }
+        let text = paragraph.text();
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0usize;
+        for r in paragraph.cross_refs() {
+            out.push_str(text.get(at..r.range.start).unwrap_or(""));
+            at = r.range.end;
+        }
+        out.push_str(text.get(at..).unwrap_or(""));
+        let shown = out.trim();
+        Some(if shown.is_empty() { target } else { shown }.to_owned())
     }
 
     /// Inserts a cross-reference to bookmark `target` at the caret (replacing a selection
@@ -564,13 +452,9 @@ impl Editor {
         kind: CrossRefKind,
         page_of: &dyn Fn(BlockId) -> Option<u32>,
     ) -> Result<ChangeSet, EditorError> {
-        let caret = self.clamp(self.selection.head);
-        let Some(paragraph) = self.doc.paragraph(caret.block) else {
+        let Some((caret, paragraph)) = self.insertion_point()? else {
             return Ok(ChangeSet::default());
         };
-        if paragraph.props.toc_target.is_some() {
-            return Err(EditorError::ReadOnly);
-        }
         let Some(text) = self.cross_ref_text(target, kind, page_of) else {
             return Ok(ChangeSet::default());
         };
@@ -579,60 +463,35 @@ impl Editor {
             .cross_ref_at(caret.offset)
             .filter(|r| r.range.start < caret.offset)
             .map_or(caret.offset, |r| r.range.end);
-        let mut b = EditBuilder::default();
-        b.apply(
-            &mut self.doc,
-            Operation::InsertText {
-                block: caret.block,
-                offset,
-                text: text.clone(),
-                format: None,
-            },
-        )?;
-        let mut cross_refs = self
-            .doc
-            .paragraph(caret.block)
-            .map(|p| p.cross_refs().to_vec())
-            .unwrap_or_default();
-        cross_refs.push(CrossRef {
-            range: offset..offset + text.len(),
-            target: target.to_owned(),
-            kind,
-        });
-        b.apply(
-            &mut self.doc,
-            Operation::SetCrossRefs {
-                block: caret.block,
-                cross_refs,
-            },
-        )?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        self.selection = Selection::caret(DocPosition {
-            block: caret.block,
-            offset: offset + text.len(),
-        });
-        self.preferred_x = None;
-        Ok(b.dirty)
+        let block = caret.block;
+        self.insert_field(DocPosition::new(block, offset), &text, |p, range| {
+            let mut cross_refs = p.cross_refs().to_vec();
+            cross_refs.push(CrossRef {
+                range,
+                target: target.to_owned(),
+                kind,
+            });
+            Operation::SetCrossRefs { block, cross_refs }
+        })
     }
 
-    /// Turns cross-reference `index` of `block` back into plain text (the text stays).
-    pub fn remove_cross_ref(
+    /// Inserts `text` at `at` and makes it a field with `set`, which gets the paragraph with the
+    /// text in it and the text's range. The caret lands after the field. One undo step.
+    fn insert_field(
         &mut self,
-        block: BlockId,
-        index: usize,
+        at: DocPosition,
+        text: &str,
+        set: impl FnOnce(&Paragraph, Range<usize>) -> Operation,
     ) -> Result<ChangeSet, EditorError> {
-        let Some(paragraph) = self.doc.paragraph(block) else {
-            return Ok(ChangeSet::default());
-        };
-        if index >= paragraph.cross_refs().len() {
-            return Ok(ChangeSet::default());
-        }
-        let mut cross_refs = paragraph.cross_refs().to_vec();
-        cross_refs.remove(index);
+        let end = at.offset + text.len();
         let mut b = EditBuilder::default();
-        b.apply(&mut self.doc, Operation::SetCrossRefs { block, cross_refs })?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok(b.dirty)
+        b.insert(&mut self.doc, at, text, None)?;
+        if let Some(paragraph) = self.doc.paragraph(at.block) {
+            let op = set(paragraph, at.offset..end);
+            b.apply(&mut self.doc, op)?;
+        }
+        self.place_caret(DocPosition::new(at.block, end));
+        self.commit(b)
     }
 
     /// Brings every cross-reference's text up to date (bookmark text and page numbers), as
@@ -642,63 +501,13 @@ impl Editor {
         &mut self,
         page_of: &dyn Fn(BlockId) -> Option<u32>,
     ) -> Result<ChangeSet, EditorError> {
-        // (paragraph, [(index, new text)]) for every stale reference.
-        let mut stale: Vec<(BlockId, Vec<(usize, String)>)> = Vec::new();
-        for paragraph in self.doc.paragraphs() {
-            let mut changes = Vec::new();
-            for (index, r) in paragraph.cross_refs().iter().enumerate() {
-                let Some(wanted) = self.cross_ref_text(&r.target, r.kind, page_of) else {
-                    continue;
-                };
-                if paragraph.text().get(r.range.clone()) != Some(wanted.as_str()) {
-                    changes.push((index, wanted));
-                }
-            }
-            if !changes.is_empty() {
-                stale.push((paragraph.id, changes));
-            }
-        }
-        if stale.is_empty() {
-            return Ok(ChangeSet::default());
-        }
-        let mut b = EditBuilder::default();
-        let caret = self.selection;
-        for (block, changes) in stale {
-            let Some(paragraph) = self.doc.paragraph(block) else {
-                continue;
-            };
-            let old = paragraph.cross_refs().to_vec();
-            let ranges: Vec<_> = old.iter().map(|r| r.range.clone()).collect();
-            let mut new_refs = old.clone();
-            for (r, range) in new_refs.iter_mut().zip(shifted_ranges(&ranges, &changes)) {
-                r.range = range;
-            }
-            // Deleting a reference's text drops the reference, and undoing the deletion only
-            // brings the text back. Setting the list to itself first makes the undo's last
-            // step put the old references back over the restored text.
-            b.apply(
-                &mut self.doc,
-                Operation::SetCrossRefs {
-                    block,
-                    cross_refs: old.clone(),
-                },
-            )?;
-            self.replace_field_texts(&mut b, block, &ranges, &changes)?;
-            b.apply(
-                &mut self.doc,
-                Operation::SetCrossRefs {
-                    block,
-                    cross_refs: new_refs,
-                },
-            )?;
-        }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        // The caret keeps its block; its offset is clamped to the new text.
-        self.selection = Selection {
-            anchor: self.clamp(caret.anchor),
-            head: self.clamp(caret.head),
-        };
-        Ok(b.dirty)
+        self.refresh_fields(
+            Paragraph::cross_refs,
+            |r| r.range.clone(),
+            |r, range| r.range = range,
+            |editor, r| editor.cross_ref_text(&r.target, r.kind, page_of),
+            |block, cross_refs| Operation::SetCrossRefs { block, cross_refs },
+        )
     }
 
     // ------------------------------------------------------------ table styles and merging
@@ -706,20 +515,14 @@ impl Editor {
     /// Name of the style of the table the caret is in.
     pub fn table_style_name(&self) -> Option<String> {
         let cell = self.caret_cell()?;
-        self.doc
-            .table(cell.table)?
-            .style
-            .as_ref()
-            .map(|style| style.name.clone())
+        let style = self.doc.table(cell.table)?.style.as_ref()?;
+        Some(style.name.clone())
     }
 
     /// Applies the built-in table style `name` to the caret's table (`None` removes the
     /// style and leaves the borders as they are). Unknown names do nothing.
     pub fn set_table_style(&mut self, name: Option<&str>) -> Result<ChangeSet, EditorError> {
-        let Some(cell) = self.caret_cell() else {
-            return Ok(ChangeSet::default());
-        };
-        let Some(old) = self.doc.table(cell.table).cloned() else {
+        let Some((_, old)) = self.caret_table() else {
             return Ok(ChangeSet::default());
         };
         // A text box or chapter item is defined by its style; the Table menu's styles would
@@ -728,19 +531,13 @@ impl Editor {
             return Ok(ChangeSet::default());
         }
         let mut new = old.clone();
-        match name {
+        match name.map(TableStyle::builtin) {
             None => new.style = None,
-            Some(name) => {
-                let Some((style, borders)) = TableStyle::builtin(name) else {
-                    return Ok(ChangeSet::default());
-                };
-                new.apply_style(Some(style), borders);
-            }
+            Some(Some((style, borders))) => new.apply_style(Some(style), borders),
+            // No built-in style has that name.
+            Some(None) => return Ok(ChangeSet::default()),
         }
-        if new == old {
-            return Ok(ChangeSet::default());
-        }
-        self.replace_table_keeping_caret(old, new)
+        self.replace_table_keeping_caret(Some(new).filter(|new| *new != old))
     }
 
     /// Whether the caret's cell can merge with the cell to its right.
@@ -761,41 +558,19 @@ impl Editor {
     /// Merges the caret's cell with the cell to its right: one cell across both, holding
     /// the text of both.
     pub fn merge_cell_right(&mut self) -> Result<ChangeSet, EditorError> {
-        match self.merged_right() {
-            Some((old, new)) => self.replace_table_keeping_caret(old, new),
-            None => Ok(ChangeSet::default()),
-        }
+        self.replace_table_keeping_caret(self.merged_right())
     }
 
     /// Merges the caret's cell with the cell below it: the cell below becomes a
     /// continuation of this one and its text moves up.
     pub fn merge_cell_below(&mut self) -> Result<ChangeSet, EditorError> {
-        let Some((old, mut new, fresh)) = self.merged_below() else {
-            return Ok(ChangeSet::default());
-        };
-        if let Some((row, cell)) = fresh {
-            let id = self.doc.alloc_id();
-            if let Some(slot) = new.rows.get_mut(row).and_then(|r| r.cells.get_mut(cell)) {
-                slot.paragraphs = vec![Paragraph::new(id, "")];
-            }
-        }
-        self.replace_table_keeping_caret(old, new)
+        self.replace_table_keeping_caret(self.merged_below())
     }
 
     /// Splits the caret's merged cell: a cell merged downwards is separated from the cells
-    /// below it first; otherwise a cell across several columns becomes one cell per column.
+    /// below it first. Otherwise a cell across several columns becomes one cell per column.
     pub fn split_cell(&mut self) -> Result<ChangeSet, EditorError> {
-        let Some((old, mut new, fresh)) = self.split() else {
-            return Ok(ChangeSet::default());
-        };
-        // Fresh cells need real paragraph ids.
-        for (row, cell) in fresh {
-            let id = self.doc.alloc_id();
-            if let Some(slot) = new.rows.get_mut(row).and_then(|r| r.cells.get_mut(cell)) {
-                *slot = TableCell::new(Paragraph::new(id, ""));
-            }
-        }
-        self.replace_table_keeping_caret(old, new)
+        self.replace_table_keeping_caret(self.split())
     }
 
     /// Width of the grid column the caret's cell starts at, points.
@@ -811,180 +586,126 @@ impl Editor {
     /// is left narrower than [`MIN_COLUMN_WIDTH_PT`]. A one-column table simply takes the new
     /// width.
     pub fn set_caret_column_width(&mut self, width_pt: f32) -> Result<ChangeSet, EditorError> {
-        let Some(at) = self.caret_cell() else {
-            return Ok(ChangeSet::default());
-        };
-        let Some(old) = self.doc.table(at.table).cloned() else {
-            return Ok(ChangeSet::default());
-        };
-        let Some(column) = old.column_of(at.row, at.cell) else {
-            return Ok(ChangeSet::default());
-        };
-        let mut new = old.clone();
-        if !resize_column(&mut new.widths_pt, column, width_pt) {
-            return Ok(ChangeSet::default());
-        }
-        self.replace_table_keeping_caret(old, new)
+        let resized = self.caret_table().and_then(|(at, mut table)| {
+            let column = table.column_of(at.row, at.cell)?;
+            resize_column(&mut table.widths_pt, column, width_pt).then_some(table)
+        });
+        self.replace_table_keeping_caret(resized)
     }
 
     /// Gives every column of the caret's table the same width, keeping the table's overall
     /// width.
     pub fn equalise_table_columns(&mut self) -> Result<ChangeSet, EditorError> {
-        let Some(at) = self.caret_cell() else {
-            return Ok(ChangeSet::default());
-        };
-        let Some(old) = self.doc.table(at.table).cloned() else {
-            return Ok(ChangeSet::default());
-        };
-        let mut new = old.clone();
-        if !equalise_widths(&mut new.widths_pt) {
-            return Ok(ChangeSet::default());
-        }
-        self.replace_table_keeping_caret(old, new)
+        let equalised = self
+            .caret_table()
+            .and_then(|(_, mut table)| equalise_widths(&mut table.widths_pt).then_some(table));
+        self.replace_table_keeping_caret(equalised)
     }
 
-    /// The caret's table before and after merging the caret's cell with its right
-    /// neighbour. Cells that take part in a vertical merge are left alone, so merged areas
-    /// stay rectangular.
-    fn merged_right(&self) -> Option<(Table, Table)> {
-        let at = self.caret_cell()?;
-        let old = self.doc.table(at.table)?.clone();
-        if old.box_kind().is_some() {
+    /// The caret's table after merging the caret's cell with its right neighbour. Cells that
+    /// take part in a vertical merge are left alone, so merged areas stay rectangular.
+    fn merged_right(&self) -> Option<Table> {
+        let (at, mut table) = self.caret_table()?;
+        if table.box_kind().is_some() {
             return None;
         }
-        let row = old.rows.get(at.row)?;
-        let left = row.cells.get(at.cell)?;
-        let right = row.cells.get(at.cell + 1)?;
-        let column = old.column_of(at.row, at.cell)?;
+        let left = table.cell(at.row, at.cell)?;
+        let right = table.cell(at.row, at.cell + 1)?;
+        let column = table.column_of(at.row, at.cell)?;
         let right_column = column + usize::from(left.col_span.max(1));
         if left.merged_into_above
             || right.merged_into_above
-            || continues_below(&old, at.row, column)
-            || continues_below(&old, at.row, right_column)
+            || continuation_at(&table, at.row + 1, column).is_some()
+            || continuation_at(&table, at.row + 1, right_column).is_some()
         {
             return None;
         }
-        let span = usize::from(left.col_span.max(1)) + usize::from(right.col_span.max(1));
-        if span > usize::from(u8::MAX) {
-            return None;
-        }
-        let mut new = old.clone();
-        let cells = &mut new.rows[at.row].cells;
+        let span = left.col_span.max(1).checked_add(right.col_span.max(1))?;
+        let cells = &mut table.rows[at.row].cells;
         let removed = cells.remove(at.cell + 1);
-        let target = &mut cells[at.cell];
-        target.col_span = span as u8;
-        absorb_paragraphs(target, removed.paragraphs);
-        Some((old, new))
+        cells[at.cell].col_span = span;
+        absorb_paragraphs(&mut cells[at.cell], removed.paragraphs);
+        Some(table)
     }
 
-    /// The caret's table before and after merging the caret's cell with the cell below it
-    /// (below any cells it already covers). The cell below must cover the same columns.
-    /// The last value is the (row, cell) of the covered cell when its stand-in paragraph is
-    /// a placeholder that needs a fresh id.
-    #[allow(clippy::type_complexity)]
-    fn merged_below(&self) -> Option<(Table, Table, Option<(usize, usize)>)> {
-        let at = self.caret_cell()?;
-        let old = self.doc.table(at.table)?.clone();
-        if old.box_kind().is_some() {
+    /// The caret's table after merging the caret's cell with the cell below it (below any
+    /// cells it already covers). The cell below must cover the same columns.
+    fn merged_below(&self) -> Option<Table> {
+        let (at, mut table) = self.caret_table()?;
+        let origin = table.cell(at.row, at.cell)?;
+        if table.box_kind().is_some() || origin.merged_into_above {
             return None;
         }
-        let origin = old.cell(at.row, at.cell)?;
-        if origin.merged_into_above {
-            return None;
-        }
-        let column = old.column_of(at.row, at.cell)?;
-        let span = origin.col_span.max(1);
+        let column = table.column_of(at.row, at.cell)?;
         // The first row below that this cell does not already cover.
-        let mut target_row = at.row + 1;
-        while continuation_at(&old, target_row, column).is_some() {
-            target_row += 1;
+        let mut row = at.row + 1;
+        while continuation_at(&table, row, column).is_some() {
+            row += 1;
         }
-        let (target_cell, below) = old.cell_at_column(target_row, column)?;
-        if old.column_of(target_row, target_cell)? != column
-            || below.col_span.max(1) != span
+        let (index, below) = table.cell_at_column(row, column)?;
+        if table.column_of(row, index)? != column
+            || below.col_span.max(1) != origin.col_span.max(1)
             || below.merged_into_above
         {
             return None;
         }
-        let mut new = old.clone();
-        let below = &mut new.rows[target_row].cells[target_cell];
+        let below = &mut table.rows[row].cells[index];
         below.merged_into_above = true;
         // The covered cell keeps one empty paragraph (a cell is never empty); everything
         // with content moves into the cell above under its own id.
-        let has_content = |p: &Paragraph| !p.is_empty() || !p.images().is_empty();
-        let (moved, mut empty): (Vec<Paragraph>, Vec<Paragraph>) =
-            std::mem::take(&mut below.paragraphs)
-                .into_iter()
-                .partition(has_content);
-        let mut fresh = None;
-        match empty.pop() {
-            Some(stand_in) => below.paragraphs = vec![stand_in],
-            None => {
-                below.paragraphs = vec![Paragraph::new(BlockId(0), "")];
-                fresh = Some((target_row, target_cell));
-            }
-        }
-        absorb_paragraphs(&mut new.rows[at.row].cells[at.cell], moved);
-        Some((old, new, fresh))
+        let (moved, mut empty): (Vec<_>, Vec<_>) = std::mem::take(&mut below.paragraphs)
+            .into_iter()
+            .partition(has_content);
+        below.paragraphs = vec![empty.pop().unwrap_or_else(placeholder)];
+        absorb_paragraphs(&mut table.rows[at.row].cells[at.cell], moved);
+        Some(table)
     }
 
-    /// The caret's table before and after splitting the caret's cell, and the (row, cell)
-    /// slots of `new` that hold placeholder cells needing fresh paragraph ids.
-    #[allow(clippy::type_complexity)]
-    fn split(&self) -> Option<(Table, Table, Vec<(usize, usize)>)> {
-        let at = self.caret_cell()?;
-        let old = self.doc.table(at.table)?.clone();
-        if old.box_kind().is_some() {
+    /// The caret's table after splitting the caret's cell.
+    fn split(&self) -> Option<Table> {
+        let (at, mut table) = self.caret_table()?;
+        if table.box_kind().is_some() {
             return None;
         }
-        let cell = old.cell(at.row, at.cell)?;
-        let column = old.column_of(at.row, at.cell)?;
-        let mut new = old.clone();
+        let column = table.column_of(at.row, at.cell)?;
         // A vertical merge comes apart first: the covered cells become cells again.
         let mut row = at.row + 1;
-        let mut separated = false;
-        while let Some(index) = continuation_at(&new, row, column) {
-            new.rows[row].cells[index].merged_into_above = false;
-            separated = true;
+        while let Some(index) = continuation_at(&table, row, column) {
+            table.rows[row].cells[index].merged_into_above = false;
             row += 1;
         }
-        if separated {
-            return Some((old, new, Vec::new()));
+        if row > at.row + 1 {
+            return Some(table);
         }
-        let span = usize::from(cell.col_span.max(1));
+        let cells = &mut table.rows[at.row].cells;
+        let span = usize::from(std::mem::replace(&mut cells[at.cell].col_span, 1));
         if span <= 1 {
             return None;
         }
-        let mut fresh = Vec::new();
-        let cells = &mut new.rows[at.row].cells;
-        cells[at.cell].col_span = 1;
-        for extra in 1..span {
-            let slot = at.cell + extra;
-            // A placeholder: `split_cell` gives it a paragraph with a real id.
-            cells.insert(slot, TableCell::new(Paragraph::new(BlockId(0), "")));
-            fresh.push((at.row, slot));
+        for slot in at.cell + 1..at.cell + span {
+            cells.insert(slot, TableCell::new(placeholder()));
         }
-        Some((old, new, fresh))
+        Some(table)
     }
 
-    /// Replaces the caret's table and keeps the caret in its paragraph when that still
-    /// exists (otherwise the clamp moves it to a valid place).
+    /// Puts `new` in place of the caret's table (`None` changes nothing), with real ids for its
+    /// [`placeholder`] paragraphs. The caret stays in its paragraph when that still exists
+    /// (otherwise the clamp moves it to a valid place).
     fn replace_table_keeping_caret(
         &mut self,
-        old: Table,
-        new: Table,
+        new: Option<Table>,
     ) -> Result<ChangeSet, EditorError> {
-        let caret = self.selection.head;
+        let Some(mut new) = new else {
+            return Ok(ChangeSet::default());
+        };
+        for p in cell_paragraphs_mut(&mut new).filter(|p| p.id == PLACEHOLDER_ID) {
+            p.id = self.doc.alloc_id();
+        }
+        let table = new.id;
         let mut b = EditBuilder::default();
-        b.apply(
-            &mut self.doc,
-            Operation::ReplaceTable { table: old.id, new },
-        )?;
-        b.record(&mut self.history, EditKind::Other, Instant::now());
-        let head = self.clamp(caret);
-        self.selection = Selection::caret(head);
-        self.preferred_x = None;
-        Ok(b.dirty)
+        b.apply(&mut self.doc, Operation::ReplaceTable { table, new })?;
+        let caret = self.clamp(self.selection.head);
+        Ok(self.finish_table_edit(b, Some(caret)))
     }
 
     /// True when `block` is a paragraph of a cell covered by a vertical merge: it is not
@@ -1002,13 +723,16 @@ impl Editor {
     }
 }
 
-/// Direct formatting of the character at `offset`, if it has any.
-fn paragraph_format_at(
-    paragraph: Option<&Paragraph>,
-    offset: usize,
-) -> Option<libertum_model::CharFormat> {
-    let format = paragraph?.format_of(offset);
-    (!format.is_empty()).then_some(format)
+/// The id of a [`placeholder`]. No paragraph in a document has it.
+const PLACEHOLDER_ID: BlockId = BlockId(0);
+
+/// An empty paragraph for a table that is still being put together.
+fn placeholder() -> Paragraph {
+    Paragraph::new(PLACEHOLDER_ID, "")
+}
+
+fn has_content(p: &Paragraph) -> bool {
+    !p.is_empty() || !p.images().is_empty()
 }
 
 /// Index of the cell of `row` that starts at grid column `column` and continues the cell
@@ -1018,22 +742,12 @@ fn continuation_at(table: &Table, row: usize, column: usize) -> Option<usize> {
     (row > 0 && cell.merged_into_above && table.column_of(row, index)? == column).then_some(index)
 }
 
-/// True when the cell starting at grid column `column` of `row` is continued by the row
-/// below.
-fn continues_below(table: &Table, row: usize, column: usize) -> bool {
-    continuation_at(table, row + 1, column).is_some()
-}
-
-/// Moves `paragraphs` into `cell`, dropping empty ones; an empty `cell` is replaced by them.
+/// Moves `paragraphs` into `cell`, dropping empty ones. An empty `cell` is replaced by them.
 fn absorb_paragraphs(cell: &mut TableCell, paragraphs: Vec<Paragraph>) {
-    let has_content = |p: &Paragraph| !p.is_empty() || !p.images().is_empty();
     let incoming: Vec<Paragraph> = paragraphs.into_iter().filter(has_content).collect();
-    if incoming.is_empty() {
-        return;
-    }
     if cell.paragraphs.iter().any(has_content) {
         cell.paragraphs.extend(incoming);
-    } else {
+    } else if !incoming.is_empty() {
         cell.paragraphs = incoming;
     }
 }
@@ -1050,33 +764,28 @@ fn resize_column(widths: &mut [f32], column: usize, width_pt: f32) -> bool {
         return false;
     }
     let total: f32 = widths.iter().sum();
-    if widths.len() == 1 {
-        let width = width_pt.clamp(MIN_COLUMN_WIDTH_PT, MAX_COLUMN_WIDTH_PT);
-        let changed = (width - widths[0]).abs() > 0.01;
-        widths[0] = width;
-        return changed;
-    }
     let others = total - widths[column];
     let least = MIN_COLUMN_WIDTH_PT * (widths.len() - 1) as f32;
-    let width = width_pt.clamp(
-        MIN_COLUMN_WIDTH_PT,
-        (total - least).max(MIN_COLUMN_WIDTH_PT),
-    );
+    let widest = if widths.len() == 1 {
+        MAX_COLUMN_WIDTH_PT
+    } else {
+        (total - least).max(MIN_COLUMN_WIDTH_PT)
+    };
+    let width = width_pt.clamp(MIN_COLUMN_WIDTH_PT, widest);
     let rest = (total - width).max(least);
     // Other columns keep their proportions to each other.
     let factor = if others > 0.0 { rest / others } else { 1.0 };
-    let before: Vec<f32> = widths.to_vec();
+    let mut changed = false;
     for (index, value) in widths.iter_mut().enumerate() {
-        if index == column {
-            *value = width;
+        let new = if index == column {
+            width
         } else {
-            *value = (*value * factor).max(MIN_COLUMN_WIDTH_PT);
-        }
+            (*value * factor).max(MIN_COLUMN_WIDTH_PT)
+        };
+        changed |= (*value - new).abs() > 0.01;
+        *value = new;
     }
-    before
-        .iter()
-        .zip(widths.iter())
-        .any(|(old, new)| (old - new).abs() > 0.01)
+    changed
 }
 
 /// Gives every column the same width, keeping the total. Returns whether anything changed.
@@ -1095,7 +804,7 @@ fn equalise_widths(widths: &mut [f32]) -> bool {
 /// Writes `seconds` (unix time, UTC) as a local date, time or both in `format`.
 ///
 /// The clock and the time zone belong to the machine, not the document, so this lives here
-/// rather than in `libertum-model`; a timestamp out of range falls back to "now" instead of
+/// rather than in `libertum-model`. A timestamp out of range falls back to "now" instead of
 /// panicking.
 pub fn format_date_time(seconds: i64, format: DateTimeFormat) -> String {
     use chrono::TimeZone as _;
@@ -1123,7 +832,7 @@ impl Editor {
     /// Inserts a date and time at the caret, as one undo step.
     ///
     /// An [`Updated`](DateTimeSource::Updated) field shows the document's last save (or
-    /// `now_secs` when it has never been saved) and is rewritten on every save; an
+    /// `now_secs` when it has never been saved) and is rewritten on every save. An
     /// [`Inserted`](DateTimeSource::Inserted) field keeps the moment it was inserted.
     pub fn insert_date_time(
         &mut self,
@@ -1136,52 +845,20 @@ impl Editor {
             DateTimeSource::Updated => self.doc.saved_at().unwrap_or(now_secs),
         };
         let text = format_date_time(stamp, format);
-        let caret = self.clamp(self.selection.head);
-        let Some(paragraph) = self.doc.paragraph(caret.block) else {
+        let Some((caret, paragraph)) = self.insertion_point()? else {
             return Ok(ChangeSet::default());
         };
-        if paragraph.props.toc_target.is_some() {
-            return Err(EditorError::ReadOnly);
-        }
         // Inside an existing date field the new one would overlap it: put it after.
         let offset = paragraph
             .date_field_at(caret.offset)
             .filter(|f| f.range.start < caret.offset)
             .map_or(caret.offset, |f| f.range.end);
-        let mut b = EditBuilder::default();
-        b.apply(
-            &mut self.doc,
-            Operation::InsertText {
-                block: caret.block,
-                offset,
-                text: text.clone(),
-                format: None,
-            },
-        )?;
-        let mut fields = self
-            .doc
-            .paragraph(caret.block)
-            .map(|p| p.date_fields().to_vec())
-            .unwrap_or_default();
-        fields.push(DateTimeField::new(
-            offset..offset + text.len(),
-            source,
-            format,
-        ));
-        b.apply(
-            &mut self.doc,
-            Operation::SetDateTimeFields {
-                block: caret.block,
-                date_fields: fields,
-            },
-        )?;
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        self.selection = Selection::caret(DocPosition {
-            block: caret.block,
-            offset: offset + text.len(),
-        });
-        self.preferred_x = None;
-        Ok(b.dirty)
+        let block = caret.block;
+        self.insert_field(DocPosition::new(block, offset), &text, |p, range| {
+            let mut date_fields = p.date_fields().to_vec();
+            date_fields.push(DateTimeField::new(range, source, format));
+            Operation::SetDateTimeFields { block, date_fields }
+        })
     }
 
     /// Rewrites every "updated date and time" field to the document's last save (or
@@ -1189,17 +866,39 @@ impl Editor {
     /// empty change set when nothing was stale.
     pub fn refresh_date_fields(&mut self, now_secs: i64) -> Result<ChangeSet, EditorError> {
         let stamp = self.doc.saved_at().unwrap_or(now_secs);
+        self.refresh_fields(
+            Paragraph::date_fields,
+            |field| field.range.clone(),
+            |field, range| field.range = range,
+            |_, field| {
+                let stale = field.follows_save();
+                stale.then(|| format_date_time(stamp, field.format))
+            },
+            |block, date_fields| Operation::SetDateTimeFields { block, date_fields },
+        )
+    }
+
+    /// Brings the text of every field of one kind up to date, as one undoable step. `fields`
+    /// are a paragraph's fields, `range_of` and `set_range` read and move one, `wanted` is the
+    /// text it should show (`None` leaves it alone) and `set` the operation that stores them.
+    /// The caret keeps its block. Its offset is clamped to the new text.
+    fn refresh_fields<F: Clone>(
+        &mut self,
+        fields: fn(&Paragraph) -> &[F],
+        range_of: fn(&F) -> Range<usize>,
+        set_range: fn(&mut F, Range<usize>),
+        wanted: impl Fn(&Self, &F) -> Option<String>,
+        set: fn(BlockId, Vec<F>) -> Operation,
+    ) -> Result<ChangeSet, EditorError> {
         // (paragraph, [(index, new text)]) for every stale field.
         let mut stale: Vec<(BlockId, Vec<(usize, String)>)> = Vec::new();
         for paragraph in self.doc.paragraphs() {
             let mut changes = Vec::new();
-            for (index, field) in paragraph.date_fields().iter().enumerate() {
-                if !field.follows_save() {
-                    continue;
-                }
-                let wanted = format_date_time(stamp, field.format);
-                if paragraph.text().get(field.range.clone()) != Some(wanted.as_str()) {
-                    changes.push((index, wanted));
+            for (index, field) in fields(paragraph).iter().enumerate() {
+                if let Some(text) = wanted(self, field)
+                    && paragraph.text().get(range_of(field)) != Some(text.as_str())
+                {
+                    changes.push((index, text));
                 }
             }
             if !changes.is_empty() {
@@ -1210,87 +909,56 @@ impl Editor {
             return Ok(ChangeSet::default());
         }
         let mut b = EditBuilder::default();
-        let caret = self.selection;
         for (block, changes) in stale {
             let Some(paragraph) = self.doc.paragraph(block) else {
                 continue;
             };
-            let old = paragraph.date_fields().to_vec();
-            let ranges: Vec<_> = old.iter().map(|f| f.range.clone()).collect();
-            let mut new_fields = old.clone();
-            for (field, range) in new_fields.iter_mut().zip(shifted_ranges(&ranges, &changes)) {
-                field.range = range;
+            let old = fields(paragraph).to_vec();
+            let mut new = old.clone();
+            let ranges: Vec<_> = old.iter().map(range_of).collect();
+            for (field, range) in new.iter_mut().zip(shifted_ranges(&ranges, &changes)) {
+                set_range(field, range);
             }
-            // Setting the list to itself first makes the undo's last step restore the old
-            // fields over the restored text (the same trick cross-references use).
-            b.apply(
-                &mut self.doc,
-                Operation::SetDateTimeFields {
-                    block,
-                    date_fields: old.clone(),
-                },
-            )?;
-            self.replace_field_texts(&mut b, block, &ranges, &changes)?;
-            b.apply(
-                &mut self.doc,
-                Operation::SetDateTimeFields {
-                    block,
-                    date_fields: new_fields,
-                },
-            )?;
+            // Deleting a field's text drops the field, and undoing the deletion only brings the
+            // text back. Setting the list to itself first makes the undo's last step put the
+            // old fields back over the restored text.
+            b.apply(&mut self.doc, set(block, old))?;
+            // Back to front, so earlier offsets stay valid.
+            for (index, text) in changes.iter().rev() {
+                self.replace_field_text(&mut b, block, ranges[*index].clone(), text)?;
+            }
+            b.apply(&mut self.doc, set(block, new))?;
         }
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        self.selection = Selection {
-            anchor: self.clamp(caret.anchor),
-            head: self.clamp(caret.head),
-        };
-        Ok(b.dirty)
+        let change = self.commit(b)?;
+        let Selection { anchor, head } = self.selection;
+        self.selection = Selection::new(self.clamp(anchor), self.clamp(head));
+        Ok(change)
     }
 
-    /// Puts the new text of each changed field (by index into `ranges`) in place of the old.
-    fn replace_field_texts(
+    /// Puts `text` in place of a field's text at `range`, with the formatting the old text
+    /// started with.
+    fn replace_field_text(
         &mut self,
         b: &mut EditBuilder,
         block: BlockId,
-        ranges: &[std::ops::Range<usize>],
-        changes: &[(usize, String)],
+        range: Range<usize>,
+        text: &str,
     ) -> Result<(), EditorError> {
-        // Back to front, so earlier offsets stay valid.
-        for (index, text) in changes.iter().rev() {
-            let range = ranges[*index].clone();
-            // The new text keeps the formatting of the old text's first character.
-            let format = paragraph_format_at(self.doc.paragraph(block), range.start);
-            let offset = range.start;
-            b.apply(&mut self.doc, Operation::DeleteRange { block, range })?;
-            if !text.is_empty() {
-                let runs = format
-                    .map(|format| {
-                        vec![Run {
-                            range: 0..text.len(),
-                            format,
-                        }]
-                    })
-                    .unwrap_or_default();
-                b.apply(
-                    &mut self.doc,
-                    Operation::InsertText {
-                        block,
-                        offset,
-                        text: text.clone(),
-                        format: Some(runs),
-                    },
-                )?;
-            }
-        }
-        Ok(())
+        let at = DocPosition::new(block, range.start);
+        let format = self.doc.paragraph(block).map(|p| p.format_of(at.offset));
+        let runs = format
+            .filter(|format| !format.is_empty())
+            .map(|format| Run {
+                range: 0..text.len(),
+                format,
+            });
+        b.delete(&mut self.doc, block, range)?;
+        b.insert(&mut self.doc, at, text, Some(runs.into_iter().collect()))
     }
 }
 
 /// Where each of `ranges` (front to back) is once the texts in `changes` replaced theirs.
-fn shifted_ranges(
-    ranges: &[std::ops::Range<usize>],
-    changes: &[(usize, String)],
-) -> Vec<std::ops::Range<usize>> {
+fn shifted_ranges(ranges: &[Range<usize>], changes: &[(usize, String)]) -> Vec<Range<usize>> {
     let mut shift = 0isize;
     ranges
         .iter()

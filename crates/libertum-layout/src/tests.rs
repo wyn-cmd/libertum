@@ -1716,8 +1716,6 @@ fn each_section_uses_its_own_columns() {
         second.slices.iter().all(|sl| sl.col == 0),
         "a short section may not reach its second column"
     );
-    assert_eq!(s.column_count(0), 1);
-    assert_eq!(s.column_count(1), 2);
     assert!(s.column_width(1) < s.column_width(0));
 }
 
@@ -2359,7 +2357,6 @@ fn a_pageless_view_draws_no_page_numbers_or_headers() {
 
     assert!(s.set_pageless(true), "turning pageless on re-paginates");
     s.paginate_all();
-    assert!(s.is_pageless());
     let decorations = s.page_decorations(0);
     assert!(
         !decorations
@@ -3338,4 +3335,118 @@ fn editing_last_line_of_tall_paragraph_keeps_earlier_line_item_keys() {
         "earlier lines of the same paragraph must keep their strip keys"
     );
     assert_ne!(before.last(), after.last());
+}
+
+/// Pages as laid out: each paragraph's lines and place, the notes, and the page's number.
+fn shape(s: &LayoutState) -> Vec<String> {
+    let page = |p: &PageLayout| {
+        let mut out = format!("{} {} ", p.number, p.endnotes);
+        for s in &p.slices {
+            out += &format!("{}:{}-{}@{} ", s.para, s.line_start, s.line_end, s.y);
+        }
+        for note in &p.notes {
+            out += &format!("[{} {}] ", note.number, note.text);
+        }
+        out
+    };
+    s.pages().iter().map(page).collect()
+}
+
+fn laid_out_afresh(s: &LayoutState) -> LayoutState {
+    let paragraphs = s.paragraphs().to_vec();
+    let mut fresh = LayoutState::new(*s.geometry(), paragraphs, LayoutOptions::default());
+    fresh.paginate_all();
+    fresh
+}
+
+fn note(kind: libertum_model::NoteKind, words: usize) -> spike::NoteSnapshot {
+    spike::NoteSnapshot {
+        kind,
+        offset: 0,
+        text: "A note of some words. ".repeat(words),
+        number: 0,
+        spans: Vec::new(),
+    }
+}
+
+/// Whatever is edited, and however far the document was laid out, the pages end up as if it had
+/// been laid out from the start.
+#[test]
+fn pages_after_random_edits_match_a_fresh_layout() {
+    use libertum_model::NoteKind;
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as usize % n
+    };
+    for round in 0..24 {
+        let mut s = LayoutState::new(
+            PageGeometry::a4(),
+            generate_document(4, round),
+            LayoutOptions::default(),
+        );
+        if round % 3 == 0 {
+            s.paginate_until(2);
+        } else {
+            s.paginate_all();
+        }
+        for step in 0..24 {
+            let n = s.paragraph_count();
+            let at = below(n);
+            let mut p = s.paragraphs()[below(n)].clone();
+            (p.id, p.version) = (1_000_000 + step, 1);
+            p.keep_with_next = below(4) == 0;
+            p.keep_together = below(4) == 0;
+            p.widow_control = below(4) > 0;
+            p.page_break_before = below(20) == 0;
+            if round % 2 == 1 && below(3) == 0 {
+                let kind = [NoteKind::Footnote, NoteKind::Footnote, NoteKind::Endnote][below(3)];
+                p.notes = vec![note(kind, 1 + below(12))];
+            }
+            match below(5) {
+                0 | 1 => drop(s.insert_paragraph(at, p)),
+                2 if n > 5 => drop(s.remove_paragraph(at)),
+                3 => {
+                    let changed = |i: usize| {
+                        let mut p = s.paragraphs()[i].clone();
+                        p.version += 100;
+                        p.space_before_pt += 9.0;
+                        (i, p)
+                    };
+                    let items = (at..n.min(at + 3)).map(changed).collect();
+                    s.replace_paragraphs_deferred(items);
+                }
+                _ => drop(s.replace_paragraph(at, p)),
+            }
+            if below(3) == 0 {
+                s.paginate_all();
+                let fresh = shape(&laid_out_afresh(&s));
+                assert_eq!(shape(&s), fresh, "round {round}, step {step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_page_leaves_room_for_its_own_notes() {
+    use libertum_model::NoteKind;
+    let mut paragraphs = generate_document(6, 3);
+    let last = paragraphs.len() - 1;
+    paragraphs[0].notes = vec![note(NoteKind::Footnote, 1)];
+    paragraphs[last - 12].notes = vec![note(NoteKind::Footnote, 60)];
+    let mut s = LayoutState::new(PageGeometry::a4(), paragraphs, LayoutOptions::default());
+    s.paginate_all();
+    let page = s.page_of_para(last - 12);
+    let rule = s.page_decorations(page).into_iter().find_map(|d| match d {
+        Decoration::Rect { y, height: 0.5, .. } => Some(y),
+        _ => None,
+    });
+    let text_ends = s.geometry().margins.top + s.pages()[page].used_height;
+    let rule = rule.expect("the line above the notes");
+    assert!(
+        text_ends <= rule + 8.0,
+        "text to {text_ends}, notes from {rule}"
+    );
 }

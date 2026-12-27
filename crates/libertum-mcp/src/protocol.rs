@@ -127,12 +127,6 @@ pub struct FormatPatch {
     pub letter_spacing_pt: Option<f32>,
 }
 
-impl FormatPatch {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
 /// Paragraph alignment as a writer names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParaAlign {
@@ -148,7 +142,7 @@ pub struct ParaPatch {
     pub align: Option<ParaAlign>,
     pub indent_left_pt: Option<f32>,
     pub indent_right_pt: Option<f32>,
-    /// Extra indent of the first line; negative hangs it.
+    /// Extra indent of the first line. Negative hangs it.
     pub first_line_indent_pt: Option<f32>,
     pub space_before_pt: Option<f32>,
     pub space_after_pt: Option<f32>,
@@ -157,12 +151,6 @@ pub struct ParaPatch {
     pub keep_with_next: Option<bool>,
     pub keep_together: Option<bool>,
     pub page_break_before: Option<bool>,
-}
-
-impl ParaPatch {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
 }
 
 /// The kind of list a paragraph belongs to.
@@ -210,12 +198,6 @@ pub struct HeaderFooterPatch {
     pub different_even_odd: Option<bool>,
 }
 
-impl HeaderFooterPatch {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paper {
     A4,
@@ -239,12 +221,6 @@ pub struct PagePatch {
     pub margin_right_pt: Option<f32>,
     pub margin_bottom_pt: Option<f32>,
     pub margin_left_pt: Option<f32>,
-}
-
-impl PagePatch {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
 }
 
 /// What the server asks. `document: None` means the active document.
@@ -271,7 +247,7 @@ pub enum Request {
         case_sensitive: bool,
         limit: usize,
     },
-    /// Replace `start..end` with `text`; an empty `text` deletes, an empty range inserts.
+    /// Replace `start..end` with `text`. An empty `text` deletes, an empty range inserts.
     ReplaceRange {
         document: Option<u64>,
         start: Position,
@@ -316,7 +292,7 @@ pub enum Request {
         document: Option<u64>,
         patch: PagePatch,
     },
-    /// Make the text from `start` to `end` (one paragraph) a link; an empty `url` removes it.
+    /// Make the text from `start` to `end` (one paragraph) a link. An empty `url` removes it.
     SetLink {
         document: Option<u64>,
         start: Position,

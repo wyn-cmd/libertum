@@ -37,7 +37,7 @@ pub const CHECKSUMS: &str = "SHA256SUMS";
 /// The largest checksum file read, in bytes.
 const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
 
-/// What the running machine looks like; separate from [`plan`] so it can be tested.
+/// What the running machine looks like. Separate from [`plan`] so it can be tested.
 #[derive(Debug, Clone, Default)]
 pub struct Host {
     pub os: &'static str,
@@ -108,7 +108,7 @@ pub enum Plan {
     Package { package: Asset, tool: PackageTool },
     /// Replace the app bundle at `bundle` from the release's zip.
     Mac { zip: Asset, bundle: PathBuf },
-    /// Nothing automatic applies; open the release page.
+    /// Nothing automatic applies. Open the release page.
     Page,
 }
 
@@ -183,7 +183,7 @@ pub fn plan(host: &Host, release: &Release) -> Plan {
     }
 }
 
-/// `…/Libertum.app` for a program at `…/Libertum.app/Contents/MacOS/libertum`.
+/// `…/Libertum.app` for a program at `…/Libertum.app/Contents/macOS/libertum`.
 fn app_bundle(exe: &Path) -> Option<PathBuf> {
     let bundle = exe.parent()?.parent()?.parent()?;
     (bundle.extension()? == "app").then(|| bundle.to_path_buf())
@@ -207,7 +207,7 @@ enum Step {
         new_app: PathBuf,
         bundle: PathBuf,
     },
-    /// The package is already installed; start this program after Libertum closes.
+    /// The package is already installed. Start this program after Libertum closes.
     Restart {
         exe: PathBuf,
     },
@@ -216,9 +216,9 @@ enum Step {
 /// The result of [`prepare`].
 #[derive(Debug, Clone)]
 pub enum Prepared {
-    /// Ready; install when Libertum closes.
+    /// Ready. Install when Libertum closes.
     Restart(Staged),
-    /// A package was saved to `file`; the user runs `command` in a terminal.
+    /// A package was saved to `file`. The user runs `command` in a terminal.
     Command { command: String, file: PathBuf },
 }
 
@@ -466,7 +466,7 @@ fn install_package(tool: PackageTool, file: &Path) -> Result<(), String> {
     ))
 }
 
-/// The last non-empty line of a program's error output, for a one-line message; a command
+/// The last non-empty line of a program's error output, for a one-line message. A command
 /// that failed silently says so.
 fn last_line(text: &str) -> String {
     text.lines()
@@ -787,7 +787,7 @@ mod tests {
     fn a_mac_app_is_replaced_only_when_it_is_a_bundle() {
         let mut mac = host(
             "macos",
-            "/Applications/Libertum.app/Contents/MacOS/libertum",
+            "/Applications/Libertum.app/Contents/macOS/libertum",
         );
         mac.arch = "aarch64";
         assert_eq!(

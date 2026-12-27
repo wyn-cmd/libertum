@@ -3,8 +3,10 @@
 //! A list paragraph carries a [`ListItem`]: the list's style, the item's level (0 to 8, as
 //! DOCX `w:ilvl`) and a *group*: paragraphs of one group are numbered as one list, even with
 //! other paragraphs between them (DOCX `w:numId`, ODT `text:list` with `text:continue-list`).
-//! Numbers are not stored; [`Document::list_labels`](crate::Document::list_labels) works
+//! Numbers are not stored. [`Document::list_labels`](crate::Document::list_labels) works
 //! them out in one pass, like a field.
+
+use std::collections::HashMap;
 
 /// The built-in list styles (the Format inspector's Bullets & Lists popup).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -19,7 +21,7 @@ pub enum ListStyle {
     Harvard,
 }
 
-/// Deepest list level (0-based; nine levels, as DOCX and ODT).
+/// Deepest list level (0-based, nine levels, as DOCX and ODT).
 pub const MAX_LIST_LEVEL: u8 = 8;
 /// Left indent added per list level, points (half an inch, as Word).
 pub const LIST_INDENT_PT: f32 = 36.0;
@@ -101,7 +103,7 @@ fn letters(n: u32) -> String {
     std::iter::repeat_n(ch, (n / 26 + 1) as usize).collect()
 }
 
-/// Lower-case Roman numerals; numbers past 3999 fall back to decimal.
+/// Lower-case Roman numerals. Numbers past 3999 fall back to decimal.
 fn roman(n: u32) -> String {
     if n == 0 || n > 3999 {
         return n.to_string();
@@ -132,20 +134,17 @@ fn roman(n: u32) -> String {
     out
 }
 
-/// Numbers every list item in document order: per group, a counter per level; an item
+/// Numbers every list item in document order: per group, a counter per level. An item
 /// resets the counters of the levels below it. `items` yields each paragraph's list item.
 pub fn number_items<'a>(items: impl Iterator<Item = Option<&'a ListItem>>) -> Vec<Option<String>> {
-    let mut counters: std::collections::HashMap<u64, [u32; MAX_LIST_LEVEL as usize + 1]> =
-        std::collections::HashMap::new();
+    let mut counters: HashMap<u64, [u32; MAX_LIST_LEVEL as usize + 1]> = HashMap::new();
     items
         .map(|item| {
             let item = item?;
             let level = usize::from(item.level.min(MAX_LIST_LEVEL));
             let c = counters.entry(item.group).or_default();
             c[level] += 1;
-            for deeper in c.iter_mut().skip(level + 1) {
-                *deeper = 0;
-            }
+            c[level + 1..].fill(0);
             Some(item.style.label(item.level, c[level]))
         })
         .collect()

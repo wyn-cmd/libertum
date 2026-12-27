@@ -2,7 +2,7 @@
 //!
 //! ODF (and CSS) lengths carry a unit suffix: `12pt`, `2.5cm`, `1in`. DOCX uses twips, which
 //! its importer converts itself. [`parse`] is lenient about whitespace and accepts a bare
-//! number as points; [`format`] always writes points so a round trip is exact.
+//! number as points. [`format`] always writes points so a round trip is exact.
 
 /// Points per inch, as both formats define it.
 pub const PT_PER_IN: f32 = 72.0;
@@ -37,60 +37,54 @@ pub fn parse(value: &str) -> Option<f32> {
         "in" => PT_PER_IN,
         "pc" => PT_PER_PC,
         "px" => PT_PER_PX,
-        other => return unknown_unit(other),
+        // A unit this crate does not know is a failure rather than a silent point value.
+        _ => return None,
     };
     Some(number * factor)
-}
-
-/// A unit this crate does not know is a parse failure rather than a silent point value.
-fn unknown_unit(_unit: &str) -> Option<f32> {
-    None
 }
 
 /// Parses a percentage (`160%` or `1.6`) as a factor (`1.6`). Used for relative font sizes
 /// and line heights.
 pub fn parse_percent(value: &str) -> Option<f32> {
     let value = value.trim();
-    if let Some(percent) = value.strip_suffix('%') {
-        return percent
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(|v| v / 100.0);
-    }
-    value.parse::<f32>().ok().filter(|v| v.is_finite())
+    let (number, scale) = match value.strip_suffix('%') {
+        Some(percent) => (percent.trim(), 100.0),
+        None => (value, 1.0),
+    };
+    let number: f32 = number.parse().ok()?;
+    number.is_finite().then_some(number / scale)
 }
 
-/// Formats points for an attribute. Whole points stay short; other values use the shortest
+/// Formats a number for an attribute. Whole numbers stay short. Other values use the shortest
 /// decimal form that parses back to the same `f32`, so a round trip never drifts.
-pub fn format(points: f32) -> String {
-    if points.is_finite() && points.fract() == 0.0 && points.abs() < 1.0e9 {
-        return format!("{}pt", points as i64);
+pub fn number(value: f32) -> String {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1.0e9 {
+        (value as i64).to_string()
+    } else {
+        value.to_string()
     }
-    format!("{points}pt")
+}
+
+/// Formats points for an attribute (see [`number`]).
+pub fn format(points: f32) -> String {
+    number(points) + "pt"
 }
 
 /// Finds the closest standard paper size to `(width_pt, height_pt)` (orientation-insensitive)
 /// and returns `(paper, L1_delta_pt)`.
 pub fn nearest_paper(width_pt: f32, height_pt: f32) -> (libertum_model::PaperSize, f32) {
-    let (long, short) = if width_pt >= height_pt {
-        (width_pt, height_pt)
-    } else {
-        (height_pt, width_pt)
-    };
-    let mut best = libertum_model::PaperSize::A4;
-    let mut best_delta = f32::MAX;
+    let long_short = |w: f32, h: f32| if w >= h { (w, h) } else { (h, w) };
+    let (long, short) = long_short(width_pt, height_pt);
+    let mut best = (libertum_model::PaperSize::A4, f32::MAX);
     for paper in libertum_model::PaperSize::ALL {
-        let (pw, ph) = paper.points();
-        let (paper_long, paper_short) = if pw >= ph { (pw, ph) } else { (ph, pw) };
+        let (w, h) = paper.points();
+        let (paper_long, paper_short) = long_short(w, h);
         let delta = (paper_long - long).abs() + (paper_short - short).abs();
-        if delta < best_delta {
-            best_delta = delta;
-            best = paper;
+        if delta < best.1 {
+            best = (paper, delta);
         }
     }
-    (best, best_delta)
+    best
 }
 
 #[cfg(test)]

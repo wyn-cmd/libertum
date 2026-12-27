@@ -10,8 +10,6 @@ libertum-layout = { workspace = true }
 libertum-model = { workspace = true }
 image = { workspace = true }
 swash = { workspace = true }
-vello = { workspace = true, optional = true }
-pollster = { version = "0.4", optional = true }
 tiny-skia = { workspace = true }
 printpdf = { workspace = true }
 lopdf = { workspace = true }
@@ -22,9 +20,4 @@ tracing = { workspace = true }
 [dev-dependencies]
 libertum-formats-common = { workspace = true }
 parley = { workspace = true }
-
-[features]
-default = []
-# GPU page renderer (vello, offscreen wgpu texture). Off by default (PLAN §4.5).
-gpu = ["dep:vello", "dep:pollster"]
 

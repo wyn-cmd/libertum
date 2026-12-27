@@ -12,7 +12,7 @@
 //!   current content is copied into a hidden `.libertum-history` folder beside it, so the
 //!   history travels with the document through the sync service.
 //! - **Conflict copies** ([`conflict_original`]): sync services name the loser of a clash
-//!   "name (conflicted copy ...)", "name (1)" or "name-MACHINE"; these are recognised so the
+//!   "name (conflicted copy ...)", "name (1)" or "name-MACHINE". These are recognised so the
 //!   library can point at them.
 //! - **The library folder** ([`scan_library`]): the documents in one folder tree, newest first.
 //! - **"Last posted" copies** ([`save_posted`], [`load_posted`]): a chapter's text as it was
@@ -36,7 +36,7 @@ pub const HISTORY_DIR: &str = ".libertum-history";
 /// A snapshot is taken at most this often per document, however often it is saved.
 pub const MIN_SNAPSHOT_GAP_SECS: u64 = 300;
 
-/// Every snapshot from the last day is kept (up to `RECENT_CAP`); older ones thin out to one
+/// Every snapshot from the last day is kept (up to `RECENT_CAP`). Older ones thin out to one
 /// per day, and nothing is kept past `KEEP_DAYS`.
 const RECENT_SECS: u64 = 86_400;
 const RECENT_CAP: usize = 50;
@@ -54,6 +54,14 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// The file's name, as the names of what is kept about it are built from it.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "document".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 fn seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -66,21 +74,19 @@ pub fn save_atomic<E>(
     path: &Path,
     write: impl FnOnce(&Path) -> Result<(), E>,
 ) -> Result<(), SaveError<E>> {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "document".to_owned());
-    let temporary = path.with_file_name(format!(".{name}.{}.saving", std::process::id()));
+    let temporary = path.with_file_name(format!(
+        ".{}.{}.saving",
+        file_name(path),
+        std::process::id()
+    ));
     // A rename replaces the file's mode as well as its bytes. Give the new file the mode of
     // the one it replaces, or a private document (0600) would become world-readable (0644).
-    let permissions = fs::metadata(path)
-        .ok()
-        .map(|metadata| metadata.permissions());
+    let permissions = fs::metadata(path).map(|metadata| metadata.permissions());
     if let Err(error) = write(&temporary) {
         let _ = fs::remove_file(&temporary);
         return Err(SaveError::Write(error));
     }
-    if let Some(permissions) = permissions
+    if let Ok(permissions) = permissions
         && let Err(error) = fs::set_permissions(&temporary, permissions)
     {
         let _ = fs::remove_file(&temporary);
@@ -106,13 +112,21 @@ pub fn save_atomic<E>(
 /// Why [`save_atomic`] failed.
 #[derive(Debug)]
 pub enum SaveError<E> {
-    /// The caller's writer failed; the original file is untouched.
+    /// The caller's writer failed. The original file is untouched.
     Write(E),
-    /// The new file could not be given the original's permissions; it was removed and the
+    /// The new file could not be given the original's permissions. It was removed and the
     /// original is untouched.
     Permissions(io::Error),
     /// The finished temporary file could not be moved into place.
     Replace(io::Error),
+}
+
+impl From<SaveError<io::Error>> for io::Error {
+    fn from(error: SaveError<io::Error>) -> Self {
+        let (SaveError::Write(error) | SaveError::Permissions(error) | SaveError::Replace(error)) =
+            error;
+        error
+    }
 }
 
 // ------------------------------------------------------------------ change detection
@@ -142,7 +156,7 @@ impl DiskStamp {
     }
 
     /// Whether the file's *content* differs from this stamp. A file merely touched by a sync
-    /// service (same bytes, new time) is not a change; a deleted file is.
+    /// service (same bytes, new time) is not a change. A deleted file is.
     pub fn is_stale(&self, path: &Path) -> io::Result<bool> {
         Ok(match Self::of(path)? {
             None => true,
@@ -170,14 +184,24 @@ pub struct Version {
 
 /// The history folder of the document at `path`.
 pub fn history_dir(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "document".to_owned());
     path.parent()
         .unwrap_or_else(|| Path::new("."))
         .join(HISTORY_DIR)
-        .join(name)
+        .join(file_name(path))
+}
+
+/// Where a version taken at `taken` from the file `source` goes in `dir`, and its time. Two
+/// versions in the same second must not share a name, or the second would overwrite the first:
+/// this is the next free second.
+fn free_version(dir: &Path, source: &Path, mut taken: u64) -> (PathBuf, u64) {
+    let extension = source.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    loop {
+        let target = dir.join(format!("{taken}.{extension}"));
+        if !target.exists() {
+            return (target, taken);
+        }
+        taken += 1;
+    }
 }
 
 /// The earlier versions of the document at `path`, newest first.
@@ -202,7 +226,7 @@ pub fn versions(path: &Path) -> Vec<Version> {
 }
 
 /// Copies the document's current file into its history, if it differs from the newest
-/// version and the newest is older than [`MIN_SNAPSHOT_GAP_SECS`]; then thins the history.
+/// version and the newest is older than [`MIN_SNAPSHOT_GAP_SECS`]. Then thins the history.
 /// Returns the new version. Call this *before* the save that replaces the file. A document
 /// that does not exist yet has nothing to keep.
 pub fn snapshot(path: &Path, now: SystemTime) -> io::Result<Option<Version>> {
@@ -229,22 +253,14 @@ fn snapshot_after(path: &Path, now: SystemTime, gap: u64) -> io::Result<Option<V
     }
     let dir = history_dir(path);
     fs::create_dir_all(&dir)?;
-    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
-    // Two versions in the same second must not share a name, or the second would overwrite the
-    // first: take the next free second.
-    let mut taken = now_secs;
-    while dir.join(format!("{taken}.{extension}")).exists() {
-        taken += 1;
-    }
-    let target = dir.join(format!("{taken}.{extension}"));
+    let (target, taken) = free_version(&dir, path, now_secs);
     fs::copy(path, &target)?;
-    let version = Version {
+    prune(path, now_secs);
+    Ok(Some(Version {
         size: stamp.len,
         path: target,
         taken,
-    };
-    prune(path, now_secs);
-    Ok(Some(version))
+    }))
 }
 
 /// Applies the retention rules to the history of the document at `path`.
@@ -275,13 +291,8 @@ pub fn keep_current(path: &Path, now: SystemTime) -> io::Result<()> {
 /// first, so a restore can itself be undone.
 pub fn restore(path: &Path, version: &Path, now: SystemTime) -> io::Result<()> {
     keep_current(path, now)?;
-    save_atomic(path, |temporary| fs::copy(version, temporary).map(|_| ())).map_err(|error| {
-        match error {
-            SaveError::Write(error) | SaveError::Permissions(error) | SaveError::Replace(error) => {
-                error
-            }
-        }
-    })
+    save_atomic(path, |temporary| fs::copy(version, temporary).map(|_| ()))?;
+    Ok(())
 }
 
 /// Settles a sync conflict in favour of `copy`: the original's current content is kept in its
@@ -296,14 +307,8 @@ pub fn use_copy(original: &Path, copy: &Path, now: SystemTime) -> io::Result<()>
 pub fn archive_copy(original: &Path, copy: &Path) -> io::Result<()> {
     let dir = history_dir(original);
     fs::create_dir_all(&dir)?;
-    let extension = copy.extension().and_then(|e| e.to_str()).unwrap_or("bin");
-    let mut taken = fs::metadata(copy)
-        .and_then(|m| m.modified())
-        .map_or(0, seconds);
-    while dir.join(format!("{taken}.{extension}")).exists() {
-        taken += 1;
-    }
-    let target = dir.join(format!("{taken}.{extension}"));
+    let modified = fs::metadata(copy).and_then(|m| m.modified());
+    let (target, _) = free_version(&dir, copy, modified.map_or(0, seconds));
     if fs::rename(copy, &target).is_err() {
         fs::copy(copy, &target)?;
         fs::remove_file(copy)?;
@@ -315,7 +320,7 @@ pub fn archive_copy(original: &Path, copy: &Path) -> io::Result<()> {
 
 /// When `file_name` looks like the loser of a sync clash, the name of the document it is a
 /// copy of. Recognised: "name (conflicted copy ...).ext", "name (1).ext", "name-MACHINE.ext"
-/// and Syncthing's "name.sync-conflict-....ext"; each is only matched when the original is
+/// and Syncthing's "name.sync-conflict-....ext". Each is only matched when the original is
 /// among `siblings`.
 pub fn conflict_original(file_name: &str, siblings: &[String]) -> Option<String> {
     let (stem, extension) = file_name.rsplit_once('.')?;

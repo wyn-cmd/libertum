@@ -16,11 +16,12 @@ use std::collections::HashSet;
 
 use libertum_model::{Document, Section, Watermark};
 
-use crate::package::Package;
+use crate::package::{self, Package};
 use crate::write::{
-    CT_FOOTER, CT_HEADER, R_NS, REL_NS, REL_TYPE, W_NS, XML_DECL, ensure_content_type, paper_points,
+    R_NS, W_NS, XML_DECL, add_header_relationship, ensure_content_type, header_part_kind,
+    paper_points, word_type,
 };
-use crate::xml::{self, XmlNode, escape_attr};
+use crate::xml::{XmlNode, escape_attr};
 use crate::{Extras, SectionExtras};
 
 /// Part of the shape's `id` that marks it as a watermark, as Word and LibreOffice both name it.
@@ -33,34 +34,13 @@ const WORD10_NS: &str = "urn:schemas-microsoft-com:office:word";
 /// The watermark of a document just read: the first one found in a section's headers. The app
 /// keeps one watermark for the whole document, so it applies to every section.
 pub(crate) fn read(package: &Package, extras: &Extras) -> Option<Watermark> {
-    let relationships = package.document_relationships();
-    for extra in extras {
-        for (name, attrs) in &extra.elements {
-            if name != "headerReference" {
-                continue;
-            }
-            let Some(id) = attr(attrs, "id") else {
-                continue;
-            };
-            let Some(part) = relationships
-                .iter()
-                .find(|relationship| relationship.id == id)
-                .and_then(|relationship| relationship.part.as_deref())
-            else {
-                continue;
-            };
-            let Some(text) = package.text(part) else {
-                continue;
-            };
-            let Ok(root) = xml::parse(&text, part) else {
-                continue;
-            };
-            if let Some(found) = find_shape(&root) {
-                return Some(found);
-            }
-        }
-    }
-    None
+    let relationships = package::document_relationships(package);
+    extras
+        .iter()
+        .flatten()
+        .filter(|node| node.name == "headerReference")
+        .filter_map(|node| package::referenced_part(package, &relationships, node))
+        .find_map(|root| find_shape(&root))
 }
 
 fn find_shape(node: &XmlNode) -> Option<Watermark> {
@@ -86,67 +66,68 @@ fn rotation(style: &str) -> Option<f32> {
     number.parse().ok()
 }
 
-fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    attrs
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.as_str())
-}
-
 /// What a save must add to the package for headers, footers and watermarks.
 #[derive(Clone, Default)]
 pub(crate) struct Edits {
-    /// Header and footer parts to write: their name and new text.
+    /// Header and footer parts to write: their name and new text. A later one wins.
     parts: Vec<(String, String)>,
     /// Relationships from `document.xml` to parts created here: id and part name.
     relationships: Vec<(String, String)>,
     /// `settings.xml` must turn on separate even-page headers.
-    even_and_odd: bool,
+    pub even_and_odd: bool,
     /// `settings.xml` must turn on `w:displayBackgroundShape` (the page colour).
-    display_background: bool,
+    pub display_background: bool,
 }
 
 impl Edits {
-    pub fn has_part(&self, name: &str) -> bool {
-        self.parts.iter().any(|(part, _)| part == name)
+    /// The first of `word/{stem}{from}.xml`, counting up, that is not in use.
+    pub fn unused_part_name(&self, package: Option<&Package>, stem: &str, from: usize) -> String {
+        let mut number = from;
+        loop {
+            let name = format!("word/{stem}{number}.xml");
+            let taken = package.is_some_and(|package| package.contains(&name));
+            if !taken && !self.parts.iter().any(|(part, _)| *part == name) {
+                return name;
+            }
+            number += 1;
+        }
     }
 
     pub fn add_part(&mut self, name: String, text: String) {
         self.parts.push((name, text));
     }
 
-    pub fn add_relationship(&mut self, id: String, part: String) {
+    /// Points a section's `reference` element for the page kind `variant` at a new part.
+    pub fn refer(
+        &mut self,
+        extra: &mut SectionExtras,
+        reference: &str,
+        variant: &str,
+        id: String,
+        part: String,
+    ) {
+        let node = XmlNode {
+            name: reference.to_owned(),
+            attrs: vec![
+                ("type".to_owned(), variant.to_owned()),
+                ("id".to_owned(), id.clone()),
+            ],
+            content: Vec::new(),
+        };
+        extra.insert(0, node);
         self.relationships.push((id, part));
-    }
-
-    pub fn require_even_and_odd(&mut self) {
-        self.even_and_odd = true;
-    }
-
-    pub fn require_display_background(&mut self) {
-        self.display_background = true;
-    }
-
-    /// Adds the other edits after these, so they win where both write the same part.
-    pub fn then(mut self, later: Self) -> Self {
-        self.parts.extend(later.parts);
-        self.relationships.extend(later.relationships);
-        self.even_and_odd |= later.even_and_odd;
-        self.display_background |= later.display_background;
-        self
     }
 
     /// Writes the edits into the package.
     pub fn apply(self, package: &mut Package) {
         for (name, text) in self.parts {
             if !package.contains(&name) {
-                let footer = name.starts_with("word/footer");
-                ensure_content_type(package, &name, if footer { CT_FOOTER } else { CT_HEADER });
+                ensure_content_type(package, &name, &word_type(header_part_kind(&name)));
             }
             package.set_text(&name, text);
         }
         for (id, part) in self.relationships {
-            add_relationship(package, &id, &part);
+            add_header_relationship(package, &id, &part);
         }
         if self.even_and_odd {
             crate::headers::turn_on_even_and_odd(package);
@@ -157,59 +138,40 @@ impl Edits {
     }
 }
 
-/// Works out the header edits for the document's watermarks. Header references for headers
-/// created here are added to `extras`, which `sectPr` is written from.
-pub(crate) fn plan(document: &Document, extras: &mut Extras, origin: Option<&Package>) -> Edits {
-    let mut edits = Edits::default();
-    if extras.len() < document.sections.len() {
-        extras.resize_with(document.sections.len(), SectionExtras::default);
-    }
-    let relationships = origin
-        .map(Package::document_relationships)
-        .unwrap_or_default();
-    let mut handled: HashSet<String> = HashSet::new();
+/// Adds the header edits for the document's watermarks to `edits`, whose parts `package` already
+/// holds. References to headers created here are added to `extras`, which `sectPr` is written
+/// from. It has an entry for every section.
+pub(crate) fn plan(document: &Document, extras: &mut Extras, package: &Package, edits: &mut Edits) {
+    let relationships = package::document_relationships(package);
+    let mut handled: HashSet<&str> = HashSet::new();
     let mut created = 0usize;
 
-    for (index, section) in document.sections.iter().enumerate() {
-        let extra = &mut extras[index];
+    for (index, (section, extra)) in document.sections.iter().zip(extras).enumerate() {
         let watermark = section.watermark.as_ref();
-        let mut kinds: Vec<String> = Vec::new();
+        let is_header = |node: &&XmlNode| node.name == "headerReference";
 
         // Headers this section already refers to: take the old watermark out, put the
         // current one in.
-        let references: Vec<(String, String)> = extra
-            .elements
-            .iter()
-            .filter(|(name, _)| name == "headerReference")
-            .filter_map(|(_, attrs)| {
-                Some((
-                    attr(attrs, "type").unwrap_or("default").to_owned(),
-                    attr(attrs, "id")?.to_owned(),
-                ))
-            })
-            .collect();
-        for (kind, id) in references {
-            kinds.push(kind);
+        for reference in extra.iter().filter(is_header) {
             let Some(part) = relationships
                 .iter()
-                .find(|relationship| relationship.id == id)
-                .and_then(|relationship| relationship.part.clone())
+                .find(|relationship| reference.attr("id") == Some(&relationship.id))
+                .and_then(|relationship| relationship.part.as_deref())
             else {
                 continue;
             };
-            if !handled.insert(part.clone()) {
+            if !handled.insert(part) {
                 continue;
             }
-            let Some(text) = origin.and_then(|package| package.text(&part)) else {
+            let Some(text) = package.text(part) else {
                 continue;
             };
-            let stripped = strip(&text);
-            let edited = match watermark {
-                Some(watermark) => inject(&stripped, &shape(watermark, section, index)),
-                None => stripped,
-            };
+            let mut edited = strip(&text);
+            if let Some(watermark) = watermark {
+                edited = inject(&edited, &shape(watermark, section, index));
+            }
             if edited != text {
-                edits.add_part(part, edited);
+                edits.add_part(part.to_owned(), edited);
             }
         }
 
@@ -217,63 +179,27 @@ pub(crate) fn plan(document: &Document, extras: &mut Extras, origin: Option<&Pac
         let Some(watermark) = watermark else {
             continue;
         };
-        let first_page = extra.elements.iter().any(|(name, _)| name == "titlePg")
-            || section.headers.different_first;
-        let mut wanted = vec!["default"];
-        if first_page {
-            wanted.push("first");
-        }
-        for kind in wanted {
-            if kinds.iter().any(|have| have == kind) {
+        let first_page =
+            section.headers.different_first || extra.iter().any(|node| node.name == "titlePg");
+        for (variant, shown) in [("default", true), ("first", first_page)] {
+            let has_own = extra.iter().filter(is_header).any(|node| {
+                node.attr("id").is_some() && node.attr("type").unwrap_or("default") == variant
+            });
+            if has_own || !shown {
                 continue;
             }
             created += 1;
-            let part = unused_part_name(origin, &edits, created);
-            let id = format!("rIdLbtWm{created}");
+            let part = edits.unused_part_name(Some(package), "header", created);
             let run = shape(watermark, section, index * 4 + created);
-            edits.add_part(part.clone(), new_header(&run));
-            edits.add_relationship(id.clone(), part);
-            extra.elements.insert(
-                0,
-                (
-                    "headerReference".to_owned(),
-                    vec![("type".to_owned(), kind.to_owned()), ("id".to_owned(), id)],
+            edits.add_part(
+                part.clone(),
+                format!(
+                    "{XML_DECL}<w:hdr xmlns:w=\"{W_NS}\" xmlns:r=\"{R_NS}\"><w:p>{run}</w:p></w:hdr>"
                 ),
             );
+            let id = format!("rIdLbtWm{created}");
+            edits.refer(extra, "headerReference", variant, id, part);
         }
-    }
-    edits
-}
-
-fn unused_part_name(origin: Option<&Package>, edits: &Edits, from: usize) -> String {
-    (from..)
-        .map(|number| format!("word/header{number}.xml"))
-        .find(|name| !origin.is_some_and(|package| package.contains(name)) && !edits.has_part(name))
-        .unwrap_or_else(|| "word/header-watermark.xml".to_owned())
-}
-
-fn new_header(run: &str) -> String {
-    format!("{XML_DECL}<w:hdr xmlns:w=\"{W_NS}\" xmlns:r=\"{R_NS}\"><w:p>{run}</w:p></w:hdr>")
-}
-
-fn add_relationship(package: &mut Package, id: &str, part: &str) {
-    const NAME: &str = "word/_rels/document.xml.rels";
-    let target = part.strip_prefix("word/").unwrap_or(part);
-    let kind = if part.starts_with("word/footer") {
-        "footer"
-    } else {
-        "header"
-    };
-    let entry = format!(
-        "<Relationship Id=\"{id}\" Type=\"{REL_TYPE}/{kind}\" Target=\"{target}\"/></Relationships>"
-    );
-    match package.text(NAME) {
-        Some(text) if text.contains(&format!("Id=\"{id}\"")) => {}
-        Some(text) => package.set_text(NAME, text.replacen("</Relationships>", &entry, 1)),
-        None => package.set_text(
-            NAME,
-            format!("{XML_DECL}<Relationships xmlns=\"{REL_NS}\">{}", entry),
-        ),
     }
 }
 

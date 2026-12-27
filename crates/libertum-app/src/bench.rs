@@ -153,7 +153,7 @@ pub struct StepResult {
     pub save_bytes: usize,
 }
 
-/// Mean and 95th percentile of `samples` (milliseconds); zeros when empty.
+/// Mean and 95th percentile of `samples` (milliseconds). Zeros when empty.
 pub fn mean_and_p95(samples: &[f64]) -> (f64, f64) {
     if samples.is_empty() {
         return (0.0, 0.0);
@@ -214,7 +214,7 @@ pub struct Report {
     pub limits: Vec<Limit>,
     /// The default save format's name, for the report.
     pub format: String,
-    /// When the run finished (Unix seconds); 0 when the clock was unreadable.
+    /// When the run finished (Unix seconds). 0 when the clock was unreadable.
     pub taken_unix: i64,
 }
 
@@ -328,7 +328,7 @@ impl Report {
     }
 }
 
-/// How many saved results are kept; older ones are deleted.
+/// How many saved results are kept. Older ones are deleted.
 const KEEP_RESULTS: usize = 10;
 
 /// Where results are kept: a folder in the platform data folder.

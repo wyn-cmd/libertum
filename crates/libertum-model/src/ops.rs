@@ -3,15 +3,16 @@
 
 use std::ops::Range;
 
-use crate::document::{ModelError, Section};
+use crate::document::Section;
 use crate::format::{ParagraphStyle, ResolvedChar, ResolvedPara, StyleId};
 use crate::paragraph::{Block, BlockId, ParaProps, Run};
 use crate::table::Table;
+
 /// A document mutation. All text offsets are byte offsets on character boundaries.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Operation {
     /// Inserts `text`. With `format: None` it takes the formatting of the character before
-    /// it (typing); with `Some(runs)` it gets exactly those runs (ranges relative to `text`),
+    /// it (typing). With `Some(runs)` it gets exactly those runs (ranges relative to `text`),
     /// which is how undoing a deletion restores the deleted text's formatting.
     InsertText {
         block: BlockId,
@@ -23,7 +24,7 @@ pub enum Operation {
         block: BlockId,
         range: Range<usize>,
     },
-    /// Splits `block` at `offset`; the new paragraph gets `new_id` and `props` (or
+    /// Splits `block` at `offset`. The new paragraph gets `new_id` and `props` (or
     /// [`ParaProps::for_split_tail`] when `None`). Undoing a merge passes the merged-away
     /// paragraph's own properties, so a heading or page break survives merge + undo.
     SplitBlock {
@@ -48,7 +49,7 @@ pub enum Operation {
         index: usize,
         table: Table,
     },
-    /// Removes a table; the inverse carries the removed table.
+    /// Removes a table. The inverse carries the removed table.
     RemoveTable {
         table: BlockId,
     },
@@ -112,7 +113,7 @@ pub enum Operation {
         index: usize,
         section: Section,
     },
-    /// Removes the section at `index`; the inverse puts back the section it found there.
+    /// Removes the section at `index`. The inverse puts back the section it found there.
     RemoveSection {
         index: usize,
     },
@@ -177,9 +178,5 @@ impl Operation {
             | Operation::SetParaDefaults { .. }
             | Operation::SetCharDefaults { .. } => BlockId(0),
         }
-    }
-
-    pub fn validate(&self, _doc: &crate::Document) -> Result<(), ModelError> {
-        Ok(())
     }
 }

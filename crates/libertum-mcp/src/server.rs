@@ -14,9 +14,6 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use rmcp::ErrorData as McpError;
-use rmcp::RoleServer;
-use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -25,6 +22,7 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 
 use crate::host::Host;
 use crate::protocol::ClientInfo;
@@ -88,12 +86,7 @@ impl ServerHandler for LibertumServer {
         let client = context
             .peer
             .peer_info()
-            .map(|info| {
-                ClientInfo::new(
-                    info.client_info.name.clone(),
-                    info.client_info.version.clone(),
-                )
-            })
+            .map(|info| ClientInfo::new(&info.client_info.name, &info.client_info.version))
             .filter(|client| !client.name.trim().is_empty())
             .unwrap_or_else(ClientInfo::unknown);
         let name = request.name.to_string();
@@ -160,10 +153,7 @@ pub fn new_token() -> Result<String, ServerError> {
 
 /// Compare without stopping at the first difference.
 fn same_secret(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 async fn require_token(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
@@ -195,7 +185,7 @@ pub struct RunningServer {
 
 impl RunningServer {
     /// Start listening on `127.0.0.1:port` (`0` picks a free port). Fails if the port is taken
-    /// or the thread cannot start; nothing keeps running in that case.
+    /// or the thread cannot start. Nothing keeps running in that case.
     pub fn start(host: Arc<dyn Host>, port: u16) -> Result<Self, ServerError> {
         Self::start_with_token(host, port, new_token()?)
     }
@@ -249,9 +239,8 @@ impl RunningServer {
     }
 
     fn shut_down(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
+        // Dropping the sender stops the server.
+        drop(self.shutdown.take());
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
@@ -311,7 +300,6 @@ fn run(
                 .with_graceful_shutdown(async move { finished.cancelled().await })
                 .await
         });
-        // A dropped sender counts as a stop too.
         let _ = stop.await;
         cancel.cancel();
         if tokio::time::timeout(Duration::from_secs(2), server)

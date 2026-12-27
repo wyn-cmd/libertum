@@ -360,8 +360,8 @@ impl<'a> Converter<'a> {
     }
 
     /// A drawn shape anchored in a paragraph. A straight horizontal line becomes a bottom
-    /// border on the paragraph, sized and placed to match; a shape with neither fill nor
-    /// outline draws nothing and is ignored; anything else is counted as not imported.
+    /// border on the paragraph, sized and placed to match. A shape with neither fill nor
+    /// outline draws nothing and is ignored. Anything else is counted as not imported.
     fn apply_shape(
         &mut self,
         cp: u32,

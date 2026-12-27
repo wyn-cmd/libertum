@@ -20,7 +20,7 @@ const NODE: f32 = 12.0;
 /// How far the line starts above a circle, so the circle sits on the first line of text.
 const NODE_TOP: f32 = 3.0;
 
-/// What the tab draws. The app owns all of it; this only borrows.
+/// What the tab draws. The app owns all of it. This only borrows.
 pub struct ChecklistView<'a> {
     pub checklist: &'a Checklist,
     /// The items in the order to show them.

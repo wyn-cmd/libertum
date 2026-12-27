@@ -2,7 +2,7 @@
 //! `\*\bkmkstart`).
 //!
 //! A bookmark is a zero-width point: a name and the byte offset in its paragraph. Ranges
-//! are not modelled; the formats' start/end pairs collapse to their start, because Libertum
+//! are not modelled. The formats' start/end pairs collapse to their start, because Libertum
 //! only needs a target to navigate to and to resolve cross-references against.
 
 /// A named point in a paragraph.

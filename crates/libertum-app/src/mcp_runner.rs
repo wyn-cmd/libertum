@@ -21,7 +21,7 @@ pub enum CommandLineError {
     ControlCharacter,
 }
 
-/// Read a command line into a program and arguments. Words are split at spaces; a double quote
+/// Read a command line into a program and arguments. Words are split at spaces. A double quote
 /// keeps spaces together (`"C:\Program Files\x\server.exe"`). There are no escapes, so a Windows
 /// path with backslashes is taken literally, and nothing is expanded: no variables, no globs,
 /// and no shell is involved.
@@ -148,7 +148,7 @@ fn kind_of(property: &Value) -> FieldKind {
     }
 }
 
-/// Why the form cannot be turned into arguments yet; the string is the field's name.
+/// Why the form cannot be turned into arguments yet. The string is the field's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgumentError {
     Missing(String),
@@ -159,7 +159,7 @@ pub enum ArgumentError {
 
 /// The arguments the form describes. An empty optional field is left out and an empty required
 /// one is an error. A tick box is sent when it is ticked or required (a required box that is
-/// not ticked goes as `false`); an unticked optional box is left out.
+/// not ticked goes as `false`). An unticked optional box is left out.
 pub fn build_arguments(fields: &[Field]) -> Result<Map<String, Value>, ArgumentError> {
     let mut out = Map::new();
     for field in fields {
@@ -248,7 +248,7 @@ pub struct MacroRun {
     pub vars: std::collections::HashMap<String, String>,
     /// Where the tool answer being waited for is kept (`save_as`), if anywhere.
     pub pending_save: Option<String>,
-    /// The text the last `get_selection` read; `replace_selection` insists it is unchanged.
+    /// The text the last `get_selection` read. `replace_selection` insists it is unchanged.
     pub selection: Option<String>,
     /// Undo steps held before the run, and expected now. A difference means the writer edited
     /// the document meanwhile, and the run stops rather than edit on top of that.
@@ -258,7 +258,7 @@ pub struct MacroRun {
 }
 
 impl MacroRun {
-    /// Keep a step's answer under `name`; fails when the recipe now holds too much text.
+    /// Keep a step's answer under `name`. Fails when the recipe now holds too much text.
     pub fn keep(&mut self, name: String, value: String) -> Result<(), &'static str> {
         self.vars.insert(name, value);
         let total: usize = self.vars.values().map(String::len).sum();

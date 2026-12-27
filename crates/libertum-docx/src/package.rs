@@ -2,138 +2,110 @@
 //!
 //! Parts the importer does not understand are never dropped: they stay in this list and are
 //! written back on save, byte for byte. Only the parts Libertum rewrites (`document.xml`,
-//! `styles.xml`, `numbering.xml`, footnotes and endnotes) are replaced; image parts are only
-//! ever added.
+//! `styles.xml`, `numbering.xml`, footnotes and endnotes) are replaced. Image parts are only
+//! ever added. This module finds the parts through their relationships.
 
-use libertum_formats_common::package::ZipPackage;
+use std::collections::HashMap;
 
-use crate::DocxError;
+pub(crate) use libertum_formats_common::package::ZipPackage as Package;
+use libertum_model::NoteKind;
+
+use crate::names::note_name;
+use crate::xml::{self, XmlNode};
+
+/// The part that holds the relationships of `word/document.xml`.
+pub(crate) const DOCUMENT_RELS: &str = "word/_rels/document.xml.rels";
 
 /// One relationship of `word/document.xml`.
-#[derive(Clone, Debug)]
 pub(crate) struct Relationship {
     pub id: String,
     /// The relationship type URI.
     pub kind: String,
-    /// The package part it points at; `None` for an external target (a linked file or URL).
+    /// The package part it points at. `None` for an external target (a linked file or URL).
     pub part: Option<String>,
     /// The target exactly as written (a URL for an external relationship).
     pub target: String,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Package(ZipPackage);
+/// The root of the relationships part that belongs to `part`. `None` when there is none or it
+/// cannot be read.
+fn relationships(package: &Package, part: &str) -> Option<XmlNode> {
+    let name = match part.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    };
+    xml::parse(&package.text(&name)?, &name).ok()
+}
 
-impl Package {
-    pub fn read(bytes: &[u8]) -> Result<Self, DocxError> {
-        Ok(Self(ZipPackage::read(bytes)?))
-    }
+/// The part a relationship from `document.xml` of the given type points at, when that part is in
+/// the package, falling back to `default` when there is no such relationship.
+///
+/// Word normally uses `word/footnotes.xml` and `word/endnotes.xml`, but the name is only a
+/// convention. Reading and writing it back by relationship keeps unusual packages intact.
+pub(crate) fn related_part(package: &Package, type_suffix: &str, default: &str) -> Option<String> {
+    relationships(package, "word/document.xml")
+        .iter()
+        .flat_map(|root| root.children_named("Relationship"))
+        .filter(|r| r.attr("Type").is_some_and(|t| t.ends_with(type_suffix)))
+        .filter_map(|r| r.attr("Target").map(resolve_target))
+        .find(|part| package.contains(part))
+        .or_else(|| package.contains(default).then(|| default.to_owned()))
+}
 
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.0.get(name)
-    }
+/// The footnotes or endnotes part, if the package has one.
+pub(crate) fn notes_part(package: &Package, kind: NoteKind) -> Option<String> {
+    let name = note_name(kind);
+    related_part(package, &format!("/{name}s"), &format!("word/{name}s.xml"))
+}
 
-    /// The UTF-8 text of a part, with a byte-order mark removed.
-    pub fn text(&self, name: &str) -> Option<String> {
-        self.0.text(name)
-    }
+/// The name of the settings part. Word's usual one when the package has none.
+pub(crate) fn settings_part(package: &Package) -> String {
+    const DEFAULT: &str = "word/settings.xml";
+    related_part(package, "settings", DEFAULT).unwrap_or_else(|| DEFAULT.to_owned())
+}
 
-    pub fn contains(&self, name: &str) -> bool {
-        self.0.contains(name)
-    }
-
-    /// The part a relationship from `document.xml` of the given type points at, when that part
-    /// is in the package, falling back to `default` when there is no such relationship.
-    ///
-    /// Word normally uses `word/footnotes.xml` and `word/endnotes.xml`, but the name is only a
-    /// convention; reading and writing it back by relationship keeps unusual packages intact.
-    pub fn related_part(&self, type_suffix: &str, default: &str) -> Option<String> {
-        if let Some(rels) = self.text("word/_rels/document.xml.rels")
-            && let Ok(root) = crate::xml::parse(&rels, "word/_rels/document.xml.rels")
-        {
-            for relationship in root.children_named("Relationship") {
-                let matches = relationship
-                    .attr("Type")
-                    .is_some_and(|relationship_type| relationship_type.ends_with(type_suffix));
-                if !matches {
-                    continue;
-                }
-                if let Some(target) = relationship.attr("Target") {
-                    let part = resolve_target(target);
-                    if self.contains(&part) {
-                        return Some(part);
-                    }
-                }
-            }
-        }
-        self.contains(default).then(|| default.to_owned())
-    }
-
-    /// Every relationship of `word/document.xml`, in file order. An unreadable relationships
-    /// part gives an empty list.
-    pub fn document_relationships(&self) -> Vec<Relationship> {
-        const PART: &str = "word/_rels/document.xml.rels";
-        let Some(rels) = self.text(PART) else {
-            return Vec::new();
-        };
-        let Ok(root) = crate::xml::parse(&rels, PART) else {
-            return Vec::new();
-        };
-        root.children_named("Relationship")
-            .filter_map(|relationship| {
-                let external = relationship
-                    .attr("TargetMode")
-                    .is_some_and(|mode| mode.eq_ignore_ascii_case("External"));
-                Some(Relationship {
-                    id: relationship.attr("Id")?.to_owned(),
-                    kind: relationship.attr("Type").unwrap_or_default().to_owned(),
-                    target: relationship.attr("Target").unwrap_or_default().to_owned(),
-                    part: match external {
-                        true => None,
-                        false => relationship.attr("Target").map(resolve_target),
-                    },
-                })
+/// Every relationship of `word/document.xml`, in file order. An unreadable relationships part
+/// gives an empty list.
+pub(crate) fn document_relationships(package: &Package) -> Vec<Relationship> {
+    relationships(package, "word/document.xml")
+        .iter()
+        .flat_map(|root| root.children_named("Relationship"))
+        .filter_map(|relationship| {
+            let external = relationship
+                .attr("TargetMode")
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("External"));
+            let target = relationship.attr("Target");
+            Some(Relationship {
+                id: relationship.attr("Id")?.to_owned(),
+                kind: relationship.attr("Type").unwrap_or_default().to_owned(),
+                part: target.filter(|_| !external).map(resolve_target),
+                target: target.unwrap_or_default().to_owned(),
             })
-            .collect()
-    }
+        })
+        .collect()
+}
 
-    /// The external hyperlink relationships of any part, by id. A part with no relationships
-    /// part gives an empty map.
-    pub fn part_hyperlinks(&self, part: &str) -> std::collections::HashMap<String, String> {
-        let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
-        let name = if dir.is_empty() {
-            format!("_rels/{file}.rels")
-        } else {
-            format!("{dir}/_rels/{file}.rels")
-        };
-        let Some(rels) = self.text(&name) else {
-            return Default::default();
-        };
-        let Ok(root) = crate::xml::parse(&rels, &name) else {
-            return Default::default();
-        };
-        root.children_named("Relationship")
-            .filter(|r| r.attr("Type").is_some_and(|t| t.ends_with("/hyperlink")))
-            .filter_map(|r| Some((r.attr("Id")?.to_owned(), r.attr("Target")?.to_owned())))
-            .collect()
-    }
+/// The root of the header or footer part a `headerReference` or `footerReference` points at.
+pub(crate) fn referenced_part(
+    package: &Package,
+    relationships: &[Relationship],
+    reference: &XmlNode,
+) -> Option<XmlNode> {
+    let id = reference.attr("id")?;
+    let relationship = relationships.iter().find(|r| r.id == id)?;
+    let part = relationship.part.as_deref()?;
+    xml::parse(&package.text(part)?, part).ok()
+}
 
-    pub fn set(&mut self, name: &str, bytes: Vec<u8>) {
-        self.0.set(name, bytes);
-    }
-
-    /// Drops every entry whose name starts with `prefix`.
-    pub fn remove_prefix(&mut self, prefix: &str) {
-        self.0.remove_prefix(prefix);
-    }
-
-    pub fn set_text(&mut self, name: &str, text: String) {
-        self.0.set_text(name, text);
-    }
-
-    pub fn write(&self) -> Result<Vec<u8>, DocxError> {
-        Ok(self.0.write(None)?)
-    }
+/// The external hyperlink relationships of any part, by id. A part with no relationships part
+/// gives an empty map.
+pub(crate) fn part_hyperlinks(package: &Package, part: &str) -> HashMap<String, String> {
+    relationships(package, part)
+        .iter()
+        .flat_map(|root| root.children_named("Relationship"))
+        .filter(|r| r.attr("Type").is_some_and(|t| t.ends_with("/hyperlink")))
+        .filter_map(|r| Some((r.attr("Id")?.to_owned(), r.attr("Target")?.to_owned())))
+        .collect()
 }
 
 /// Resolves a relationship target against the document part's directory (`word/`).

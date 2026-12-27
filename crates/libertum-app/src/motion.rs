@@ -18,13 +18,13 @@ const SYNC_EVERY: Duration = Duration::from_millis(100);
 /// feel direct, slow enough that the eye can follow the text.
 pub const SCROLL_GLIDE_RATE: f32 = 20.0;
 
-/// Trackpad inertia. Events closer together than the window are one gesture; the page is
-/// carried on once none has arrived for the idle time; the velocity decays by this rate per
-/// second (about a sixth of a second to halve; the page travels speed / rate in all); and it
-/// ends below the minimum speed. The cap stops one noisy event from launching the page; it was 12,000 px/s and is now 24,000, so a hard flick travels twice as far.
+/// Trackpad inertia. Events closer together than the window are one gesture. The page is
+/// carried on once none has arrived for the idle time. The velocity decays by this rate per
+/// second (about a sixth of a second to halve, the page travels speed / rate in all). And it
+/// ends below the minimum speed. The cap stops one noisy event from launching the page. It was 12,000 px/s and is now 24,000, so a hard flick travels twice as far.
 const FLING_SAMPLE_WINDOW: f32 = 0.1;
 /// The frame clock keeps running this long (seconds) after the last trackpad event, so a
-/// gesture is drawn on every vsync; after it the window goes back to redrawing only on change.
+/// gesture is drawn on every vsync. After it the window goes back to redrawing only on change.
 const TRACKPAD_ACTIVE: f32 = 0.1;
 const FLING_IDLE: f32 = 0.04;
 const FLING_DECAY_RATE: f32 = 4.0;
@@ -88,7 +88,7 @@ impl Motion {
     }
 
     /// Takes one wheel event of `delta` physical pixels. `stepped` is a mouse wheel's notch, which
-    /// the page glides to; otherwise it is a trackpad, which it follows exactly. An empty
+    /// the page glides to. Otherwise it is a trackpad, which it follows exactly. An empty
     /// trackpad event means the fingers lifted.
     pub fn wheel(&mut self, delta: (f32, f32), stepped: bool, now: Instant, max: (f32, f32)) {
         if stepped {
@@ -202,7 +202,7 @@ impl Motion {
     }
 
     /// Updates the finger's velocity from one trackpad event that moved the view by `moved`
-    /// physical pixels. Events close together are averaged (recent motion counts most); one
+    /// physical pixels. Events close together are averaged (recent motion counts most). One
     /// after a pause starts afresh, and so ends any fling that was carrying the page.
     pub fn track_fling(&mut self, now: Instant, moved: (f32, f32)) {
         let gap = self
@@ -301,7 +301,7 @@ impl Motion {
 #[derive(Default)]
 struct Shared {
     motion: Motion,
-    /// The app has published a position; before that the canvas shows the one it was built with.
+    /// The app has published a position. Before that the canvas shows the one it was built with.
     published: bool,
     /// The canvas moved the page since the app last looked.
     moved: bool,

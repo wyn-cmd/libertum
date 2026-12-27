@@ -2,7 +2,7 @@
 //! system framework, so building needs no SDK headers beyond the framework the system has.
 //!
 //! A queue of small buffers of 32-bit float samples. The system calls back on its own thread when
-//! it has played a buffer; that hands the buffer back to a free list, and `write` waits on it,
+//! it has played a buffer. That hands the buffer back to a free list, and `write` waits on it,
 //! which paces the clip to real time. The queue holds about a quarter of a second. A flush
 //! (pause is a drop, so this is a seek) builds the queue again rather than relying on how a reset
 //! returns the buffers still queued.
@@ -17,7 +17,7 @@ type OsStatus = i32;
 
 /// `kAudioFormatLinearPCM`, 'lpcm'.
 const LINEAR_PCM: u32 = 0x6C70_636D;
-/// `kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked`; both supported Macs are little-endian.
+/// `kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked`. Both supported Macs are little-endian.
 const FLOAT_PACKED: u32 = 1 | 8;
 const BUFFERS: usize = 4;
 const BUFFERS_PER_SECOND: u32 = 16;

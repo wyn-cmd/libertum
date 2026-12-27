@@ -29,7 +29,7 @@ use crate::spike::{ImageRole, SpanStyle, SpikeParagraph};
 pub struct Brush {
     pub color: [u8; 4],
     pub highlight: Option<[u8; 4]>,
-    /// Baseline rise in 1/64 pt (positive raises; see [`Brush::rise_pt`]).
+    /// Baseline rise in 1/64 pt (positive raises, see [`Brush::rise_pt`]).
     pub rise_64: i32,
 }
 
@@ -51,7 +51,7 @@ impl Default for Brush {
 }
 
 /// Approximate single line height of a font as a multiple of its size. Used where a line
-/// spacing rule needs a height before shaping ("at least", "between"); a fixed estimate,
+/// spacing rule needs a height before shaping ("at least", "between"). A fixed estimate,
 /// since real fonts range from about 1.15 to 1.3.
 const SINGLE_LINE_EM: f32 = 1.2;
 
@@ -83,7 +83,7 @@ fn byte_offsets(text: &str, points: &[usize]) -> Vec<usize> {
 
 /// Hyphenation points of `text`, in order: the character indices a line may break before, inside
 /// words, at their syllables. Latin words use the English patterns and Cyrillic words the
-/// Ukrainian ones (see [`crate::script::cyrillic_word_language`]); Chinese,
+/// Ukrainian ones (see [`crate::script::cyrillic_word_language`]). Chinese,
 /// Japanese, Korean, Greek and other scripts are never broken at syllables.
 fn hyphenation_points(text: &str, cyrillic: Option<crate::script::Cyrillic>) -> Vec<usize> {
     use crate::script::{Cyrillic, is_cyrillic_letter, is_latin_letter};
@@ -157,7 +157,7 @@ fn sized_brush(style: &SpanStyle) -> (f32, Brush) {
 /// Tunables for the layout engine.
 #[derive(Clone, Debug)]
 pub struct LayoutOptions {
-    /// Preferred family names, tried in order; the first one installed on this machine is
+    /// Preferred family names, tried in order. The first one installed on this machine is
     /// used, followed by the generic serif family and then the generic sans-serif family.
     pub font_preference: Vec<String>,
     /// Size of text not covered by any span, in points.
@@ -167,7 +167,7 @@ pub struct LayoutOptions {
     /// Maximum number of full parley layouts kept (glyph data is the heavy part). Compact
     /// per-paragraph line metrics for *every* paragraph are kept regardless.
     pub max_cached_layouts: usize,
-    /// Tallest an inline image is drawn, points; taller ones are scaled down in proportion
+    /// Tallest an inline image is drawn, points. Taller ones are scaled down in proportion
     /// so a line always fits on a page. The pagination state sets this from the page size.
     pub max_image_height_pt: f32,
     /// Threads used to shape paragraphs ahead of pagination: 0 picks one per core (at most
@@ -218,7 +218,7 @@ impl Default for LayoutOptions {
     }
 }
 
-/// A tab's own glyph is made this small so it adds no visible advance; the inline box supplies
+/// A tab's own glyph is made this small so it adds no visible advance. The inline box supplies
 /// the tab's width. The tab character stays in the text, so byte offsets need no mapping.
 const TAB_GLYPH_PT: f32 = 0.01;
 /// Default tab stops every half inch, as Word and Pages.
@@ -286,7 +286,7 @@ fn positioned_boxes(layout: &Layout<Brush>) -> Vec<Option<(usize, f32, f32)>> {
 }
 
 /// The first tab stop after `after` (measured from the left margin), within `limit`. Explicit
-/// stops replace the default stops up to the last one, as Word's custom stops do; beyond that,
+/// stops replace the default stops up to the last one, as Word's custom stops do. Beyond that,
 /// default stops every half inch apply again.
 fn next_stop(para: &SpikeParagraph, after: f32, limit: f32) -> Option<(f32, TabStopKind)> {
     let stops = para.tab_stops.as_ref().map_or(&[][..], TabStops::as_slice);
@@ -303,9 +303,9 @@ fn next_stop(para: &SpikeParagraph, after: f32, limit: f32) -> Option<(f32, TabS
 }
 
 /// Widths for every tab, from where its box currently sits. Left tabs advance to the next
-/// stop; right, centre and decimal tabs align the text after the tab to it, which needs the
+/// stop. Right, centre and decimal tabs align the text after the tab to it, which needs the
 /// width of that text (same line only). A stop past the right margin is ignored, which keeps
-/// the pass stable; Word would move the tab's text to the next line instead.
+/// the pass stable. Word would move the tab's text to the next line instead.
 fn solve_tab_widths(
     para: &SpikeParagraph,
     layout: &Layout<Brush>,
@@ -458,7 +458,7 @@ pub struct ParagraphLayout {
     pub images: Vec<PlacedImage>,
     /// Ruby over its base text.
     pub ruby: Vec<PlacedRuby>,
-    /// One entry per line; never empty (an empty paragraph has one synthetic line).
+    /// One entry per line. Never empty (an empty paragraph has one synthetic line).
     pub lines: Vec<LineBox>,
     /// See [`line_hashes`](Self::line_hashes).
     line_hashes: OnceLock<Vec<u64>>,
@@ -764,7 +764,7 @@ impl Engine {
     }
 
     /// One parley pass for a paragraph. Tabs are inline boxes whose widths are solved by
-    /// [`Engine::build`]; the tab character itself is drawn at a near-zero size so it adds no
+    /// [`Engine::build`]. The tab character itself is drawn at a near-zero size so it adds no
     /// visible advance but keeps the text's byte offsets unchanged.
     fn layout_once(
         &mut self,
@@ -1223,7 +1223,7 @@ impl Engine {
 
     /// Lays out a paragraph, solving tab widths first when it contains `\t`. Each pass lays the
     /// paragraph out with the current widths, reads every tab box's x and computes the width
-    /// that reaches the next stop; it stops when no width changes by more than 0.01 pt.
+    /// that reaches the next stop. It stops when no width changes by more than 0.01 pt.
     fn build(&mut self, para: &SpikeParagraph, width: f32) -> ParagraphLayout {
         let text = para.text.as_str();
         let lh = self.opts.line_height;
@@ -1409,7 +1409,7 @@ impl Engine {
 
     /// Lays out `paras` at `width` on several threads and caches the results, so the
     /// pagination that follows finds them. The layouts equal what [`Engine::full`] builds on
-    /// this thread (same fonts, same code); only the order of work differs. Does nothing when
+    /// this thread (same fonts, same code). Only the order of work differs. Does nothing when
     /// one thread would do the work. Returns how many paragraphs were built.
     pub(crate) fn prewarm(&mut self, paras: &[&SpikeParagraph], width: f32) -> usize {
         let threads = self.worker_count(paras.len());

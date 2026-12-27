@@ -55,18 +55,22 @@ pub enum MediaError {
     Empty,
 }
 
-/// Encoded image bytes with the facts read from their header.
-#[derive(Clone, Debug)]
+/// Encoded image bytes with the facts read from their header. The hash, format and pixel size
+/// go into the document. The bytes go into the container.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "Parts")]
 pub struct Media {
-    bytes: Vec<u8>,
+    #[serde(serialize_with = "as_hex")]
+    hash: u64,
     format: ImageFormat,
     width_px: u32,
     height_px: u32,
-    hash: u64,
+    #[serde(skip)]
+    bytes: Vec<u8>,
 }
 
 impl Media {
-    /// Wraps PNG or JPEG bytes. The format and pixel size come from the header; the pixels
+    /// Wraps PNG or JPEG bytes. The format and pixel size come from the header. The pixels
     /// are not decoded.
     pub fn new(bytes: Vec<u8>) -> Result<Self, MediaError> {
         let (format, width_px, height_px) = sniff(&bytes)?;
@@ -110,15 +114,7 @@ impl Media {
     pub fn natural_size_pt(&self) -> (f32, f32) {
         (self.width_px as f32 * 0.75, self.height_px as f32 * 0.75)
     }
-}
 
-impl PartialEq for Media {
-    fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && self.bytes == other.bytes
-    }
-}
-
-impl Media {
     /// An image reference without its bytes. The native format keeps image data in the
     /// container's media entries, so reading a document builds these first and the reader
     /// fills the bytes before the document is used.
@@ -138,43 +134,32 @@ impl Media {
     }
 }
 
-/// The hash, format and pixel size go into the document; the bytes go into the container.
-impl serde::Serialize for Media {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("Media", 4)?;
-        state.serialize_field("hash", &format!("{:016x}", self.hash))?;
-        state.serialize_field("format", &self.format)?;
-        state.serialize_field("width_px", &self.width_px)?;
-        state.serialize_field("height_px", &self.height_px)?;
-        state.end()
+impl PartialEq for Media {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.bytes == other.bytes
     }
 }
 
-impl<'de> serde::Deserialize<'de> for Media {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(serde::Deserialize)]
-        struct Parts {
-            hash: String,
-            format: ImageFormat,
-            width_px: u32,
-            height_px: u32,
-        }
-        let parts = Parts::deserialize(deserializer)?;
-        let hash = u64::from_str_radix(parts.hash.trim_start_matches("0x"), 16)
-            .map_err(serde::de::Error::custom)?;
-        Ok(Media::placeholder(
-            parts.format,
-            parts.width_px,
-            parts.height_px,
-            hash,
-        ))
+fn as_hex<S: serde::Serializer>(hash: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("{hash:016x}"))
+}
+
+/// What a document holds of a [`Media`].
+#[derive(serde::Deserialize)]
+struct Parts {
+    hash: String,
+    format: ImageFormat,
+    width_px: u32,
+    height_px: u32,
+}
+
+impl TryFrom<Parts> for Media {
+    type Error = std::num::ParseIntError;
+
+    fn try_from(parts: Parts) -> Result<Self, Self::Error> {
+        let (width, height) = (parts.width_px, parts.height_px);
+        let hash = u64::from_str_radix(parts.hash.trim_start_matches("0x"), 16)?;
+        Ok(Self::placeholder(parts.format, width, height, hash))
     }
 }
 
@@ -205,7 +190,7 @@ pub enum MediaKind {
 }
 
 /// An online picture or video an inline image stands for: the address AO3's HTML will point
-/// at. Libertum never fetches it by itself; the image shown is a preview the writer chose to
+/// at. Libertum never fetches it by itself. The image shown is a preview the writer chose to
 /// download (kept in the document) or a placeholder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaLink {
@@ -323,7 +308,7 @@ pub enum CrossRefKind {
 /// reference's last computed result (the formats call this the field's cached result).
 ///
 /// The text is ordinary text for layout, selection and export. Refreshing a reference
-/// replaces the text in `range`; nothing else distinguishes it from typed text.
+/// replaces the text in `range`. Nothing else distinguishes it from typed text.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CrossRef {
     /// Byte range of the shown text. Never empty: a reference whose text is deleted goes
@@ -336,59 +321,62 @@ pub struct CrossRef {
 
 /// Format and pixel size from a PNG or JPEG header.
 fn sniff(bytes: &[u8]) -> Result<(ImageFormat, u32, u32), MediaError> {
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.starts_with(PNG) {
-        // Signature (8), IHDR length (4), "IHDR" (4), width (4), height (4).
-        let field = |at: usize| -> Result<u32, MediaError> {
-            let b = bytes.get(at..at + 4).ok_or(MediaError::BadHeader)?;
-            Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-        };
-        if bytes.get(12..16) != Some(b"IHDR") {
-            return Err(MediaError::BadHeader);
+    let (format, size) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        (ImageFormat::Png, png_size(bytes))
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        (ImageFormat::Jpeg, jpeg_size(bytes))
+    } else {
+        return Err(MediaError::UnknownFormat);
+    };
+    let (width, height) = size.ok_or(MediaError::BadHeader)?;
+    Ok((format, width, height))
+}
+
+/// Width and height from a PNG header. `None` when it is damaged or cut short.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    // Signature (8), IHDR length (4), "IHDR" (4), width (4), height (4).
+    let field = |at: usize| Some(u32::from_be_bytes(*bytes.get(at..)?.first_chunk()?));
+    let is_header = bytes.get(12..16) == Some(b"IHDR");
+    is_header.then_some((field(16)?, field(20)?))
+}
+
+/// Width and height from a JPEG's first start-of-frame marker. `None` when the segments before
+/// it are damaged or cut short.
+fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let field = |at: usize| Some(u16::from_be_bytes(*bytes.get(at..)?.first_chunk()?));
+    let mut at = 2usize;
+    loop {
+        // Skip fill bytes before a marker.
+        while bytes.get(at) == Some(&0xFF) && bytes.get(at + 1) == Some(&0xFF) {
+            at += 1;
         }
-        return Ok((ImageFormat::Png, field(16)?, field(20)?));
-    }
-    if bytes.starts_with(&[0xFF, 0xD8]) {
-        // Walk the segments to the first start-of-frame marker.
-        let mut at = 2usize;
-        loop {
-            // Skip fill bytes before a marker.
-            while bytes.get(at) == Some(&0xFF) && bytes.get(at + 1) == Some(&0xFF) {
-                at += 1;
-            }
-            if bytes.get(at) != Some(&0xFF) {
-                return Err(MediaError::BadHeader);
-            }
-            let marker = *bytes.get(at + 1).ok_or(MediaError::BadHeader)?;
-            at += 2;
+        if bytes.get(at) != Some(&0xFF) {
+            return None;
+        }
+        let marker = *bytes.get(at + 1)?;
+        at += 2;
+        match marker {
             // Markers without a length.
-            if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-                continue;
-            }
-            if marker == 0xD9 || marker == 0xDA {
-                return Err(MediaError::BadHeader);
-            }
-            let len = bytes.get(at..at + 2).ok_or(MediaError::BadHeader)?;
-            let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
-            if len < 2 {
-                return Err(MediaError::BadHeader);
-            }
-            let is_sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
-            if is_sof {
-                // Length (2), precision (1), height (2), width (2).
-                let b = bytes.get(at + 3..at + 7).ok_or(MediaError::BadHeader)?;
-                let height = u32::from(u16::from_be_bytes([b[0], b[1]]));
-                let width = u32::from(u16::from_be_bytes([b[2], b[3]]));
-                return Ok((ImageFormat::Jpeg, width, height));
-            }
-            at += len;
+            0x01 | 0xD0..=0xD8 => continue,
+            // The end of the image, or its data, with no frame before it.
+            0xD9 | 0xDA => return None,
+            _ => {}
         }
+        let len = usize::from(field(at)?);
+        if len < 2 {
+            return None;
+        }
+        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            // Length (2), precision (1), height (2), width (2).
+            let (height, width) = (field(at + 3)?, field(at + 5)?);
+            return Some((width.into(), height.into()));
+        }
+        at += len;
     }
-    Err(MediaError::UnknownFormat)
 }
 
 /// A tiny valid PNG (`width` x `height`, one grey level) for tests in this and other crates.
-/// The image data chunk is not real pixel data, so it can be sniffed but not decoded; use
+/// The image data chunk is not real pixel data, so it can be sniffed but not decoded. Use
 /// an encoder where the pixels matter.
 pub fn test_png_header(width: u32, height: u32) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();

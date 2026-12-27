@@ -12,7 +12,7 @@
 //! process id (`recovery-<pid>.lbtd` with `recovery-<pid>.txt`). A launch offers only a
 //! snapshot whose process is no longer running, so a second window never offers (or
 //! discards) the live, unsaved work of the first, and two windows never overwrite each
-//! other's snapshot. Older versions wrote one shared `recovery.lbtd`; it is still read, but
+//! other's snapshot. Older versions wrote one shared `recovery.lbtd`. It is still read, but
 //! only once it has gone stale (a running older window rewrites it every minute).
 
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ const LEGACY_STALE_SECS: u64 = 180;
 /// What a snapshot remembers about the document it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Meta {
-    /// The file the document was saved as, if it had one; Save writes back there.
+    /// The file the document was saved as, if it had one. Save writes back there.
     pub path: Option<PathBuf>,
     /// When the snapshot was written (seconds since the Unix epoch).
     pub saved_unix: u64,

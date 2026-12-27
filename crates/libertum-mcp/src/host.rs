@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::protocol::{ClientInfo, HostError, HostResult, Request};
 
-/// Whatever answers the server's questions. The application implements this; the tests use a
+/// Whatever answers the server's questions. The application implements this. The tests use a
 /// fake. `request` may block (the server calls it off its async threads).
 pub trait Host: Send + Sync + 'static {
     fn request(&self, client: &ClientInfo, request: Request) -> HostResult;
@@ -39,13 +39,13 @@ impl Pending {
     }
 
     /// Whether the server has already told the client this request failed. An edit that is
-    /// still waiting for the writer's approval can reach this point; it must not be applied.
+    /// still waiting for the writer's approval can reach this point. It must not be applied.
     pub fn is_abandoned(&self) -> bool {
         self.state.load(Ordering::Acquire) == ABANDONED
     }
 
     /// Call this immediately before acting on an edit. `true` means the server will wait for
-    /// the answer, so go ahead; `false` means the client was already told the request timed
+    /// the answer, so go ahead. `false` means the client was already told the request timed
     /// out, so the edit must not be made. This closes the gap between checking and acting.
     pub fn claim(&self) -> bool {
         self.state
@@ -53,7 +53,7 @@ impl Pending {
             .is_ok()
     }
 
-    /// Send the answer back. The server may have stopped waiting; that is not an error.
+    /// Send the answer back. The server may have stopped waiting. That is not an error.
     pub fn respond(self, result: HostResult) {
         let _ = self.reply.send(result);
     }

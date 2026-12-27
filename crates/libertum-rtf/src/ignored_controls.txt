@@ -1,0 +1,24 @@
+ansicpg deff uc rtf ansi mac pc pca deflang deflangfe adeflang deftab widowctrl hyphauto
+hyphcaps hyphcol hyphnxlmon ftnbj aenddoc aendnotes aftnbj aftnsep aftnsepc viewkind
+viewscale viewzk viewbksp fromtext fromhtml fbidis sectd pard plain par page line tab sect
+pgnstart pgnstarts titlepg paperw paperh margl margr margt margb landscape portrait cols
+colsx headery footery trowd cellx cell row trhdr trleft trrh trgaph intbl itap clmgf clmrg
+clvmgf clvmrg clcbpat clvertalt clvertalc clvertalb brdrs brdrth brdrdb brdrdot brdrdash
+brdrnil brdrnone brdrw brdrcf tql tqc tqr tqd tx ql qc qr qj qd li ri fi lin rin fin sb sa
+sl slmult keep keepn widctlpar nowidctlpar hyphpar b i ul ulnone strike super sub
+nosupersub fs f cf highlight cb expnd expndtw s cs ls ilvl outlinelevel pagebb snext
+sbasedon listtext pntext sautoupd qformat additive rtlpar ltrpar rtlch ltrch lang langfe
+langnp noproof fcs af loch hich dbch fbias fcharset cchs caps scaps outl shad embo impr v
+up dn chshdng chcbpat chcfpat chdate chtime chpgn chftn chftnsep chftnsepc chatn chdpl
+chdpa chdpat sectPr deleted revised revauth revdttm sbknone sbkcol sbkpage sbkeven sbkodd
+linex endnhere pgnrestart pgndec pgnucrm pgnlcrm pgnurom pgnlrom pgncont aspalpha aspnum
+faauto adjustright indentfirst jclisttab pn pnlvl pnf pnindent pnstart pnsp pntxta pntxtb
+listoverridecount listtemplateid listsimple listrestarthdn levelstartat levelfollow
+leveljc leveljcn levelold levelprev levelprevspace levelindent levelspace levellegal
+levelnorestart levelnfcn levelnfc levelnumbers leveltext listid listoverride lfolevel
+listoverridestart listoverrideformat listname listlevel list trbrdrt trbrdrb trbrdrl
+trbrdrr trbrdrh trbrdrv trpadd trpaddl trpaddr trpaddt trpaddb trpaddfl trpaddfr trpaddft
+trpaddfb trftsWidth trwWidth clftsWidth clwWidth clpadl clpadr clpadt clpadb clpadfl
+clpadfr clpadft clpadfb clbrdrt clbrdrb clbrdrl clbrdrr trqc trql trqr atnid atnauthor
+atndate atnref atntime atrfend atrfstart rsid rsidroot rsidr rsidrpr rsidp rsidrdefault
+rsidtr

@@ -1,5 +1,5 @@
 //! Connect a window with a renderer.
-use crate::core::Color;
+use crate::core::{Color, window};
 use crate::graphics::color;
 use crate::graphics::compositor;
 use crate::graphics::error;
@@ -19,6 +19,15 @@ pub struct Compositor {
     /// Leave out frames that change nothing (Libertum patch). Only on Wayland, where a window
     /// keeps its last frame; elsewhere the system may ask for a redraw because it lost it.
     skip_unchanged: bool,
+    /// Hand frames over by replacing the waiting one while the display alone paces the window
+    /// (Libertum patch).
+    ///
+    /// On Wayland the next frame is only drawn once the compositor asks for it, so none is
+    /// wasted. Queueing them as well (FIFO) made a frame that was a little late wait one refresh
+    /// more: at 60 Hz scrolling ran at 50 fps, and at 32 on a busy machine. Under a frame timer
+    /// the queue keeps the frames even, so it stays there.
+    replaces: bool,
+    present_mode: wgpu::PresentMode,
     /// How often a surface was configured.
     configured: u64,
     engine: Engine,
@@ -86,14 +95,14 @@ impl Compositor {
         }
 
         let full_redraw = std::env::var_os("ICED_FULL_REDRAW").is_some();
-        let skip_unchanged = !full_redraw
-            && compatible_window.as_ref().is_some_and(|window| {
-                use wgpu::rwh::RawDisplayHandle;
+        let is_wayland = compatible_window.as_ref().is_some_and(|window| {
+            use wgpu::rwh::RawDisplayHandle;
 
-                window.display_handle().is_ok_and(|display| {
-                    matches!(display.as_raw(), RawDisplayHandle::Wayland(_))
-                })
-            });
+            window.display_handle().is_ok_and(|display| {
+                matches!(display.as_raw(), RawDisplayHandle::Wayland(_))
+            })
+        });
+        let skip_unchanged = !full_redraw && is_wayland;
 
         #[allow(unsafe_code)]
         let compatible_surface = compatible_window
@@ -112,6 +121,15 @@ impl Compositor {
             )?;
 
         log::info!("Selected: {:#?}", adapter.get_info());
+
+        let replaces = is_wayland
+            && settings.present_mode == wgpu::PresentMode::AutoVsync
+            && compatible_surface.as_ref().is_some_and(|surface| {
+                surface
+                    .get_capabilities(&adapter)
+                    .present_modes
+                    .contains(&wgpu::PresentMode::Mailbox)
+            });
 
         let (format, alpha_mode, usage) = compatible_surface
             .as_ref()
@@ -224,6 +242,8 @@ impl Compositor {
                         alpha_mode,
                         usage,
                         skip_unchanged,
+                        replaces,
+                        present_mode: settings.present_mode,
                         configured: 0,
                         engine,
                         settings,
@@ -354,7 +374,7 @@ impl graphics::Compositor for Compositor {
             &wgpu::SurfaceConfiguration {
                 usage: self.usage,
                 format: self.format,
-                present_mode: self.settings.present_mode,
+                present_mode: self.present_mode,
                 width,
                 height,
                 alpha_mode: self.alpha_mode,
@@ -381,6 +401,17 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
+        let present_mode = if self.replaces && window::paced_by_display() {
+            wgpu::PresentMode::Mailbox
+        } else {
+            self.settings.present_mode
+        };
+        if present_mode != self.present_mode {
+            self.present_mode = present_mode;
+            let size = viewport.physical_size();
+            self.configure_surface(surface, size.width, size.height);
+        }
+
         let changes =
             renderer.changes(background_color, viewport, self.configured);
 

@@ -2,7 +2,7 @@
 //!
 //! The document holds the address (see [`libertum_model::MediaLink`]) and a picture to show:
 //! a placeholder drawn here, or a preview the writer asked Libertum to download. Nothing is
-//! fetched unless the writer chooses to; then the system `curl` makes one request to the
+//! fetched unless the writer chooses to. Then the system `curl` makes one request to the
 //! address given, and nothing about the document or the writer is sent.
 
 use std::process::Command;

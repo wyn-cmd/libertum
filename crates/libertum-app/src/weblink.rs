@@ -1,7 +1,7 @@
 //! Hyperlinks typed into the Link dialog, and opening them.
 //!
 //! Only web and mail addresses are ever handed to the system (see
-//! [`libertum_model::Link::is_openable`]); a `file:` link or a custom scheme stays in the file
+//! [`libertum_model::Link::is_openable`]). A `file:` link or a custom scheme stays in the file
 //! and does nothing when clicked.
 
 use libertum_model::Link;

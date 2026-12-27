@@ -188,7 +188,7 @@ Paragraphs are 0-indexed and offsets are UTF-8 byte offsets. Tools do not edit t
 |---|---|
 | `crates/libertum-model` | Document tree, invertible operations, undo/redo, styles, tables |
 | `crates/libertum-layout` | Text shaping (parley), line breaking, incremental pagination |
-| `crates/libertum-render` | Page rendering (`tiny-skia` on CPU, optional `vello` on GPU) |
+| `crates/libertum-render` | Page rendering on the CPU (`tiny-skia` and `swash`) |
 | `crates/libertum-editor` | Caret, selection, typing, formatting commands, find and replace |
 | `crates/libertum-doc` | Word 97-2003 `.doc` import (read-only) |
 | `crates/libertum-docx`, `-odt`, `-rtf`, `-markdown`, `-html`, `-native` | Format import and export |
@@ -207,7 +207,7 @@ Paragraphs are 0-indexed and offsets are UTF-8 byte offsets. Tools do not edit t
 
 - Every document mutation is an `Operation` with an exact inverse verified by property tests. Undo is the same machinery running backwards.
 - Nothing on the keystroke path grows with document size: layout is cached per paragraph, pagination is incremental and only visible pages are rasterised.
-- Core UI/GPU crate versions are pinned together (`iced` 0.14, `wgpu` 27, `vello` 0.7). Check `PLAN.md` §4.5 before bumping them.
+- Core UI/GPU crate versions are pinned together (`iced` 0.14, `wgpu` 27). Check `PLAN.md` §4.5 before bumping them.
 
 ---
 

@@ -96,12 +96,9 @@ fn find_block_end(text: &str, open: usize) -> Option<usize> {
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        match rest[start + 2..].find("*/") {
-            Some(end) => rest = &rest[start + 2 + end + 2..],
-            None => return out,
-        }
+    while let Some((before, comment)) = rest.split_once("/*") {
+        out.push_str(before);
+        rest = comment.split_once("*/").map_or("", |(_, after)| after);
     }
     out.push_str(rest);
     out
@@ -130,9 +127,9 @@ pub fn colour(value: &str) -> Option<[u8; 4]> {
             .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
             .filter(|p| !p.is_empty())
             .collect();
-        if parts.len() < 3 {
+        let [r, g, b, ..] = parts[..] else {
             return None;
-        }
+        };
         let channel = |p: &str| -> Option<u8> {
             if let Some(percent) = p.strip_suffix('%') {
                 let v: f32 = percent.parse().ok()?;
@@ -152,18 +149,13 @@ pub fn colour(value: &str) -> Option<[u8; 4]> {
             }
             None => 255,
         };
-        return Some([
-            channel(parts[0])?,
-            channel(parts[1])?,
-            channel(parts[2])?,
-            alpha,
-        ]);
+        return Some([channel(r)?, channel(g)?, channel(b)?, alpha]);
     }
     named(&value)
 }
 
 fn named(name: &str) -> Option<[u8; 4]> {
-    let rgb: [u8; 3] = match name {
+    let [r, g, b] = match name {
         "black" => [0, 0, 0],
         "white" => [255, 255, 255],
         "red" => [255, 0, 0],
@@ -191,15 +183,12 @@ fn named(name: &str) -> Option<[u8; 4]> {
         "linen" => [250, 240, 230],
         _ => return None,
     };
-    Some([rgb[0], rgb[1], rgb[2], 255])
+    Some([r, g, b, 255])
 }
 
 /// The colour in a `background` shorthand (the first token that is a colour).
 pub fn background_colour(value: &str) -> Option<[u8; 4]> {
-    if let Some(c) = colour(value) {
-        return Some(c);
-    }
-    tokens(value).into_iter().find_map(colour)
+    colour(value).or_else(|| tokens(value).into_iter().find_map(colour))
 }
 
 /// Splits a value at whitespace outside parentheses.
@@ -230,7 +219,7 @@ pub fn tokens(value: &str) -> Vec<&str> {
     out
 }
 
-/// A length in points. `em` and `rem` count against `font_pt`; percentages are refused.
+/// A length in points. `em` and `rem` count against `font_pt`. Percentages are refused.
 pub fn length(value: &str, font_pt: f32) -> Option<f32> {
     let value = value.trim().to_ascii_lowercase();
     if value == "0" {
@@ -249,29 +238,24 @@ pub fn length(value: &str, font_pt: f32) -> Option<f32> {
 /// A font size: a length, a percentage of `parent_pt`, or a keyword.
 pub fn font_size(value: &str, parent_pt: f32) -> Option<f32> {
     let value = value.trim().to_ascii_lowercase();
-    let keyword = match value.as_str() {
-        "xx-small" => Some(7.0),
-        "x-small" => Some(7.5),
-        "small" => Some(10.0),
-        "medium" => Some(12.0),
-        "large" => Some(13.5),
-        "x-large" => Some(18.0),
-        "xx-large" => Some(24.0),
-        "smaller" => Some(parent_pt / 1.2),
-        "larger" => Some(parent_pt * 1.2),
-        _ => None,
-    };
-    if keyword.is_some() {
-        return keyword;
-    }
-    if let Some(p) = value.strip_suffix('%') {
-        let p: f32 = p.trim().parse().ok()?;
-        return Some(parent_pt * p / 100.0);
-    }
-    length(&value, parent_pt).filter(|v| *v > 0.0)
+    Some(match value.as_str() {
+        "xx-small" => 7.0,
+        "x-small" => 7.5,
+        "small" => 10.0,
+        "medium" => 12.0,
+        "large" => 13.5,
+        "x-large" => 18.0,
+        "xx-large" => 24.0,
+        "smaller" => parent_pt / 1.2,
+        "larger" => parent_pt * 1.2,
+        _ => match value.strip_suffix('%') {
+            Some(percent) => parent_pt * percent.trim().parse::<f32>().ok()? / 100.0,
+            None => length(&value, parent_pt).filter(|v| *v > 0.0)?,
+        },
+    })
 }
 
-/// The first family in a `font-family` list, without quotes; generic families are `None`.
+/// The first family in a `font-family` list, without quotes. Generic families are `None`.
 pub fn font_family(value: &str) -> Option<String> {
     let first = split_outside_parens(value, ',').into_iter().next()?.trim();
     let name = first.trim_matches(|c| c == '"' || c == '\'').trim();
@@ -295,8 +279,7 @@ pub fn font_family(value: &str) -> Option<String> {
 pub fn font_weight(value: &str) -> Option<u16> {
     match value.trim().to_ascii_lowercase().as_str() {
         "normal" => Some(400),
-        "bold" => Some(700),
-        "bolder" => Some(700),
+        "bold" | "bolder" => Some(700),
         "lighter" => Some(300),
         other => other.parse::<u16>().ok().filter(|w| (1..=1000).contains(w)),
     }
@@ -304,11 +287,10 @@ pub fn font_weight(value: &str) -> Option<u16> {
 
 /// A `@page` `size` value: two lengths, or a paper name with an optional orientation.
 pub fn page_size(value: &str) -> Option<(f32, f32)> {
-    let tokens = tokens(value);
     let mut named: Option<(f32, f32)> = None;
     let mut landscape = false;
     let mut lengths = Vec::new();
-    for token in &tokens {
+    for token in tokens(value) {
         match token.to_ascii_lowercase().as_str() {
             "a4" => named = Some((595.276, 841.89)),
             "a5" => named = Some((419.528, 595.276)),

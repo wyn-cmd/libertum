@@ -24,6 +24,7 @@ mod style;
 mod util;
 mod write;
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use libertum_model::Document;
@@ -42,7 +43,7 @@ pub enum HtmlError {
 /// How much a save keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HtmlFlavour {
-    /// A standalone page with the formatting as CSS; reopens with little loss.
+    /// A standalone page with the formatting as CSS. Reopens with little loss.
     #[default]
     Full,
     /// Semantic tags only: no fonts, colours, spacing or page colour.
@@ -69,16 +70,14 @@ impl Html {
         }
     }
 
-    /// Parses HTML text. Local images are loaded relative to `base_dir`; without one, only
+    /// Parses HTML text. Local images are loaded relative to `base_dir`. Without one, only
     /// images embedded as `data:` URIs load.
     pub fn parse(source: &str, base_dir: Option<&Path>) -> Self {
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let dom = dom::Dom::parse(source);
-        let resolve = |src: &str| load_local(base_dir, src);
-        let result = if base_dir.is_some() {
-            read::read(&dom, Some(&resolve), true)
-        } else {
-            read::read(&dom, None, true)
+        let result = match base_dir {
+            Some(dir) => read::read(&dom, Some(&|src| load_local(dir, src)), true),
+            None => read::read(&dom, None, true),
         };
         // Libertum's plain flavour is the only HTML it writes without a style block.
         let flavour = if source.contains("<meta name=\"generator\" content=\"Libertum\">")
@@ -99,19 +98,17 @@ impl Html {
     /// Parses HTML bytes: UTF-8 (a byte-order mark is skipped). Bytes that are not UTF-8
     /// are read with replacement characters and a warning.
     pub fn parse_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Self {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => Self::parse(text, base_dir),
-            Err(_) => {
-                let text = String::from_utf8_lossy(bytes);
-                let mut html = Self::parse(&text, base_dir);
-                html.warnings.insert(
-                    0,
-                    "the file is not UTF-8; characters that could not be read are shown as \u{fffd}"
-                        .to_owned(),
-                );
-                html
-            }
+        let text = String::from_utf8_lossy(bytes);
+        let mut html = Self::parse(&text, base_dir);
+        // Only text that had to be repaired is owned.
+        if matches!(text, Cow::Owned(_)) {
+            html.warnings.insert(
+                0,
+                "the file is not UTF-8; characters that could not be read are shown as \u{fffd}"
+                    .to_owned(),
+            );
         }
+        html
     }
 
     /// Reads an HTML file. Images it links to are loaded from beside it.
@@ -127,10 +124,6 @@ impl Html {
 
     pub fn document(&self) -> &Document {
         &self.document
-    }
-
-    pub fn document_mut(&mut self) -> &mut Document {
-        &mut self.document
     }
 
     pub fn set_document(&mut self, document: Document) {
@@ -179,27 +172,19 @@ pub fn parse_fragment(html: &str) -> Document {
 }
 
 /// Loads a local image for the reader. Remote sources never reach here.
-fn load_local(base_dir: Option<&Path>, src: &str) -> Result<Vec<u8>, String> {
-    let base_dir = base_dir.ok_or_else(|| "there is no folder to look in".to_owned())?;
+fn load_local(base_dir: &Path, src: &str) -> Result<Vec<u8>, String> {
     let src = src.split(['#', '?']).next().unwrap_or("");
     let src = src.strip_prefix("file://").unwrap_or(src);
     let decoded = util::percent_decode(src);
-    for candidate in [src, decoded.as_str()] {
-        let path = Path::new(candidate);
-        let full = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            base_dir.join(path)
-        };
-        if full.is_file() {
-            let size = std::fs::metadata(&full)
-                .map_err(|e| format!("the file could not be read ({e})"))?
-                .len();
-            if size > read::MAX_IMAGE_BYTES as u64 {
-                return Err("the file is larger than 32 MiB".to_owned());
-            }
-            return std::fs::read(&full).map_err(|e| format!("the file could not be read ({e})"));
-        }
+    // Joining an absolute path gives that path.
+    let path = [src, &decoded]
+        .into_iter()
+        .map(|candidate| base_dir.join(candidate))
+        .find(|path| path.is_file())
+        .ok_or("the file was not found")?;
+    let unreadable = |error| format!("the file could not be read ({error})");
+    if std::fs::metadata(&path).map_err(unreadable)?.len() > read::MAX_IMAGE_BYTES as u64 {
+        return Err("the file is larger than 32 MiB".to_owned());
     }
-    Err("the file was not found".to_owned())
+    std::fs::read(&path).map_err(unreadable)
 }

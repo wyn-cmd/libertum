@@ -13,7 +13,7 @@ use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::NSData;
 
 /// Shows the logo for `scheme` in the Dock. A logo that will not decode leaves the generic icon rather
-/// than stopping the launch; everything here is best-effort.
+/// than stopping the launch. Everything here is best-effort.
 pub fn set_dock_icon(scheme: crate::theme::Scheme) {
     let Some(mtm) = MainThreadMarker::new() else {
         tracing::warn!("the application logo can only be set from the main thread");
