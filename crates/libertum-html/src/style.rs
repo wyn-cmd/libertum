@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use libertum_model::{
-    Align, BorderSides, Borders, CharFormat, Ligatures, LineSpacing, PageSetup, ParaFormat,
-    ParaProps, ParagraphStyle, StyleId, StyleSheet, VerticalAlign,
+    BorderSides, Borders, CharFormat, Ligatures, LineSpacing, PageSetup, ParaFormat, ParaProps,
+    ParagraphStyle, StyleId, StyleSheet, VerticalAlign,
 };
 
 use crate::css;
@@ -87,9 +87,8 @@ pub fn heading_style(level: u8) -> StyleId {
 pub fn apply_char_css(format: &mut CharFormat, key: &str, value: &str, size_now: f32) {
     match key {
         "color" => {
-            if let Some(c) = css::colour(value) {
-                format.colour = Some([c[0], c[1], c[2], 255]);
-            }
+            let opaque = css::colour(value).map(|[r, g, b, _]| [r, g, b, 255]);
+            format.colour = opaque.or(format.colour);
         }
         "background" | "background-color" => {
             let lower = value.trim().to_ascii_lowercase();
@@ -99,11 +98,7 @@ pub fn apply_char_css(format: &mut CharFormat, key: &str, value: &str, size_now:
                 format.highlight = Some((c[3] > 0).then_some([c[0], c[1], c[2], 255]));
             }
         }
-        "font-weight" => {
-            if let Some(w) = css::font_weight(value) {
-                format.weight = Some(w);
-            }
-        }
+        "font-weight" => format.weight = css::font_weight(value).or(format.weight),
         "font-style" => {
             let lower = value.trim().to_ascii_lowercase();
             format.italic = Some(lower == "italic" || lower.starts_with("oblique"));
@@ -129,11 +124,7 @@ pub fn apply_char_css(format: &mut CharFormat, key: &str, value: &str, size_now:
                 format.family = Some(Arc::from(MONOSPACE));
             }
         }
-        "font-size" => {
-            if let Some(s) = css::font_size(value, size_now) {
-                format.size_pt = Some(s);
-            }
-        }
+        "font-size" => format.size_pt = css::font_size(value, size_now).or(format.size_pt),
         "vertical-align" => match value.trim().to_ascii_lowercase().as_str() {
             "super" => format.vertical = Some(VerticalAlign::Superscript),
             "sub" => format.vertical = Some(VerticalAlign::Subscript),
@@ -161,17 +152,18 @@ pub fn apply_char_css(format: &mut CharFormat, key: &str, value: &str, size_now:
     }
 }
 
-/// Applies one paragraph property.
+/// Applies one paragraph property. (`text-align` is not one of them: it inherits, so the reader
+/// keeps it in its context.)
 pub fn apply_para_css(props: &mut ParaProps, key: &str, value: &str, size: f32) {
     let f = &mut props.format;
     let len = |v: &str| css::length(v, size);
     match key {
         "margin" => {
-            if let Some([t, r, b, l]) = css::box_lengths(value, size) {
-                f.space_before_pt = Some(t);
-                f.indent_right_pt = Some(r);
-                f.space_after_pt = Some(b);
-                f.indent_left_pt = Some(l);
+            if let Some([top, right, bottom, left]) = css::box_lengths(value, size) {
+                f.space_before_pt = Some(top);
+                f.indent_right_pt = Some(right);
+                f.space_after_pt = Some(bottom);
+                f.indent_left_pt = Some(left);
             }
         }
         "margin-top" => f.space_before_pt = len(value).or(f.space_before_pt),
@@ -183,32 +175,19 @@ pub fn apply_para_css(props: &mut ParaProps, key: &str, value: &str, size: f32) 
             f.indent_right_pt = len(value).or(f.indent_right_pt);
         }
         "text-indent" => f.indent_first_pt = len(value).or(f.indent_first_pt),
-        "text-align" => {
-            f.align = match value.trim().to_ascii_lowercase().as_str() {
-                "left" | "start" => Some(Align::Start),
-                "center" => Some(Align::Centre),
-                "right" | "end" => Some(Align::End),
-                "justify" => Some(Align::Justify),
-                _ => f.align,
-            };
-        }
         "line-height" => {
             let v = value.trim().to_ascii_lowercase();
-            f.line_spacing = if v == "normal" {
+            let spacing = if v == "normal" {
                 Some(LineSpacing::Multiple(1.0))
             } else if let Ok(n) = v.parse::<f32>() {
-                n.is_finite()
-                    .then_some(LineSpacing::Multiple(n))
-                    .or(f.line_spacing)
+                n.is_finite().then_some(LineSpacing::Multiple(n))
             } else if let Some(p) = v.strip_suffix('%') {
-                p.trim()
-                    .parse::<f32>()
-                    .ok()
-                    .map(|p| LineSpacing::Multiple(p / 100.0))
-                    .or(f.line_spacing)
+                let percent = p.trim().parse::<f32>().ok();
+                percent.map(|p| LineSpacing::Multiple(p / 100.0))
             } else {
-                len(&v).map(LineSpacing::Exactly).or(f.line_spacing)
+                len(&v).map(LineSpacing::Exactly)
             };
+            f.line_spacing = spacing.or(f.line_spacing);
         }
         // Libertum's own exact line rule, which `line-height` cannot say.
         "--libertum-line" => {
@@ -252,35 +231,17 @@ pub fn apply_para_css(props: &mut ParaProps, key: &str, value: &str, size: f32) 
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
             let mut borders = f.borders.unwrap_or_else(Borders::none);
             let line = css::border(value);
-            let sides = match key {
-                "border" => BorderSides::ALL,
-                "border-top" => BorderSides {
-                    top: true,
-                    ..BorderSides::NONE
-                },
-                "border-right" => BorderSides {
-                    right: true,
-                    ..BorderSides::NONE
-                },
-                "border-bottom" => BorderSides {
-                    bottom: true,
-                    ..BorderSides::NONE
-                },
-                _ => BorderSides {
-                    left: true,
-                    ..BorderSides::NONE
-                },
-            };
-            let set = |b: &mut bool, from: bool, on: bool| {
-                if from {
-                    *b = on;
+            let sides = &mut borders.sides;
+            for (side, side_key) in [
+                (&mut sides.top, "border-top"),
+                (&mut sides.right, "border-right"),
+                (&mut sides.bottom, "border-bottom"),
+                (&mut sides.left, "border-left"),
+            ] {
+                if key == "border" || key == side_key {
+                    *side = line.is_some();
                 }
-            };
-            let on = line.is_some();
-            set(&mut borders.sides.top, sides.top, on);
-            set(&mut borders.sides.right, sides.right, on);
-            set(&mut borders.sides.bottom, sides.bottom, on);
-            set(&mut borders.sides.left, sides.left, on);
+            }
             if let Some((width, colour)) = line {
                 borders.width_pt = width;
                 borders.colour = colour;

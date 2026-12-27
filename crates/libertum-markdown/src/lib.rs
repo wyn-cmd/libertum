@@ -3,14 +3,14 @@
 //! Libertum edits Markdown in the same WYSIWYG editor as DOCX and ODT. The hard part is
 //! round-tripping the user's own file: regenerating Markdown from the model would change
 //! emphasis markers, re-wrap lines and renumber lists. So the importer keeps the original
-//! source and remembers every top-level block's byte slice; a block that has not been edited
+//! source and remembers every top-level block's byte slice. A block that has not been edited
 //! is written back exactly as it arrived. Only edited blocks are re-serialised, following the
 //! conventions detected in the file (bullet character, fence character, ATX/Setext headings,
 //! ordered-list delimiter).
 //!
 //! The parser is `comrak` with the GFM extensions (tables, strikethrough, task lists,
 //! autolinks, footnotes) and source positions. Front matter and raw HTML blocks are kept as
-//! text; clean ones are re-emitted byte for byte.
+//! text. Clean ones are re-emitted byte for byte.
 //!
 //! ## Images
 //!
@@ -18,13 +18,13 @@
 //! `![alt](target)` whose target is a local file that exists and decodes: the model gets an
 //! inline image (`name` is the target as written, `alt` the alt text) and the image syntax is
 //! not also left in the text. A URL, a missing file or an undecodable one is shown as its alt
-//! text and noted in [`Markdown::warnings`]; the network is never used. [`Markdown::parse`]
+//! text and noted in [`Markdown::warnings`]. The network is never used. [`Markdown::parse`]
 //! has no folder to look in, so it loads no image.
 //!
 //! An edited block writes `![alt](name "title")` at each image's position, and
 //! `[![alt](name)](target)` when the image was wrapped in a link. An image with no `name`
 //! (inserted in the app) is written beside the document as `<document-stem>-image-<n>.<ext>`
-//! when the save has a path ([`Markdown::to_bytes_for`], [`Markdown::save_with_report`]);
+//! when the save has a path ([`Markdown::to_bytes_for`], [`Markdown::save_with_report`]),
 //! otherwise its alt text is written and a warning is returned. An image's displayed size is
 //! not kept.
 //!
@@ -44,7 +44,7 @@ mod write;
 
 use std::path::Path;
 
-use libertum_model::{Block, BlockId, Document};
+use libertum_model::{Block, Document};
 
 pub use loss::{Loss, LossKind, loss_report};
 pub use parse::Conventions;
@@ -89,7 +89,7 @@ pub struct Markdown {
 impl Markdown {
     /// Parses Markdown text. The bytes are kept as they arrived so a clean save is identical.
     /// With no folder to resolve relative targets against, no image is loaded (each is shown
-    /// as its alt text); use [`parse_with_base_dir`](Self::parse_with_base_dir) for that.
+    /// as its alt text). Use [`parse_with_base_dir`](Self::parse_with_base_dir) for that.
     pub fn parse(bytes: &[u8]) -> Result<Self, MarkdownError> {
         Self::parse_with_base_dir(bytes, None)
     }
@@ -113,11 +113,7 @@ impl Markdown {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MarkdownError> {
         let path = path.as_ref();
         let bytes = std::fs::read(path)?;
-        let base_dir = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        Self::parse_with_base_dir(&bytes, Some(base_dir))
+        Self::parse_with_base_dir(&bytes, Some(folder_of(path)))
     }
 
     /// Wraps a document for export as new Markdown.
@@ -148,10 +144,10 @@ impl Markdown {
     }
 
     /// Writes the document as Markdown. A document that has not been edited is returned
-    /// byte for byte; otherwise unchanged blocks keep their original source and edited
+    /// byte for byte. Otherwise unchanged blocks keep their original source and edited
     /// blocks are re-serialised with the file's own conventions.
     ///
-    /// There is no path here, so an image without a file name is written as its alt text;
+    /// There is no path here, so an image without a file name is written as its alt text,
     /// use [`to_bytes_for`](Self::to_bytes_for) to have it saved beside the document.
     pub fn to_bytes(&self) -> Result<Vec<u8>, MarkdownError> {
         Ok(self.to_bytes_for(None)?.bytes)
@@ -159,7 +155,7 @@ impl Markdown {
 
     /// Like [`to_bytes`](Self::to_bytes), for a document that will be written to
     /// `document_path`: images with no file name are returned as [`MarkdownAsset`]s named
-    /// `<document-stem>-image-<n>.<ext>` (the next free `n`; an existing file with the same
+    /// `<document-stem>-image-<n>.<ext>` (the next free `n`, an existing file with the same
     /// bytes is reused, one with other bytes is never overwritten), and the text links to
     /// them. Without a path those images are written as alt text, with a warning.
     pub fn to_bytes_for(
@@ -190,12 +186,11 @@ impl Markdown {
         }
 
         let blocks: Vec<&Block> = self.document.body().iter().collect();
-        let ids: Vec<BlockId> = blocks.iter().map(|block| block.id()).collect();
-        let mut source_ids = Vec::new();
-        for group in &origin.groups {
-            source_ids.extend(group.ids.iter().copied());
-        }
-        if ids != source_ids {
+        let source_ids = origin
+            .groups
+            .iter()
+            .flat_map(|group| group.ids.iter().copied());
+        if !blocks.iter().map(|block| block.id()).eq(source_ids) {
             // The block structure changed (a paragraph was added, removed or moved), so the
             // per-block slices no longer line up. Serialise the whole document.
             return write::serialise_document(
@@ -215,7 +210,7 @@ impl Markdown {
             if write::fingerprint_blocks(current) == group.fingerprint {
                 out.push_str(&group.source);
             } else {
-                let mut piece = write::serialise_group(
+                let mut piece = write::serialise_blocks(
                     &self.document,
                     current,
                     &origin.hints,
@@ -240,9 +235,6 @@ impl Markdown {
                     }
                 }
                 out.push_str(&piece);
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
             }
             index = end;
         }
@@ -261,14 +253,18 @@ impl Markdown {
     pub fn save_with_report(&self, path: impl AsRef<Path>) -> Result<Vec<String>, MarkdownError> {
         let path = path.as_ref();
         let saved = self.to_bytes_for(Some(path))?;
-        let dir = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => std::path::PathBuf::from("."),
-        };
+        let dir = folder_of(path);
         for asset in &saved.assets {
             std::fs::write(dir.join(&asset.file_name), &asset.bytes)?;
         }
         std::fs::write(path, &saved.bytes)?;
         Ok(saved.warnings)
     }
+}
+
+/// The folder a file is in: the current one for a bare file name.
+fn folder_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }

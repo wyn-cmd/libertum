@@ -53,6 +53,24 @@ struct Reply {
     body: Vec<u8>,
 }
 
+impl Reply {
+    /// The JSON messages in the body: each event of an event stream, or the body itself.
+    fn messages(&self) -> Vec<String> {
+        let text = String::from_utf8_lossy(&self.body);
+        let content_type = self.headers.get("content-type");
+        if content_type.is_some_and(|t| t.contains("event-stream")) {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(|data| data.trim().to_owned())
+                .filter(|data| serde_json::from_str::<Value>(data).is_ok())
+                .collect()
+        } else {
+            let value = serde_json::from_str::<Value>(text.trim());
+            value.iter().map(Value::to_string).collect()
+        }
+    }
+}
+
 /// Undoes HTTP chunked transfer encoding.
 fn dechunk(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -63,13 +81,11 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
             break;
         };
         data = &data[end + 2..];
+        // A last chunk that was cut short still counts for what there is of it.
+        out.extend_from_slice(&data[..size.min(data.len())]);
         if size == 0 || data.len() < size {
-            if size > 0 {
-                out.extend_from_slice(data);
-            }
             break;
         }
-        out.extend_from_slice(&data[..size]);
         data = data.get(size + 2..).unwrap_or_default();
     }
     out
@@ -118,15 +134,13 @@ fn post(
         .filter_map(|line| line.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
         .collect();
-    let body = &raw[split + 4..];
-    let body = if headers
+    let mut body = raw.split_off(split + 4);
+    if headers
         .get("transfer-encoding")
         .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
     {
-        dechunk(body)
-    } else {
-        body.to_vec()
-    };
+        body = dechunk(&body);
+    }
     Ok(Reply {
         status,
         headers,
@@ -139,7 +153,7 @@ fn error_message(id: &Value, text: &str) -> String {
 }
 
 /// Forwards every line of `input` to the server at `url` and writes its replies to `output`.
-/// Returns an error only for a bad address; a server that cannot be reached turns into JSON-RPC
+/// Returns an error only for a bad address. A server that cannot be reached turns into JSON-RPC
 /// errors for the messages that expect an answer.
 pub fn bridge(
     url: &str,
@@ -158,59 +172,33 @@ pub fn bridge(
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let id = message.get("id").cloned();
         let mut emit = |text: &str| {
             let _ = writeln!(output, "{text}");
             let _ = output.flush();
         };
-        match post(&endpoint, token, session.as_deref(), line) {
-            Err(error) => {
-                if let Some(id) = &id {
-                    emit(&error_message(
-                        id,
-                        &format!(
-                            "Libertum is not reachable ({error}). Open Libertum and switch on \
-                             Developer mode and MCP connectors in Settings."
-                        ),
-                    ));
-                }
-            }
+        // Messages that were delivered move on to the next line; what is left is an error text.
+        let problem = match post(&endpoint, token, session.as_deref(), line) {
+            Err(error) => format!(
+                "Libertum is not reachable ({error}). Open Libertum and switch on \
+                 Developer mode and MCP connectors in Settings."
+            ),
             Ok(reply) => {
                 if let Some(value) = reply.headers.get("mcp-session-id") {
                     session = Some(value.clone());
                 }
                 match reply.status {
-                    202 | 204 => {}
+                    202 | 204 => continue,
                     200 => {
-                        let text = String::from_utf8_lossy(&reply.body);
-                        let sse = reply
-                            .headers
-                            .get("content-type")
-                            .is_some_and(|t| t.contains("event-stream"));
-                        if sse {
-                            for data in text.lines().filter_map(|l| l.strip_prefix("data:")) {
-                                let data = data.trim();
-                                if serde_json::from_str::<Value>(data).is_ok() {
-                                    emit(data);
-                                }
-                            }
-                        } else if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
-                            emit(&value.to_string());
-                        }
+                        reply.messages().iter().for_each(|text| emit(text));
+                        continue;
                     }
-                    status => {
-                        if let Some(id) = &id {
-                            let why = if status == 401 {
-                                "Libertum refused the token. Press New token or Copy token in Settings, or restart this connection"
-                                    .to_owned()
-                            } else {
-                                format!("Libertum answered with HTTP status {status}")
-                            };
-                            emit(&error_message(id, &why));
-                        }
-                    }
+                    401 => "Libertum refused the token. Press New token or Copy token in Settings, or restart this connection".to_owned(),
+                    status => format!("Libertum answered with HTTP status {status}"),
                 }
             }
+        };
+        if let Some(id) = message.get("id") {
+            emit(&error_message(id, &problem));
         }
     }
     Ok(())

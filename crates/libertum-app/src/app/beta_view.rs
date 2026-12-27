@@ -1,6 +1,6 @@
 //! The AO3 beta reader inside the app: a read-only, pageless view of every chapter as AO3
 //! would draw it. While it is open the reader's view stands in `App::doc` and the writer's own
-//! view waits in [`BetaState::original`]; leaving puts it back. Highlights and corrections
+//! view waits in [`BetaState::original`]. Leaving puts it back. Highlights and corrections
 //! made here are made to the writer's document, then the reader is drawn again.
 
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use iced::{Center, Element, Length, border};
 use libertum_editor::DocPosition;
 use libertum_model::{BlockId, CharFormat};
 
-use super::{App, Message};
+use super::{App, Message, doc_events};
 use crate::beta::{self, Browser, ReaderWidth};
 use crate::docview::DocView;
 use crate::icons::{Icon, icon};
@@ -80,7 +80,14 @@ impl App {
         self.context_menu = None;
         self.settings_open = false;
         self.refresh_view();
-        iced::Task::run(events, Message::Doc)
+        doc_events(self.doc.as_ref(), events)
+    }
+
+    /// Puts the writer's document in the reader's place, or back again.
+    pub(super) fn swap_reader(&mut self) {
+        if let (Some(beta), Some(doc)) = (self.beta.as_mut(), self.doc.as_mut()) {
+            std::mem::swap(doc, &mut beta.original);
+        }
     }
 
     pub(super) fn beta_close(&mut self) {
@@ -119,7 +126,7 @@ impl App {
         self.doc = Some(view);
         self.scroll = scroll;
         self.refresh_view();
-        iced::Task::run(events, Message::Doc)
+        doc_events(self.doc.as_ref(), events)
     }
 
     /// Makes the reader's selection a highlight (or clears one) in the writer's document.

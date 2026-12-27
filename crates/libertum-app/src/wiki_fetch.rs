@@ -122,7 +122,7 @@ pub struct Found {
 /// The most requests one fandom's lookup may make.
 pub const MAX_REQUESTS: usize = 60;
 
-/// Looks up each fandom in turn. Runs on a worker thread; blocks until done or cancelled.
+/// Looks up each fandom in turn. Runs on a worker thread. Blocks until done or cancelled.
 pub fn find(requests: Vec<Request>, cancel: Arc<AtomicBool>) -> Found {
     let mut fetcher = CurlFetcher { cancel };
     let mut found = Found::default();
@@ -200,7 +200,7 @@ mod tests {
     }
 
     /// Talks to the real sites: `cargo test -p libertum-app live_ -- --ignored --nocapture`. A handful
-    /// of requests, one at a time, so it is safe to run by hand; never part of the normal run.
+    /// of requests, one at a time, so it is safe to run by hand. Never part of the normal run.
     #[test]
     #[ignore = "uses the network"]
     fn live_fandom_and_wikipedia_answer_through_curl() {

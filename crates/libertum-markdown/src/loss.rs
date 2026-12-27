@@ -20,8 +20,9 @@ use libertum_model::{
 };
 
 use crate::parse::IMAGE_READING_WIDTH_PT;
+use crate::write::{column_aligns, is_monospace};
 
-/// One kind of formatting a Markdown save drops. The variants are stable; match on them to
+/// One kind of formatting a Markdown save drops. The variants are stable. Match on them to
 /// pick wording or an icon, or use the [`Display`](fmt::Display) text as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LossKind {
@@ -178,126 +179,94 @@ impl fmt::Display for Loss {
 /// Lists the formatting in `document` that saving it as Markdown would drop, in the order of
 /// [`LossKind`]. Empty when nothing would be lost. Pure: it reads the document only.
 pub fn loss_report(document: &Document) -> Vec<Loss> {
-    let mut counts: BTreeMap<LossKind, usize> = BTreeMap::new();
-    let mut add = |kind: LossKind, n: usize| {
-        if n > 0 {
-            *counts.entry(kind).or_insert(0) += n;
-        }
-    };
-
+    let mut losses = Losses::default();
     for block in document.body().iter() {
         match block {
             Block::Paragraph(paragraph) => {
-                scan_paragraph(document, paragraph, Place::Body, &mut add);
+                scan_paragraph(document, paragraph, Place::Body, &mut losses);
             }
-            Block::Table(table) => scan_table(document, table, &mut add),
+            Block::Table(table) => scan_table(document, table, &mut losses),
         }
     }
 
     for section in &document.sections {
-        if section.page != PageSetup::default() {
-            add(LossKind::PageSetup, 1);
-        }
-        if section.columns > 1 {
-            add(LossKind::Columns, 1);
-        }
+        losses.add_if(LossKind::PageSetup, section.page != PageSetup::default());
+        losses.add_if(LossKind::Columns, section.columns > 1);
         for kind in [HfKind::Header, HfKind::Footer] {
-            add(
-                LossKind::HeadersFooters,
-                section.header_footer(kind).non_empty().count(),
-            );
+            let texts = section.header_footer(kind).non_empty().count();
+            losses.add(LossKind::HeadersFooters, texts);
         }
-        if section.page_numbers.is_some()
+        let numbered = section.page_numbers.is_some()
             || section.first_page_number.is_some()
-            || section.hide_first_page
-        {
-            add(LossKind::PageNumbers, 1);
-        }
+            || section.hide_first_page;
+        losses.add_if(LossKind::PageNumbers, numbered);
     }
 
-    counts
+    losses
+        .0
         .into_iter()
         .map(|(kind, count)| Loss { kind, count })
         .collect()
+}
+
+/// The losses counted so far.
+#[derive(Default)]
+struct Losses(BTreeMap<LossKind, usize>);
+
+impl Losses {
+    fn add(&mut self, kind: LossKind, n: usize) {
+        if n > 0 {
+            *self.0.entry(kind).or_default() += n;
+        }
+    }
+
+    /// Counts one `kind` when `lost`.
+    fn add_if(&mut self, kind: LossKind, lost: bool) {
+        self.add(kind, usize::from(lost));
+    }
 }
 
 /// Where a paragraph sits, which decides what Markdown can say about it.
 #[derive(Clone, Copy)]
 enum Place {
     Body,
-    /// A table cell; the column's alignment as the first row gives it.
+    /// A table cell. The column's alignment as the first row gives it.
     Cell(Option<Align>),
 }
 
-fn scan_table(document: &Document, table: &Table, add: &mut impl FnMut(LossKind, usize)) {
-    if table.style.is_some() {
-        add(LossKind::TableStyle, 1);
-    }
-    if table.borders != TableBorders::default() {
-        add(LossKind::TableBorders, 1);
-    }
-    if table.header_rows > 1 {
-        add(LossKind::TableHeaderRows, 1);
-    }
-    if let Some(first) = table.widths_pt.first()
-        && table
-            .widths_pt
-            .iter()
-            .any(|width| (width - first).abs() > 0.5)
-    {
-        add(LossKind::TableColumnWidths, 1);
-    }
+fn scan_table(document: &Document, table: &Table, losses: &mut Losses) {
+    losses.add_if(LossKind::TableStyle, table.style.is_some());
+    losses.add_if(
+        LossKind::TableBorders,
+        table.borders != TableBorders::default(),
+    );
+    losses.add_if(LossKind::TableHeaderRows, table.header_rows > 1);
+    let widths = &table.widths_pt;
+    let uneven = widths.iter().any(|width| (width - widths[0]).abs() > 0.5);
+    losses.add_if(LossKind::TableColumnWidths, uneven);
 
-    // Column alignment lives in the first row, as Markdown keeps it in the delimiter row.
-    let mut column_aligns: Vec<Option<Align>> = Vec::new();
-    if let Some(first) = table.rows.first() {
-        for cell in &first.cells {
-            column_aligns.push(
-                cell.paragraphs
-                    .first()
-                    .and_then(|paragraph| paragraph.props.format.align),
-            );
-            for _ in 1..cell.col_span.max(1) {
-                column_aligns.push(None);
-            }
-        }
-    }
-
+    let column_aligns = column_aligns(table);
     for row in &table.rows {
-        if row.min_height_pt > 0.0 {
-            add(LossKind::TableRowHeights, 1);
-        }
+        losses.add_if(LossKind::TableRowHeights, row.min_height_pt > 0.0);
         let mut column = 0usize;
         for cell in &row.cells {
-            if cell.col_span > 1 || cell.merged_into_above {
-                add(LossKind::TableSpans, 1);
-            }
-            if cell.fill.is_some() {
-                add(LossKind::TableFills, 1);
-            }
-            if cell.paragraphs.len() > 1 {
-                add(LossKind::TableMultiParagraph, 1);
-            }
+            let spans = cell.col_span > 1 || cell.merged_into_above;
+            losses.add_if(LossKind::TableSpans, spans);
+            losses.add_if(LossKind::TableFills, cell.fill.is_some());
+            losses.add_if(LossKind::TableMultiParagraph, cell.paragraphs.len() > 1);
             let align = column_aligns.get(column).copied().flatten();
             for paragraph in &cell.paragraphs {
-                scan_paragraph(document, paragraph, Place::Cell(align), add);
+                scan_paragraph(document, paragraph, Place::Cell(align), losses);
             }
             column += usize::from(cell.col_span.max(1));
         }
     }
 }
 
-fn scan_paragraph(
-    document: &Document,
-    paragraph: &Paragraph,
-    place: Place,
-    add: &mut impl FnMut(LossKind, usize),
-) {
-    let style_name = document
-        .styles
-        .get(paragraph.props.style)
-        .map(|style| style.name.as_str())
-        .unwrap_or("");
+fn scan_paragraph(document: &Document, paragraph: &Paragraph, place: Place, losses: &mut Losses) {
+    let props = &paragraph.props;
+    let style = document.styles.get(props.style);
+    let style_name = style.map_or("", |style| &style.name);
     let plain = matches!(
         style_name,
         "Markdown Code" | "Markdown Raw" | "Markdown Rule"
@@ -305,78 +274,52 @@ fn scan_paragraph(
 
     // Character formatting, per run and kind.
     for run in paragraph.runs() {
-        scan_char(&run.format, plain, add);
+        scan_char(&run.format, plain, losses);
     }
 
     // Paragraph formatting.
-    let format = &paragraph.props.format;
-    if let Some(align) = format.align
-        && align != Align::Start
-    {
-        let kept = match place {
-            Place::Cell(column) => {
-                column == Some(align) && matches!(align, Align::Centre | Align::End)
-            }
-            Place::Body => false,
-        };
-        if !kept {
-            add(LossKind::Alignment, 1);
-        }
-    }
+    let format = &props.format;
+    let kept = matches!(place, Place::Cell(column) if column == format.align);
+    let moved = match format.align {
+        None | Some(Align::Start) => false,
+        Some(Align::Centre | Align::End) => !kept,
+        Some(Align::Justify) => true,
+    };
+    losses.add_if(LossKind::Alignment, moved);
     let quote = style_name == "Quote";
     let nonzero = |value: Option<f32>| value.is_some_and(|v| v != 0.0);
-    if (!quote && nonzero(format.indent_left_pt))
+    let indented = (!quote && nonzero(format.indent_left_pt))
         || nonzero(format.indent_right_pt)
-        || nonzero(format.indent_first_pt)
-    {
-        add(LossKind::Indent, 1);
-    }
-    if format.line_spacing.is_some() {
-        add(LossKind::LineSpacing, 1);
-    }
-    if let Some(borders) = format.borders
-        && (borders.sides.top || borders.sides.right || borders.sides.bottom || borders.sides.left)
-    {
-        add(LossKind::ParagraphBorders, 1);
-    }
-    if format.tab_stops.is_some_and(|stops| !stops.is_empty()) {
-        add(LossKind::TabStops, 1);
-    }
-    if paragraph.props.page_break_before {
-        add(LossKind::PageBreak, 1);
-    }
-    if paragraph.props.section_start {
-        add(LossKind::SectionBreak, 1);
-    }
+        || nonzero(format.indent_first_pt);
+    losses.add_if(LossKind::Indent, indented);
+    losses.add_if(LossKind::LineSpacing, format.line_spacing.is_some());
+    let bordered = format.borders.is_some_and(|borders| borders.sides.any());
+    losses.add_if(LossKind::ParagraphBorders, bordered);
+    let tab_stops = format.tab_stops.is_some_and(|stops| !stops.is_empty());
+    losses.add_if(LossKind::TabStops, tab_stops);
+    losses.add_if(LossKind::PageBreak, props.page_break_before);
+    losses.add_if(LossKind::SectionBreak, props.section_start);
 
     if matches!(place, Place::Body) {
-        if let Some(item) = paragraph.props.list
-            && matches!(item.style, ListStyle::Lettered | ListStyle::Harvard)
-        {
-            add(LossKind::ListStyle, 1);
-        }
-        let expressible = paragraph.props.style == StyleId::BODY
-            || paragraph.props.outline_level.is_some()
-            || paragraph.props.list.is_some()
+        let lettered = props
+            .list
+            .is_some_and(|item| matches!(item.style, ListStyle::Lettered | ListStyle::Harvard));
+        losses.add_if(LossKind::ListStyle, lettered);
+        let expressible = props.style == StyleId::BODY
+            || props.outline_level.is_some()
+            || props.list.is_some()
             || quote
             || plain;
-        if !expressible {
-            add(LossKind::ParagraphStyle, 1);
-        }
+        losses.add_if(LossKind::ParagraphStyle, !expressible);
     }
 
-    add(LossKind::Footnotes, paragraph.notes().len());
-    add(LossKind::Bookmarks, paragraph.bookmarks().len());
-    add(LossKind::CrossReferences, paragraph.cross_refs().len());
-    add(LossKind::Ruby, paragraph.ruby().len());
-    add(
-        LossKind::ImageSize,
-        paragraph
-            .images()
-            .iter()
-            .filter(|image| image_size_differs(image))
-            .count(),
-    );
+    losses.add(LossKind::Footnotes, paragraph.notes().len());
+    losses.add(LossKind::Bookmarks, paragraph.bookmarks().len());
+    losses.add(LossKind::CrossReferences, paragraph.cross_refs().len());
+    losses.add(LossKind::Ruby, paragraph.ruby().len());
+    let images = paragraph.images().iter();
+    let resized = images.filter(|image| image_size_differs(image)).count();
+    losses.add(LossKind::ImageSize, resized);
 }
 
 /// Markdown has no image size, so an image comes back at its natural size fitted to the
@@ -387,61 +330,40 @@ fn image_size_differs(image: &InlineImage) -> bool {
         || (image.height_pt - fitted.height_pt).abs() > 0.5
 }
 
-fn is_monospace(family: &str) -> bool {
-    let family = family.to_ascii_lowercase();
-    family.contains("courier") || family.contains("mono")
-}
-
-fn scan_char(format: &CharFormat, plain: bool, add: &mut impl FnMut(LossKind, usize)) {
+fn scan_char(format: &CharFormat, plain: bool, losses: &mut Losses) {
     if plain {
         // Inside a code block, raw text or rule the runs are not written at all.
-        if format.weight.is_some_and(|w| w >= 600)
+        let emphasis = format.weight.is_some_and(|w| w >= 600)
             || format.italic == Some(true)
-            || format.strikethrough == Some(true)
-        {
-            add(LossKind::Emphasis, 1);
-        }
+            || format.strikethrough == Some(true);
+        losses.add_if(LossKind::Emphasis, emphasis);
     } else {
-        if format.family.as_deref().is_some_and(|f| !is_monospace(f)) {
-            add(LossKind::FontFamily, 1);
-        }
-        if format.weight.is_some_and(|w| w < 600 && w != 400) {
-            add(LossKind::FontWeight, 1);
-        }
+        let family = format.family.as_deref();
+        losses.add_if(
+            LossKind::FontFamily,
+            family.is_some_and(|family| !is_monospace(family)),
+        );
+        let weight = format.weight.is_some_and(|w| w < 600 && w != 400);
+        losses.add_if(LossKind::FontWeight, weight);
     }
-    if format.size_pt.is_some() {
-        add(LossKind::FontSize, 1);
-    }
+    losses.add_if(LossKind::FontSize, format.size_pt.is_some());
     // Underline, superscript/subscript and colour are written as inline HTML in an edited
     // block, so they survive a save from the editor. Only a block written as it is (a code
     // block or raw HTML) loses them, and only an alpha channel has no CSS colour to carry it.
-    if format.underline == Some(true) && plain {
-        add(LossKind::Underline, 1);
-    }
-    if format
+    losses.add_if(LossKind::Underline, plain && format.underline == Some(true));
+    let colour = format
         .colour
-        .is_some_and(|colour| plain || colour[3] != 255)
-    {
-        add(LossKind::TextColour, 1);
-    }
-    if matches!(format.highlight, Some(Some(_))) {
-        add(LossKind::Highlight, 1);
-    }
-    if plain
-        && matches!(
-            format.vertical,
-            Some(VerticalAlign::Superscript | VerticalAlign::Subscript)
-        )
-    {
-        add(LossKind::SuperSubscript, 1);
-    }
-    if format
-        .letter_spacing_pt
-        .is_some_and(|spacing| spacing != 0.0)
-    {
-        add(LossKind::LetterSpacing, 1);
-    }
-    if matches!(format.ligatures, Some(Ligatures::None | Ligatures::All)) {
-        add(LossKind::Ligatures, 1);
-    }
+        .is_some_and(|colour| plain || colour[3] != 255);
+    losses.add_if(LossKind::TextColour, colour);
+    let highlight = matches!(format.highlight, Some(Some(_)));
+    losses.add_if(LossKind::Highlight, highlight);
+    let raised = matches!(
+        format.vertical,
+        Some(VerticalAlign::Superscript | VerticalAlign::Subscript)
+    );
+    losses.add_if(LossKind::SuperSubscript, plain && raised);
+    let spacing = format.letter_spacing_pt.is_some_and(|pt| pt != 0.0);
+    losses.add_if(LossKind::LetterSpacing, spacing);
+    let ligatures = matches!(format.ligatures, Some(Ligatures::None | Ligatures::All));
+    losses.add_if(LossKind::Ligatures, ligatures);
 }

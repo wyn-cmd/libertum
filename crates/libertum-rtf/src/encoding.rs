@@ -2,18 +2,16 @@
 //!
 //! An RTF stream is meant to be 7-bit. Characters arrive either as `\uN` (a signed 16-bit
 //! UTF-16 code unit) or as raw bytes under the document's ANSI code page. `\uN` is decoded
-//! directly; raw bytes and `\'hh` bytes go through a streaming [`encoding_rs`] decoder, so a
+//! directly. Raw bytes and `\'hh` bytes go through a streaming [`encoding_rs`] decoder, so a
 //! multi-byte code page (UTF-8, Shift_JIS, GBK, ...) is decoded correctly even when its bytes
 //! are split between text tokens and `\'hh` escapes.
 //!
-//! `\ucN` says how many fallback characters follow each `\uN`; the caller skips them with
+//! `\ucN` says how many fallback characters follow each `\uN`. The caller skips them with
 //! [`TextDecoder::skip_fallback`]. Surrogate pairs are combined here, and a lone high
 //! surrogate becomes U+FFFD at the end of a paragraph so no invalid scalar reaches the model.
 
 use encoding_rs::{
-    BIG5, Decoder, DecoderResult, EUC_KR, Encoding, GBK, MACINTOSH, SHIFT_JIS, UTF_8, WINDOWS_874,
-    WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255,
-    WINDOWS_1256, WINDOWS_1257, WINDOWS_1258,
+    BIG5, Decoder, DecoderResult, Encoding, GBK, MACINTOSH, SHIFT_JIS, UTF_8, WINDOWS_1252,
 };
 
 /// The replacement character used for malformed input and unpaired surrogates.
@@ -25,6 +23,13 @@ pub(crate) struct TextDecoder {
     decoder: Decoder,
     codepage: u16,
     pending_high: Option<u16>,
+}
+
+impl Default for TextDecoder {
+    /// A decoder for CP1252, RTF's default code page.
+    fn default() -> Self {
+        Self::new(1252).0
+    }
 }
 
 impl TextDecoder {
@@ -50,10 +55,11 @@ impl TextDecoder {
     /// Changes the code page, discarding any incomplete byte sequence. Returns the fallback
     /// code page when the requested one is unknown.
     pub(crate) fn set_codepage(&mut self, codepage: u16) -> Option<u16> {
-        let (encoding, fallback) = encoding_for(codepage);
-        self.encoding = encoding;
-        self.decoder = encoding.new_decoder_without_bom_handling();
-        self.codepage = codepage;
+        let (fresh, fallback) = Self::new(codepage);
+        *self = Self {
+            pending_high: self.pending_high,
+            ..fresh
+        };
         fallback
     }
 
@@ -89,7 +95,7 @@ impl TextDecoder {
             read += consumed;
             match result {
                 DecoderResult::InputEmpty => break,
-                DecoderResult::OutputFull => continue,
+                DecoderResult::OutputFull => {}
                 DecoderResult::Malformed(..) => {
                     out.push(REPLACEMENT);
                     if consumed == 0 {
@@ -112,35 +118,21 @@ impl TextDecoder {
     /// Flushes an incomplete sequence and any pending surrogate, then starts a fresh decoder.
     pub(crate) fn finish(&mut self) -> String {
         let mut out = self.flush_bytes();
-        if let Some(character) = self.take_pending() {
-            out.push(character);
-        }
+        out.extend(self.take_pending());
         out
     }
 
     /// Feeds one UTF-16 code unit from `\uN`, combining a surrogate pair when the next unit
     /// completes it. Returns the text to append (possibly just U+FFFD for an unpaired unit).
     pub(crate) fn push_unit(&mut self, unit: u16) -> String {
-        let mut out = String::new();
-        if let Some(high) = self.pending_high.take() {
-            if (0xDC00..=0xDFFF).contains(&unit) {
-                let scalar =
-                    0x1_0000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
-                out.push(char::from_u32(scalar).unwrap_or(REPLACEMENT));
-                return out;
-            }
-            out.push(REPLACEMENT);
-        }
+        let high = self.pending_high.take();
         if (0xD800..=0xDBFF).contains(&unit) {
             self.pending_high = Some(unit);
-        } else if (0xDC00..=0xDFFF).contains(&unit) {
-            out.push(REPLACEMENT);
-        } else if let Some(character) = char::from_u32(u32::from(unit)) {
-            out.push(character);
-        } else {
-            out.push(REPLACEMENT);
+            return high.map(|_| REPLACEMENT).into_iter().collect();
         }
-        out
+        char::decode_utf16(high.into_iter().chain([unit]))
+            .map(|character| character.unwrap_or(REPLACEMENT))
+            .collect()
     }
 
     /// The pending high surrogate as a replacement character, if any.
@@ -151,31 +143,18 @@ impl TextDecoder {
 
 /// The `encoding_rs` encoding for an RTF ANSI code page (Windows or DOS), and the code page
 /// that stood in when it is not known. CP1252 is the fallback because it is RTF's default.
-pub(crate) fn encoding_for(codepage: u16) -> (&'static Encoding, Option<u16>) {
+fn encoding_for(codepage: u16) -> (&'static Encoding, Option<u16>) {
     let encoding = match codepage {
         0 | 1252 => Some(WINDOWS_1252),
         65001 => Some(UTF_8),
         932 | 943 => Some(SHIFT_JIS),
         936 | 54936 => Some(GBK),
-        949 => Some(EUC_KR),
         950 => Some(BIG5),
-        874 => Some(WINDOWS_874),
         10000 => Some(MACINTOSH),
-        1250 => Some(WINDOWS_1250),
-        1251 => Some(WINDOWS_1251),
-        1253 => Some(WINDOWS_1253),
-        1254 => Some(WINDOWS_1254),
-        1255 => Some(WINDOWS_1255),
-        1256 => Some(WINDOWS_1256),
-        1257 => Some(WINDOWS_1257),
-        1258 => Some(WINDOWS_1258),
         _ => Encoding::for_label(format!("windows-{codepage}").as_bytes())
             .or_else(|| Encoding::for_label(format!("cp{codepage}").as_bytes())),
     };
-    match encoding {
-        Some(encoding) => (encoding, None),
-        None => (WINDOWS_1252, Some(1252)),
-    }
+    encoding.map_or((WINDOWS_1252, Some(1252)), |encoding| (encoding, None))
 }
 
 #[cfg(test)]

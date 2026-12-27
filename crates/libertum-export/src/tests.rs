@@ -595,7 +595,7 @@ fn the_epub_keeps_a_qr_code_as_its_picture() {
     assert_eq!(html.images.len(), 1);
 }
 
-/// A document with two H1 chapters; chapter one holds a summary, notes before its text and
+/// A document with two H1 chapters. Chapter one holds a summary, notes before its text and
 /// end notes after it, as the Insert > Chapter items boxes make them.
 fn document_with_chapter_items() -> Document {
     use libertum_model::BoxKind;

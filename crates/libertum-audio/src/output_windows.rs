@@ -49,7 +49,7 @@ struct WaveHeader {
     reserved: usize,
 }
 
-/// `MMTIME`, packed; only the sample count of its union is used.
+/// `MMTIME`, packed. Only the sample count of its union is used.
 #[repr(C, packed)]
 struct MmTime {
     kind: u32,
@@ -125,19 +125,15 @@ pub fn open(rate: u32, channels: u16) -> Result<Box<dyn Sink>, String> {
     // SAFETY: creates an unnamed auto-reset event; null is handled by falling back to polling.
     let event = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
     // Float first: no loss in the conversion. Some drivers refuse it, so fall back to 16-bit.
-    let (wave, float) = match open_wave(rate, channels, true, event) {
-        Ok(wave) => (wave, true),
-        Err(_) => match open_wave(rate, channels, false, event) {
-            Ok(wave) => (wave, false),
-            Err(err) => {
-                if !event.is_null() {
-                    // SAFETY: valid event handle we created above.
-                    unsafe { CloseHandle(event) };
-                }
-                return Err(err);
-            }
-        },
+    let opened = match open_wave(rate, channels, true, event) {
+        Ok(wave) => Ok((wave, true)),
+        Err(_) => open_wave(rate, channels, false, event).map(|wave| (wave, false)),
     };
+    if opened.is_err() && !event.is_null() {
+        // SAFETY: valid event handle we created above.
+        unsafe { CloseHandle(event) };
+    }
+    let (wave, float) = opened?;
     let capacity = (rate / BUFFERS_PER_SECOND).max(1) as usize * usize::from(channels);
     let slots = (0..BUFFERS)
         .map(|_| Slot {
@@ -205,6 +201,13 @@ fn open_wave(rate: u32, channels: u16, float: bool, event: Handle) -> Result<Han
     Ok(wave)
 }
 
+fn check(status: u32, problem: &str) -> Result<(), String> {
+    if status == MMSYSERR_NOERROR {
+        return Ok(());
+    }
+    Err(format!("{problem} (Windows error {status})"))
+}
+
 impl WaveOut {
     const HEADER_SIZE: u32 = std::mem::size_of::<WaveHeader>() as u32;
 
@@ -266,19 +269,11 @@ impl Sink for WaveOut {
             // SAFETY: a header whose buffer lives as long as the slot, which outlives the queue
             // (the drop resets and unprepares before anything is freed).
             let status = unsafe { waveOutPrepareHeader(wave, &mut slot.header, Self::HEADER_SIZE) };
-            if status != MMSYSERR_NOERROR {
-                return Err(format!(
-                    "the sound device refused a buffer (Windows error {status})"
-                ));
-            }
+            check(status, "the sound device refused a buffer")?;
             slot.prepared = true;
             // SAFETY: a prepared header on a live handle.
             let status = unsafe { waveOutWrite(wave, &mut slot.header, Self::HEADER_SIZE) };
-            if status != MMSYSERR_NOERROR {
-                return Err(format!(
-                    "the sound device stopped answering (Windows error {status})"
-                ));
-            }
+            check(status, "the sound device stopped answering")?;
             self.written += (chunk.len() / self.channels) as u64;
             self.next = (index + 1) % self.slots.len();
         }
@@ -326,14 +321,10 @@ impl Sink for WaveOut {
 
 impl Drop for WaveOut {
     fn drop(&mut self) {
-        // Reset first so nothing queued plays on, then give every buffer back before closing:
+        // Flushing resets, so nothing queued plays on, and gives every buffer back before closing:
         // the handle cannot be closed while a header is still prepared.
+        self.flush();
         // SAFETY: a live handle, closed once.
-        unsafe { waveOutReset(self.wave) };
-        for index in 0..self.slots.len() {
-            self.release(index);
-        }
-        // SAFETY: as above.
         unsafe { waveOutClose(self.wave) };
         if !self.event.is_null() {
             // SAFETY: valid event handle owned by this WaveOut, closed after waveOutClose.

@@ -1,6 +1,6 @@
 //! Decoding a clip held in memory.
 
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_MP3, Decoder, DecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
@@ -30,48 +30,28 @@ impl AsRef<[u8]> for Bytes {
     }
 }
 
-struct Source(Cursor<Bytes>);
-
-impl Read for Source {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
-    }
+/// Recognises the file's format. `extension` only helps the guess.
+fn probe(bytes: &Arc<Vec<u8>>, extension: &str) -> Result<Box<dyn FormatReader>, Error> {
+    let source = Cursor::new(Bytes(Arc::clone(bytes)));
+    let mut hint = Hint::new();
+    hint.with_extension(extension);
+    let probed = symphonia::default::get_probe().format(
+        &hint,
+        MediaSourceStream::new(Box::new(source), Default::default()),
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    )?;
+    Ok(probed.format)
 }
 
-impl Seek for Source {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(pos)
-    }
-}
-
-impl MediaSource for Source {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        Some(self.0.get_ref().0.len() as u64)
-    }
+fn to_duration(time: Time) -> Duration {
+    Duration::from_secs_f64(time.seconds as f64 + time.frac)
 }
 
 /// The length of the default track found by reading every packet header, without decoding any
 /// audio (a few milliseconds for a long file held in memory). `None` if nothing could be read.
 fn measure(bytes: &Arc<Vec<u8>>, extension: &str) -> Option<Duration> {
-    let stream = MediaSourceStream::new(
-        Box::new(Source(Cursor::new(Bytes(Arc::clone(bytes))))),
-        Default::default(),
-    );
-    let mut hint = Hint::new();
-    hint.with_extension(extension);
-    let mut format = symphonia::default::get_probe()
-        .format(
-            &hint,
-            stream,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .ok()?
-        .format;
+    let mut format = probe(bytes, extension).ok()?;
     let track = format.default_track()?;
     let id = track.id;
     let sample_rate = track.codec_params.sample_rate?;
@@ -86,11 +66,7 @@ fn measure(bytes: &Arc<Vec<u8>>, extension: &str) -> Option<Duration> {
             total += packet.dur;
         }
     }
-    if total == 0 {
-        return None;
-    }
-    let time = time_base.calc_time(total);
-    Some(Duration::from_secs_f64(time.seconds as f64 + time.frac))
+    (total > 0).then(|| to_duration(time_base.calc_time(total)))
 }
 
 /// An open clip, read a chunk of interleaved samples at a time.
@@ -109,22 +85,7 @@ pub struct Clip {
 impl Clip {
     /// Opens the file. `extension` (`mp3`, `ogg`...) only helps the format guess.
     pub fn open(bytes: Arc<Vec<u8>>, extension: &str) -> Result<Self, DecodeError> {
-        let bytes_again = Arc::clone(&bytes);
-        let stream = MediaSourceStream::new(
-            Box::new(Source(Cursor::new(Bytes(bytes)))),
-            Default::default(),
-        );
-        let mut hint = Hint::new();
-        hint.with_extension(extension);
-        let probed = symphonia::default::get_probe()
-            .format(
-                &hint,
-                stream,
-                &FormatOptions::default(),
-                &MetadataOptions::default(),
-            )
-            .map_err(|_| DecodeError::Unsupported)?;
-        let format = probed.format;
+        let format = probe(&bytes, extension).map_err(|_| DecodeError::Unsupported)?;
         let track = format.default_track().ok_or(DecodeError::Unsupported)?;
         let params = track.codec_params.clone();
         let id = track.id;
@@ -140,7 +101,7 @@ impl Clip {
         // length to read, and the reader's estimate from the bitrate is wrong for variable
         // bitrate. A file whose format gives no length at all is measured the same way.
         let counted = if params.n_frames.is_none() || params.codec == CODEC_TYPE_MP3 {
-            measure(&bytes_again, extension)
+            measure(&bytes, extension)
         } else {
             None
         };
@@ -162,13 +123,10 @@ impl Clip {
     }
 
     /// The next stretch of interleaved samples, or `None` at the end. A packet that cannot
-    /// be decoded is skipped; a damaged file ends the clip rather than stopping the app.
+    /// be decoded is skipped. A damaged file ends the clip rather than stopping the app.
     pub fn next_chunk(&mut self) -> Option<Vec<f32>> {
         loop {
-            let packet = match self.format.next_packet() {
-                Ok(packet) => packet,
-                Err(_) => return None,
-            };
+            let packet = self.format.next_packet().ok()?;
             if packet.track_id() != self.track {
                 continue;
             }
@@ -200,31 +158,21 @@ impl Clip {
 
     /// Moves to `to`. Returns where it actually landed.
     pub fn seek(&mut self, to: Duration) -> Duration {
-        let target = match self.duration {
-            Some(total) => to.min(total),
-            None => to,
-        };
-        match self.format.seek(
+        let target = self.duration.map_or(to, |total| to.min(total));
+        let Ok(done) = self.format.seek(
             SeekMode::Accurate,
             SeekTo::Time {
                 time: Time::from(target.as_secs_f64()),
                 track_id: Some(self.track),
             },
-        ) {
-            Ok(done) => {
-                self.decoder.reset();
-                // `actual_ts` is in the track's time base (the sample rate when it has none).
-                match self.time_base {
-                    Some(base) => {
-                        let time = base.calc_time(done.actual_ts);
-                        Duration::from_secs_f64(time.seconds as f64 + time.frac)
-                    }
-                    None => {
-                        Duration::from_secs_f64(done.actual_ts as f64 / f64::from(self.sample_rate))
-                    }
-                }
-            }
-            Err(_) => Duration::ZERO,
+        ) else {
+            return Duration::ZERO;
+        };
+        self.decoder.reset();
+        // `actual_ts` is in the track's time base (the sample rate when it has none).
+        match self.time_base {
+            Some(base) => to_duration(base.calc_time(done.actual_ts)),
+            None => Duration::from_secs_f64(done.actual_ts as f64 / f64::from(self.sample_rate)),
         }
     }
 }
@@ -261,6 +209,15 @@ mod tests {
         let clip = Clip::open(bare_mp3(200), "mp3").expect("opens");
         let total = clip.duration.expect("a total").as_secs_f64();
         assert!((total - seconds(200)).abs() < 0.001, "{total}");
+    }
+
+    #[test]
+    fn an_mp3_read_to_its_end_can_start_again() {
+        let mut clip = Clip::open(bare_mp3(100), "mp3").expect("opens");
+        let chunks = std::iter::from_fn(|| clip.next_chunk().map(|_| ())).count();
+        assert!(clip.seek(Duration::ZERO).as_secs_f64() < 0.05);
+        let again = std::iter::from_fn(|| clip.next_chunk().map(|_| ())).count();
+        assert!(again + 2 >= chunks, "{again} of {chunks} chunks");
     }
 
     #[test]

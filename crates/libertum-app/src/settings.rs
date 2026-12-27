@@ -243,7 +243,7 @@ pub struct Settings {
     pub auto_fps: Option<u32>,
     /// Whether the pages around the view may be rastered below full resolution.
     pub page_quality: PageQuality,
-    /// How pages look on screen (view only; see [`PageTheme`]).
+    /// How pages look on screen (view only, see [`PageTheme`]).
     pub page_theme: PageTheme,
     pub autosave_secs: u32,
     pub recent_files: Vec<PathBuf>,
@@ -254,45 +254,45 @@ pub struct Settings {
     /// Which heading levels start a chapter in AO3 and EPUB exports.
     pub chapter_headings: libertum_export::ChapterLevels,
     /// The local AO3 tag vocabulary: what suggested tags are ranked against. Nothing
-    /// leaves this file; see `libertum_export::tags`.
+    /// leaves this file. See `libertum_export::tags`.
     pub tags: Vec<libertum_export::Tag>,
     /// Also suggest characters, pairings and keywords found in the chapter's own text, with no
-    /// vocabulary needed (`libertum_export::auto_suggestions`). On by default; local only.
+    /// vocabulary needed (`libertum_export::auto_suggestions`). On by default. Local only.
     pub auto_suggest_tags: bool,
     /// Whether the writer agreed to look up characters on wiki websites (the Characters tab's
     /// Import). `None`: not asked yet. Nothing is fetched unless this is `Some(true)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wiki_consent: Option<bool>,
     /// Whether character lookups try AO3 before the wikis. Only offered in Settings once the
-    /// writer has agreed to online lookups; on by default.
+    /// writer has agreed to online lookups. On by default.
     pub ao3_first: bool,
     /// Wiki sites the writer added (the built-in ones are not stored).
     pub wiki_sites: Vec<libertum_wiki::Site>,
     /// Ids of sites, built-in or added, the writer switched off.
     pub wiki_sites_off: Vec<String>,
     /// Also suggest from the bundled starter list of common AO3 additional tags
-    /// (`libertum_export::starter_tags`). On by default; local only.
+    /// (`libertum_export::starter_tags`). On by default. Local only.
     pub use_starter_tags: bool,
-    /// Ask GitHub once a day whether a newer release exists. On by default; the check only
+    /// Ask GitHub once a day whether a newer release exists. On by default. The check only
     /// reads the public releases API and never installs anything.
     pub check_for_updates: bool,
-    /// Underline misspellings while typing. On by default; nothing leaves the machine.
+    /// Underline misspellings while typing. On by default. Nothing leaves the machine.
     pub spellcheck: bool,
     /// Give the first word of a sentence or paragraph a capital while typing. On by default.
     pub auto_capitals: bool,
     /// The dictionary used for the open document's spelling checks.
     pub spellcheck_language: SpellLanguage,
     /// The language of RTF and Markdown files, by path. Those formats cannot hold a language
-    /// of their own, so the app remembers it here; the other formats carry it inside the
+    /// of their own, so the app remembers it here. The other formats carry it inside the
     /// file. Newest first, at most [`MAX_DOCUMENT_LANGUAGES`].
     pub document_languages: Vec<DocumentLanguage>,
     /// When the last update check was attempted (Unix seconds), so launches do not check
     /// more than once a day.
     pub last_update_check: Option<u64>,
     /// A release version the writer muted, with the time the mute ends (`None` = forever
-    /// for that version; a newer version still prompts).
+    /// for that version, a newer version still prompts).
     pub update_mute: Option<UpdateMute>,
-    /// Developer features. Off by default; everything under it (MCP, macros) stays hidden and
+    /// Developer features. Off by default. Everything under it (MCP, macros) stays hidden and
     /// inert until this is on. See `docs/mcp-plan.md`.
     pub dev_mode: bool,
     /// MCP connectors (Libertum as an MCP server and client). Can only be on while
@@ -303,10 +303,10 @@ pub struct Settings {
     /// client asks the writer before its first edit.
     pub mcp_allow_edits: bool,
     /// Clients the writer chose "Always allow" for, by the name they announce. The name is the
-    /// client's own claim; the bearer token is what keeps strangers out.
+    /// client's own claim. The bearer token is what keeps strangers out.
     pub mcp_trusted_clients: Vec<String>,
     /// The secret MCP clients send, kept between launches so a tool connected once keeps
-    /// working. Made on first use; `None` (or an invalid value) means make a new one. Stored in
+    /// working. Made on first use. `None` (or an invalid value) means make a new one. Stored in
     /// the settings file, which is readable only by the user on Linux and macOS.
     pub mcp_token: Option<String>,
     /// Programs the writer saved to run as MCP servers from the tool runner.
@@ -458,7 +458,7 @@ impl Settings {
         self.mcp_trusted_clients.clear();
     }
 
-    /// Save a server. The name and command line are trimmed; `None` when either is empty, too
+    /// Save a server. The name and command line are trimmed. `None` when either is empty, too
     /// long, or the list is full. Returns the new entry's index. It starts unapproved.
     pub fn add_mcp_server(&mut self, name: &str, command_line: &str) -> Option<usize> {
         let (name, command_line) = (name.trim(), command_line.trim());
@@ -480,7 +480,7 @@ impl Settings {
     }
 
     /// Keep `token` for a saved server. Only a web address takes one, and it must be one word
-    /// of printable characters; an empty token clears it. Returns whether it was kept.
+    /// of printable characters. An empty token clears it. Returns whether it was kept.
     pub fn set_mcp_server_token(&mut self, index: usize, token: &str) -> bool {
         let token = token.trim();
         let Some(server) = self.mcp_servers.get_mut(index) else {
@@ -680,7 +680,7 @@ impl Settings {
         Ok(())
     }
 
-    /// Load from the platform config directory. A missing file is normal on first run; any
+    /// Load from the platform config directory. A missing file is normal on first run. Any
     /// other failure is logged. Either way the app starts with usable defaults.
     pub fn load_or_default() -> (Self, Option<PathBuf>) {
         let path = match Self::default_path() {

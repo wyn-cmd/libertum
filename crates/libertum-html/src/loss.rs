@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use libertum_model::{Block, Document, HfKind, Paragraph, ResolvedChar, StyleId};
+use libertum_model::{Block, Document, HfKind, PageSetup, Paragraph, ResolvedChar, StyleId};
 
 use crate::HtmlFlavour;
 use crate::style::Baseline;
@@ -87,80 +87,64 @@ pub struct Loss {
     pub count: usize,
 }
 
+/// The losses counted so far.
+#[derive(Default)]
+struct Losses(BTreeMap<LossKind, usize>);
+
+impl Losses {
+    fn add(&mut self, kind: LossKind, n: usize) {
+        if n > 0 {
+            *self.0.entry(kind).or_default() += n;
+        }
+    }
+
+    /// Counts one `kind` when `lost`.
+    fn add_if(&mut self, kind: LossKind, lost: bool) {
+        self.add(kind, usize::from(lost));
+    }
+}
+
 /// What saving `document` as HTML in `flavour` would drop, most important first.
 pub fn loss_report(document: &Document, flavour: HtmlFlavour) -> Vec<Loss> {
     let plain = flavour == HtmlFlavour::Plain;
-    let mut counts: BTreeMap<LossKind, usize> = BTreeMap::new();
-    let mut add = |kind: LossKind, n: usize| {
-        if n > 0 {
-            *counts.entry(kind).or_default() += n;
-        }
-    };
+    let mut losses = Losses::default();
     for section in &document.sections {
         for kind in [HfKind::Header, HfKind::Footer] {
-            add(
-                LossKind::HeadersFooters,
-                section.header_footer(kind).non_empty().count(),
-            );
+            let texts = section.header_footer(kind).non_empty().count();
+            losses.add(LossKind::HeadersFooters, texts);
         }
-        add(LossKind::Columns, usize::from(section.columns > 1));
-        add(
-            LossKind::Watermark,
-            usize::from(section.watermark.is_some()),
-        );
+        losses.add_if(LossKind::Columns, section.columns > 1);
+        losses.add_if(LossKind::Watermark, section.watermark.is_some());
     }
-    add(
-        LossKind::PageNumbers,
-        usize::from(document.page_numbering().show),
-    );
-    let first = document.sections.first();
-    if plain {
-        add(
-            LossKind::PageColour,
-            usize::from(first.is_some_and(|s| s.page_colour.is_some())),
-        );
-        add(
-            LossKind::PageSetup,
-            usize::from(first.is_some_and(|s| s.page != libertum_model::PageSetup::default())),
-        );
+    losses.add_if(LossKind::PageNumbers, document.page_numbering().show);
+    if plain && let Some(first) = document.sections.first() {
+        losses.add_if(LossKind::PageColour, first.page_colour.is_some());
+        losses.add_if(LossKind::PageSetup, first.page != PageSetup::default());
     }
     let d = &document.styles.defaults;
     let baseline = Baseline::new(&d.family, d.size_pt, d.colour);
-    let check = |p: &Paragraph, add: &mut dyn FnMut(LossKind, usize)| {
-        add(LossKind::SectionBreak, usize::from(p.props.section_start));
-        add(
-            LossKind::TabStops,
-            usize::from(p.props.format.tab_stops.is_some_and(|t| !t.is_empty())),
-        );
-        add(
-            LossKind::TableOfContents,
-            usize::from(p.props.toc_target.is_some()),
-        );
-        add(
-            LossKind::Fields,
-            p.cross_refs().len() + p.date_fields().len(),
-        );
-        add(
-            LossKind::DeepHeadings,
-            usize::from(p.props.outline_level.is_some_and(|l| l > 6)),
-        );
-        let name = document
-            .styles
-            .get(p.props.style)
-            .map(|s| s.name.as_str())
-            .unwrap_or("");
-        if baseline.style_named(name).is_none() {
-            add(LossKind::ParagraphStyleName, 1);
-        }
+    let check = |p: &Paragraph, losses: &mut Losses| {
+        let props = &p.props;
+        losses.add_if(LossKind::SectionBreak, props.section_start);
+        let tab_stops = props.format.tab_stops.is_some_and(|t| !t.is_empty());
+        losses.add_if(LossKind::TabStops, tab_stops);
+        losses.add_if(LossKind::TableOfContents, props.toc_target.is_some());
+        let fields = p.cross_refs().len() + p.date_fields().len();
+        losses.add(LossKind::Fields, fields);
+        let deep = props.outline_level.is_some_and(|level| level > 6);
+        losses.add_if(LossKind::DeepHeadings, deep);
+        let style = document.styles.get(props.style);
+        let unnamed = baseline
+            .style_named(style.map_or("", |s| &s.name))
+            .is_none();
+        losses.add_if(LossKind::ParagraphStyleName, unnamed);
         if plain {
-            add(LossKind::PageBreak, usize::from(p.props.page_break_before));
+            losses.add_if(LossKind::PageBreak, props.page_break_before);
             // Alignment is kept (as the `align` attribute); the rest of the format is not.
-            let mut rest = p.props.format;
+            let mut rest = props.format;
             rest.align = None;
-            if !rest.is_empty() {
-                add(LossKind::ParagraphFormatting, 1);
-            }
-            let style = document.styles.resolve_char(p.props.style);
+            losses.add_if(LossKind::ParagraphFormatting, !rest.is_empty());
+            let style = document.styles.resolve_char(props.style);
             let base = baseline.sheet.resolve_char(StyleId::BODY);
             let looks = |c: &ResolvedChar| {
                 c.family != base.family
@@ -173,20 +157,18 @@ pub fn loss_report(document: &Document, flavour: HtmlFlavour) -> Vec<Loss> {
             let runs = p
                 .runs()
                 .iter()
-                .filter(|r| p.props.outline_level.is_none() && looks(&style.apply(&r.format)))
+                .filter(|r| props.outline_level.is_none() && looks(&style.apply(&r.format)))
                 .count();
-            add(LossKind::CharacterFormatting, runs);
+            losses.add(LossKind::CharacterFormatting, runs);
         }
     };
     for block in document.body().iter() {
         match block {
-            Block::Paragraph(p) => check(p, &mut add),
+            Block::Paragraph(p) => check(p, &mut losses),
             Block::Table(table) => {
-                add(LossKind::TableStyle, usize::from(table.style.is_some()));
-                add(
-                    LossKind::TableRowHeights,
-                    table.rows.iter().filter(|r| r.min_height_pt > 0.0).count(),
-                );
+                losses.add_if(LossKind::TableStyle, table.style.is_some());
+                let tall = table.rows.iter().filter(|r| r.min_height_pt > 0.0);
+                losses.add(LossKind::TableRowHeights, tall.count());
                 if plain {
                     let fills = table.rows.iter().enumerate().any(|(r, row)| {
                         row.cells
@@ -197,19 +179,17 @@ pub fn loss_report(document: &Document, flavour: HtmlFlavour) -> Vec<Loss> {
                         .widths_pt
                         .windows(2)
                         .any(|w| (w[0] - w[1]).abs() > 0.5);
-                    add(LossKind::TableFormatting, usize::from(fills || widths));
+                    losses.add_if(LossKind::TableFormatting, fills || widths);
                 }
-                for row in &table.rows {
-                    for cell in &row.cells {
-                        for p in &cell.paragraphs {
-                            check(p, &mut add);
-                        }
-                    }
+                let cells = table.rows.iter().flat_map(|row| &row.cells);
+                for p in cells.flat_map(|cell| &cell.paragraphs) {
+                    check(p, &mut losses);
                 }
             }
         }
     }
-    counts
+    losses
+        .0
         .into_iter()
         .map(|(kind, count)| Loss { kind, count })
         .collect()

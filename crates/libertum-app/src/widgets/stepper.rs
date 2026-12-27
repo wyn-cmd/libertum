@@ -1,6 +1,6 @@
 //! Numeric stepper: a text field with a unit label and small up/down arrows.
 //!
-//! The widget is stateless. The caller owns the value and the text being typed; clamping and
+//! The widget is stateless. The caller owns the value and the text being typed. Clamping and
 //! stepping live in [`StepSpec`] so they can be tested without a UI.
 
 use iced::widget::{button, column, container, row, text, text_input};

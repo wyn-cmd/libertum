@@ -28,7 +28,7 @@ pub const LITE_MAX_SIDE: u32 = 160;
 /// Pictures whose longer side is at most this many points are drawn as they are in the
 /// lightweight view: small pictures are cheap, and a QR code has to stay scannable.
 pub const LITE_SMALL_PT: f32 = 120.0;
-/// Reduced pictures held at once; the cache is cleared when it is full.
+/// Reduced pictures held at once. The cache is cleared when it is full.
 const MAX_LITE_ENTRIES: usize = 256;
 /// Brightness levels per colour channel after dithering.
 const LITE_LEVELS: f32 = 4.0;
@@ -122,7 +122,7 @@ fn to_pixmap(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Pixmap> {
 /// Decode and device-size caches for the CPU renderer.
 #[derive(Default)]
 pub struct ImageCache {
-    /// By `Media::hash`; `None` records a failed decode so it is not retried every frame.
+    /// By `Media::hash`. `None` records a failed decode so it is not retried every frame.
     decoded: HashMap<u64, Option<Arc<Decoded>>>,
     decoded_bytes: usize,
     scaled: HashMap<(u64, u32, u32), Arc<Pixmap>>,

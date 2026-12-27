@@ -3,7 +3,7 @@
 //! The check is deliberately small: it asks the public GitHub releases API with the system
 //! `curl` (present on Windows 10+, macOS and normal Linux desktops) and reads `tag_name` and
 //! `html_url` and the attached files from the JSON. What "Update" does with them is in
-//! `install.rs` (download, check and install where that is possible; otherwise the release
+//! `install.rs` (download, check and install where that is possible, otherwise the release
 //! page opens in the browser). Nothing about the user or the document is sent.
 
 use std::process::Command;
@@ -152,7 +152,7 @@ fn parse_assets(release: &Value) -> Vec<Asset> {
         .collect()
 }
 
-/// Whether `candidate` is newer than `current`. Versions are dotted numbers; a missing part
+/// Whether `candidate` is newer than `current`. Versions are dotted numbers. A missing part
 /// counts as zero, and a suffix after `-` or `+` is ignored (pre-releases are filtered out
 /// before this is called).
 pub fn is_newer(current: &str, candidate: &str) -> bool {

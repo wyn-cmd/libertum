@@ -2,7 +2,7 @@
 //!
 //! Headers and footers are per section and come in three variants, as in Word and ODT: one
 //! for every page, one for the section's first page and one for even pages. A section may
-//! switch the first-page and even-page variants on independently; when one is switched on but
+//! switch the first-page and even-page variants on independently. When one is switched on but
 //! has no text of its own, the default variant stands in, so switching it on never blanks a
 //! page.
 //!
@@ -50,12 +50,12 @@ pub struct HeaderFooter {
     /// Alignment across the text area (left, centre, right, justify).
     pub align: Align,
     /// Font, size, weight and colour of the whole text, over the document's defaults. Empty
-    /// for a header that takes the defaults. Set by importers (`.doc`); not written to DOCX
+    /// for a header that takes the defaults. Set by importers (`.doc`). Not written to DOCX
     /// or ODT yet.
-    #[serde(skip_serializing_if = "char_is_default")]
+    #[serde(skip_serializing_if = "CharFormat::is_empty")]
     pub char: CharFormat,
     /// Where the text starts, points from the left margin (negative is outside it). Set by
-    /// the `.doc` importer for a header drawn as a text box; zero for every other header.
+    /// the `.doc` importer for a header drawn as a text box. Zero for every other header.
     #[serde(skip_serializing_if = "is_zero")]
     pub indent_left_pt: f32,
 }
@@ -64,18 +64,12 @@ fn is_zero(v: &f32) -> bool {
     *v == 0.0
 }
 
-fn char_is_default(format: &CharFormat) -> bool {
-    *format == CharFormat::default()
-}
-
 impl HeaderFooter {
     /// A left-aligned header or footer with `text`.
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            align: Align::Start,
-            char: CharFormat::default(),
-            indent_left_pt: 0.0,
+            ..Self::default()
         }
     }
 
@@ -102,7 +96,7 @@ impl HeaderFooter {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct HeadersFooters {
-    /// Every page; `None` means the section has no header (or footer) at all.
+    /// Every page. `None` means the section has no header (or footer) at all.
     pub default: Option<HeaderFooter>,
     /// The section's first page, shown when [`different_first`](Self::different_first).
     pub first: Option<HeaderFooter>,
@@ -148,26 +142,21 @@ impl HeadersFooters {
     ///
     /// `page_index` is zero-based over the whole document, so page index 1 is printed page 2
     /// and gets the even-page variant. A variant that is switched on but has no text falls
-    /// back to the default one; a section with no default has no header or footer at all.
+    /// back to the default one. A section with no default has no header or footer at all.
     pub fn for_page(
         &self,
         page_index: usize,
         first_in_section: bool,
     ) -> Option<(HfVariant, &HeaderFooter)> {
-        let default = self.default.as_ref()?;
-        if self.different_first
-            && first_in_section
-            && let Some(first) = self.first.as_ref()
-        {
-            return Some((HfVariant::First, first));
-        }
-        if self.different_even_odd
-            && page_index % 2 == 1
-            && let Some(even) = self.even.as_ref()
-        {
-            return Some((HfVariant::Even, even));
-        }
-        Some((HfVariant::Default, default))
+        self.default.as_ref()?;
+        let variant = if self.different_first && first_in_section && self.first.is_some() {
+            HfVariant::First
+        } else if self.different_even_odd && page_index % 2 == 1 && self.even.is_some() {
+            HfVariant::Even
+        } else {
+            HfVariant::Default
+        };
+        self.get(variant).map(|hf| (variant, hf))
     }
 
     /// Every variant that carries text, for layout measurement and content hashing.

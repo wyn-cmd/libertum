@@ -24,7 +24,7 @@ use crate::ruby::Ruby;
 pub struct BlockId(pub u64);
 
 /// Directly formatted text: a byte range of the paragraph and the formatting set on it
-/// (partial; the rest comes from the paragraph style). Ranges lie on character boundaries.
+/// (partial, the rest comes from the paragraph style). Ranges lie on character boundaries.
 ///
 /// A paragraph keeps its runs *normalised*: sorted, non-overlapping, non-empty, with a
 /// non-empty format, and adjacent runs with equal formats merged. So two paragraphs that look
@@ -60,7 +60,7 @@ impl Align {
     }
 }
 
-/// Paragraph-level properties (direct formatting; the style sheet arrives with Phase 2).
+/// Paragraph-level properties (direct formatting, the style sheet arrives with Phase 2).
 ///
 /// The page-flow properties are modelled the way both formats store them, so import and
 /// export map one to one:
@@ -72,7 +72,7 @@ impl Align {
 /// - `outline_level`: heading level, 1 = chapter (DOCX `w:outlineLvl`, ODT `text:h`).
 /// - `toc_target`: this paragraph is a generated table-of-contents entry for that heading
 ///   (DOCX TOC field result, ODT `text:table-of-content` body). It is read-only to the user.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ParaProps {
     /// Paragraph style (DOCX `w:pStyle`, ODT `text:style-name`).
@@ -86,20 +86,6 @@ pub struct ParaProps {
     pub toc_target: Option<BlockId>,
     /// Bulleted or numbered list item (DOCX `w:numPr`, ODT `text:list-item`).
     pub list: Option<ListItem>,
-}
-
-impl Default for ParaProps {
-    fn default() -> Self {
-        Self {
-            style: StyleId::BODY,
-            format: ParaFormat::default(),
-            page_break_before: false,
-            section_start: false,
-            outline_level: None,
-            toc_target: None,
-            list: None,
-        }
-    }
 }
 
 impl ParaProps {
@@ -230,16 +216,11 @@ impl Paragraph {
     }
 
     /// Replaces the images and returns the old list. Offsets are clamped to the text and
-    /// snapped to character boundaries; sizes are clamped. The sort is stable, so images at
+    /// snapped to character boundaries. Sizes are clamped. The sort is stable, so images at
     /// one offset keep their order.
-    pub fn set_images(&mut self, mut images: Vec<InlineImage>) -> Vec<InlineImage> {
-        for image in &mut images {
-            image.offset = floor_char_boundary(&self.text, image.offset);
-            image.clamp_size();
-        }
-        images.sort_by_key(|image| image.offset);
+    pub fn set_images(&mut self, images: Vec<InlineImage>) -> Vec<InlineImage> {
         self.version += 1;
-        std::mem::replace(&mut self.images, images)
+        self.restore_images(images)
     }
 
     /// Shifts this paragraph's id and the references that point at ids by `shift`, and its
@@ -270,10 +251,8 @@ impl Paragraph {
         &self.cross_refs
     }
 
-    /// Replaces the cross-references and returns the old list. Ranges are clamped to the
-    /// text and snapped to character boundaries; empty and overlapping ones are dropped.
     /// Replaces the cross-references and returns the old list. Ranges are clamped to the text and
-    /// snapped to character boundaries; empty and overlapping ones are dropped.
+    /// snapped to character boundaries. Empty and overlapping ones are dropped.
     pub fn set_cross_refs(&mut self, cross_refs: Vec<CrossRef>) -> Vec<CrossRef> {
         let cross_refs = normalise_ranged(&self.text, cross_refs);
         self.version += 1;
@@ -282,7 +261,7 @@ impl Paragraph {
 
     /// The cross-reference whose text covers byte `offset`, if any.
     pub fn cross_ref_at(&self, offset: usize) -> Option<&CrossRef> {
-        find_at(&self.cross_refs, offset)
+        self.cross_refs.iter().find(|r| r.range.contains(&offset))
     }
 
     /// Date and time fields in this paragraph, sorted by start.
@@ -291,7 +270,7 @@ impl Paragraph {
     }
 
     /// Replaces the date fields and returns the old list. Ranges are clamped to the text and
-    /// snapped to character boundaries; empty and overlapping ones are dropped.
+    /// snapped to character boundaries. Empty and overlapping ones are dropped.
     pub fn set_date_fields(&mut self, date_fields: Vec<DateTimeField>) -> Vec<DateTimeField> {
         let date_fields = normalise_ranged(&self.text, date_fields);
         self.version += 1;
@@ -300,7 +279,7 @@ impl Paragraph {
 
     /// The date field whose text covers byte `offset`, if any.
     pub fn date_field_at(&self, offset: usize) -> Option<&DateTimeField> {
-        find_at(&self.date_fields, offset)
+        self.date_fields.iter().find(|f| f.range.contains(&offset))
     }
 
     /// Ruby in this paragraph, sorted by start.
@@ -309,7 +288,7 @@ impl Paragraph {
     }
 
     /// Replaces the ruby and returns the old list. Ranges are clamped to the text and snapped
-    /// to character boundaries; empty ranges, readings with no text and overlaps are dropped.
+    /// to character boundaries. Empty ranges, readings with no text and overlaps are dropped.
     pub fn set_ruby(&mut self, ruby: Vec<Ruby>) -> Vec<Ruby> {
         let ruby = normalise_ranged(&self.text, ruby);
         self.version += 1;
@@ -318,7 +297,7 @@ impl Paragraph {
 
     /// The ruby whose base text covers byte `offset`, if any.
     pub fn ruby_at(&self, offset: usize) -> Option<&Ruby> {
-        find_at(&self.ruby, offset)
+        self.ruby.iter().find(|r| r.range.contains(&offset))
     }
 
     /// Hyperlinks in this paragraph, sorted by start.
@@ -327,7 +306,7 @@ impl Paragraph {
     }
 
     /// Replaces the links and returns the old list. Ranges are clamped to the text and snapped
-    /// to character boundaries; empty ranges, links with no address and overlaps are dropped.
+    /// to character boundaries. Empty ranges, links with no address and overlaps are dropped.
     pub fn set_links(&mut self, links: Vec<Link>) -> Vec<Link> {
         let links = merge_adjacent_links(normalise_ranged(&self.text, links));
         self.version += 1;
@@ -336,7 +315,7 @@ impl Paragraph {
 
     /// The link whose text covers byte `offset`, if any.
     pub fn link_at(&self, offset: usize) -> Option<&Link> {
-        find_at(&self.links, offset)
+        self.links.iter().find(|l| l.range.contains(&offset))
     }
 
     /// The first bookmark with `name` (Word names are case-insensitive).
@@ -356,11 +335,7 @@ impl Paragraph {
 
     /// Replaces the first footnote and returns its old text.
     pub fn set_note(&mut self, note: Option<String>) -> Option<String> {
-        let old = self
-            .notes
-            .iter()
-            .find(|note| note.kind == NoteKind::Footnote)
-            .map(|note| note.text.clone());
+        let old = self.note().map(str::to_owned);
         self.notes.retain(|note| note.kind != NoteKind::Footnote);
         if let Some(text) = note {
             self.notes.push(Note::plain(NoteKind::Footnote, 0, text));
@@ -439,26 +414,12 @@ impl Paragraph {
                 run.range.end += n;
             }
         }
-        for note in &mut self.notes {
-            if note.offset >= at {
-                note.offset += n;
-            }
-        }
+        // Text typed at an image's offset goes before the image, so the image stays put
+        // relative to what follows it. Notes and bookmarks do the same.
+        self.move_points(|offset| if offset >= at { offset + n } else { offset });
         self.notes.sort_by_key(|note| note.offset);
-        for bookmark in &mut self.bookmarks {
-            if bookmark.offset >= at {
-                bookmark.offset += n;
-            }
-        }
         self.bookmarks
             .sort_by(|a, b| a.offset.cmp(&b.offset).then_with(|| a.name.cmp(&b.name)));
-        // Text typed at an image's offset goes before the image, so the image stays put
-        // relative to what follows it.
-        for image in &mut self.images {
-            if image.offset >= at {
-                image.offset += n;
-            }
-        }
         // A ranged annotation grows only when text lands strictly inside it; text typed at
         // either edge stays outside.
         grow_or_move(&mut self.cross_refs, at, n);
@@ -468,21 +429,49 @@ impl Paragraph {
         self.version += 1;
     }
 
-    /// Inserts `text` at `at` with exactly the formatting `runs` (ranges relative to `text`;
+    /// Inserts `text` at `at` with exactly the formatting `runs` (ranges relative to `text`,
     /// gaps are unformatted). Undoing a deletion uses this to bring the formatting back.
     pub fn insert_text_formatted(&mut self, at: usize, text: &str, runs: &[Run]) {
         let at = floor_char_boundary(&self.text, at);
         self.insert_text(at, text);
-        let range = at..at + text.len();
+        let end = at + text.len();
         let mut kept = Vec::with_capacity(self.runs.len() + runs.len());
-        for run in std::mem::take(&mut self.runs) {
-            kept.extend(cut_out(run, &range));
+        for Run { range, format } in std::mem::take(&mut self.runs) {
+            // The parts on either side of the new text; `normalise_runs` drops an empty one.
+            kept.push(Run {
+                range: range.start..range.end.min(at),
+                format: format.clone(),
+            });
+            kept.push(Run {
+                range: range.start.max(end)..range.end,
+                format,
+            });
         }
-        kept.extend(runs.iter().map(|r| Run {
-            range: r.range.start + at..r.range.end + at,
-            format: r.format.clone(),
-        }));
+        kept.extend(shifted_runs(runs, at));
         self.runs = normalise_runs(self.text.len(), kept);
+    }
+
+    /// Moves every note, bookmark and image: `to` gives the new byte offset of an old one.
+    fn move_points(&mut self, to: impl Fn(usize) -> usize) {
+        for note in &mut self.notes {
+            note.offset = to(note.offset);
+        }
+        for bookmark in &mut self.bookmarks {
+            bookmark.offset = to(bookmark.offset);
+        }
+        for image in &mut self.images {
+            image.offset = to(image.offset);
+        }
+    }
+
+    /// Moves both ends of every run, field, reference, reading and link, as
+    /// [`move_points`](Self::move_points) does for the rest.
+    fn move_ranges(&mut self, to: impl Fn(usize) -> usize) {
+        map_ranges(&mut self.runs, &to);
+        map_ranges(&mut self.cross_refs, &to);
+        map_ranges(&mut self.date_fields, &to);
+        map_ranges(&mut self.ruby, &to);
+        map_ranges(&mut self.links, &to);
     }
 
     /// Replaces the runs (normalised) and returns the old ones. Bumps the version.
@@ -493,139 +482,54 @@ impl Paragraph {
     }
 
     /// The runs this paragraph would have with `patch` laid over `range` (the properties
-    /// `patch` sets win; the rest of each run is kept). Used to build a `SetRuns` operation.
+    /// `patch` sets win, the rest of each run is kept). Used to build a `SetRuns` operation.
     pub fn runs_with(&self, range: Range<usize>, patch: &CharFormat) -> Vec<Run> {
-        let len = self.text.len();
-        let start = floor_char_boundary(&self.text, range.start.min(len));
-        let end = ceil_char_boundary(&self.text, range.end.min(len).max(start));
-        let mut cuts = vec![0, start, end, len];
-        for r in &self.runs {
-            cuts.push(r.range.start);
-            cuts.push(r.range.end);
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut out = Vec::new();
-        for w in cuts.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if a >= b {
-                continue;
-            }
-            let own = self.format_of(a);
-            let format = if a >= start && b <= end {
-                own.overlay(patch)
-            } else {
-                own
-            };
-            out.push(Run {
-                range: a..b,
-                format,
-            });
-        }
-        normalise_runs(len, out)
+        self.runs_changed(range, |format| *format = format.overlay(patch))
     }
 
-    /// Cuts `range` (clamped, snapped to character boundaries) at the run boundaries inside it.
-    fn pieces(&self, range: Range<usize>) -> Vec<Range<usize>> {
+    /// The runs this paragraph would have with every property `strip` sets removed from the
+    /// direct formatting over `range`, so the text there inherits it from its style instead.
+    pub fn runs_without(&self, range: Range<usize>, strip: &CharFormat) -> Vec<Run> {
+        self.runs_changed(range, |format| format.clear(strip))
+    }
+
+    /// The runs this paragraph would have after `change` to the direct formatting of `range`.
+    fn runs_changed(&self, range: Range<usize>, change: impl Fn(&mut CharFormat)) -> Vec<Run> {
         let len = self.text.len();
-        let start = floor_char_boundary(&self.text, range.start.min(len));
-        let end = ceil_char_boundary(&self.text, range.end.min(len).max(start));
-        let mut cuts = vec![start, end];
-        for r in &self.runs {
-            for at in [r.range.start, r.range.end] {
-                if start < at && at < end {
-                    cuts.push(at);
-                }
-            }
-        }
+        let Range { start, end } = snap_range(&self.text, &range);
+        let mut cuts = vec![0, start, end, len];
+        cuts.extend(self.runs.iter().flat_map(|r| [r.range.start, r.range.end]));
         cuts.sort_unstable();
         cuts.dedup();
-        cuts.windows(2).map(|w| w[0]..w[1]).collect()
+        let pieces = cuts.windows(2).map(|w| {
+            let mut format = self.format_of(w[0]);
+            if w[0] >= start && w[1] <= end {
+                change(&mut format);
+            }
+            Run {
+                range: w[0]..w[1],
+                format,
+            }
+        });
+        normalise_runs(len, pieces.collect())
     }
 
     /// The direct formatting every character of `range` shares: a property is set only
     /// when all of them carry the same value (unformatted text counts as carrying none).
     /// Empty when `range` is empty.
     pub fn common_format(&self, range: Range<usize>) -> CharFormat {
-        let mut pieces = self.pieces(range).into_iter();
-        let Some(first) = pieces.next() else {
+        let Range { start, end } = snap_range(&self.text, &range);
+        if start == end {
             return CharFormat::default();
-        };
-        let mut common = self.format_of(first.start);
-        for piece in pieces {
-            let f = self.format_of(piece.start);
-            macro_rules! keep {
-                ($($field:ident),*) => {$(
-                    if common.$field != f.$field {
-                        common.$field = None;
-                    }
-                )*};
+        }
+        let mut common = self.format_of(start);
+        // The formatting can only change where a run starts or ends.
+        for at in self.runs.iter().flat_map(|r| [r.range.start, r.range.end]) {
+            if start < at && at < end {
+                common.keep_common(&self.format_of(at));
             }
-            keep!(
-                family,
-                size_pt,
-                weight,
-                italic,
-                underline,
-                strikethrough,
-                colour,
-                highlight,
-                vertical,
-                letter_spacing_pt,
-                ligatures
-            );
         }
         common
-    }
-
-    /// The runs this paragraph would have with every property `strip` sets removed from the
-    /// direct formatting over `range`, so the text there inherits it from its style instead.
-    pub fn runs_without(&self, range: Range<usize>, strip: &CharFormat) -> Vec<Run> {
-        let len = self.text.len();
-        let start = floor_char_boundary(&self.text, range.start.min(len));
-        let end = ceil_char_boundary(&self.text, range.end.min(len).max(start));
-        let mut cuts = vec![0, start, end, len];
-        for r in &self.runs {
-            cuts.push(r.range.start);
-            cuts.push(r.range.end);
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut out = Vec::new();
-        for w in cuts.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if a >= b {
-                continue;
-            }
-            let mut format = self.format_of(a);
-            if a >= start && b <= end {
-                macro_rules! clear {
-                    ($($field:ident),*) => {$(
-                        if strip.$field.is_some() {
-                            format.$field = None;
-                        }
-                    )*};
-                }
-                clear!(
-                    family,
-                    size_pt,
-                    weight,
-                    italic,
-                    underline,
-                    strikethrough,
-                    colour,
-                    highlight,
-                    vertical,
-                    letter_spacing_pt,
-                    ligatures
-                );
-            }
-            out.push(Run {
-                range: a..b,
-                format,
-            });
-        }
-        normalise_runs(len, out)
     }
 
     /// Direct formatting of the character starting at byte `offset` (empty if unformatted).
@@ -652,8 +556,7 @@ impl Paragraph {
     /// Like [`delete_range`](Self::delete_range), also returning the formatting of the
     /// removed text (ranges relative to it), so the deletion can be undone exactly.
     pub fn delete_range_with_runs(&mut self, range: Range<usize>) -> (String, Vec<Run>) {
-        let start = floor_char_boundary(&self.text, range.start.min(self.text.len()));
-        let end = ceil_char_boundary(&self.text, range.end.min(self.text.len()).max(start));
+        let Range { start, end } = snap_range(&self.text, &range);
         if start >= end {
             return (String::new(), Vec::new());
         }
@@ -666,80 +569,21 @@ impl Paragraph {
                 format: r.format.clone(),
             })
             .collect();
-        let removed = self.text[start..end].to_owned();
-        self.text.replace_range(start..end, "");
-        let d = end - start;
-        let mut kept = Vec::with_capacity(self.runs.len());
-        for mut run in std::mem::take(&mut self.runs) {
-            if run.range.end <= start {
-                kept.push(run);
-            } else if run.range.start >= end {
-                run.range.start -= d;
-                run.range.end -= d;
-                kept.push(run);
-            } else {
-                // Overlaps the deletion: keep the parts on either side. A run that ends inside
-                // the deletion keeps its part before it (`..start`); one that ends after it
-                // keeps its tail, shifted left by the deleted length.
-                let new_start = run.range.start.min(start);
-                let new_end = if run.range.end > end {
-                    run.range.end - d
-                } else {
-                    start
-                };
-                run.range.start = new_start;
-                run.range.end = new_end;
-                if run.range.start < run.range.end {
-                    kept.push(run);
-                }
-            }
-        }
-        self.runs = normalise_runs(self.text.len(), kept);
-        for note in &mut self.notes {
-            if note.offset >= end {
-                note.offset -= d;
-            } else if note.offset > start {
-                note.offset = start;
-            }
-        }
-        for bookmark in &mut self.bookmarks {
-            if bookmark.offset >= end {
-                bookmark.offset -= d;
-            } else if bookmark.offset > start {
-                bookmark.offset = start;
-            }
-        }
-        for image in &mut self.images {
-            if image.offset >= end {
-                image.offset -= d;
-            } else if image.offset > start {
-                image.offset = start;
-            }
-        }
+        let removed = self.text.drain(start..end).as_str().to_owned();
+        // An offset inside the deletion moves to where it was; one after it moves left.
         let moved = |x: usize| {
-            if x <= start {
-                x
-            } else if x >= end {
-                x - d
+            if x >= end {
+                x - (end - start)
             } else {
-                start
+                x.min(start)
             }
         };
-        for r in &mut self.cross_refs {
-            r.range = moved(r.range.start)..moved(r.range.end);
-        }
+        self.move_points(moved);
+        self.move_ranges(moved);
+        self.runs = normalise_runs(self.text.len(), std::mem::take(&mut self.runs));
         self.cross_refs.retain(|r| r.range.start < r.range.end);
-        for f in &mut self.date_fields {
-            f.range = moved(f.range.start)..moved(f.range.end);
-        }
         self.date_fields.retain(|f| f.range.start < f.range.end);
-        for r in &mut self.ruby {
-            r.range = moved(r.range.start)..moved(r.range.end);
-        }
         self.ruby.retain(|r| r.range.start < r.range.end);
-        for l in &mut self.links {
-            l.range = moved(l.range.start)..moved(l.range.end);
-        }
         self.links.retain(|l| l.range.start < l.range.end);
         self.version += 1;
         (removed, removed_runs)
@@ -755,183 +599,47 @@ impl Paragraph {
         tail_props: Option<ParaProps>,
     ) -> Paragraph {
         let len = self.text.len();
-        let at = floor_char_boundary(&self.text, at.min(len));
+        let at = floor_char_boundary(&self.text, at);
         let props = tail_props.unwrap_or_else(|| self.props.for_split_tail(at, len));
-        let right_text = self.text.split_off(at);
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for mut run in std::mem::take(&mut self.runs) {
-            if run.range.end <= at {
-                left.push(run);
-            } else if run.range.start >= at {
-                run.range.start -= at;
-                run.range.end -= at;
-                right.push(run);
-            } else {
-                let mut tail = run.clone();
-                tail.range.start = 0;
-                tail.range.end = run.range.end - at;
-                run.range.end = at;
-                if run.range.start < run.range.end {
-                    left.push(run);
-                }
-                if tail.range.start < tail.range.end {
-                    right.push(tail);
-                }
-            }
-        }
-        self.runs = normalise_runs(at, left);
-        self.version += 1;
-        let right_len = right_text.len();
-        let right = normalise_runs(right_len, right);
-        let (head_notes, tail_notes): (Vec<Note>, Vec<Note>) = std::mem::take(&mut self.notes)
-            .into_iter()
-            .partition(|note| note.offset < at);
-        self.notes = head_notes;
-        let tail_notes = tail_notes
-            .into_iter()
-            .map(|mut note| {
-                note.offset = note.offset.saturating_sub(at);
-                note
-            })
-            .collect();
-        let (head_bookmarks, tail_bookmarks): (Vec<Bookmark>, Vec<Bookmark>) =
-            std::mem::take(&mut self.bookmarks)
-                .into_iter()
-                .partition(|bookmark| bookmark.offset < at);
-        self.bookmarks = head_bookmarks;
-        let tail_bookmarks = tail_bookmarks
-            .into_iter()
-            .map(|mut bookmark| {
-                bookmark.offset = bookmark.offset.saturating_sub(at);
-                bookmark
-            })
-            .collect();
-        let (head_images, tail_images): (Vec<InlineImage>, Vec<InlineImage>) =
-            std::mem::take(&mut self.images)
-                .into_iter()
-                .partition(|image| image.offset < at);
-        self.images = head_images;
-        let tail_images = tail_images
-            .into_iter()
-            .map(|mut image| {
-                image.offset = image.offset.saturating_sub(at);
-                image
-            })
-            .collect();
-        // A reference cut by the split keeps its first part; the rest becomes plain text.
-        let mut head_refs = Vec::new();
-        let mut tail_refs = Vec::new();
-        for mut r in std::mem::take(&mut self.cross_refs) {
-            if r.range.start >= at {
-                r.range = r.range.start - at..r.range.end - at;
-                tail_refs.push(r);
-            } else {
-                r.range.end = r.range.end.min(at);
-                head_refs.push(r);
-            }
-        }
-        self.cross_refs = head_refs;
-        // The same for a date field cut in two.
-        let mut head_fields = Vec::new();
-        let mut tail_fields = Vec::new();
-        for mut f in std::mem::take(&mut self.date_fields) {
-            if f.range.start >= at {
-                f.range = f.range.start - at..f.range.end - at;
-                tail_fields.push(f);
-            } else {
-                f.range.end = f.range.end.min(at);
-                head_fields.push(f);
-            }
-        }
-        self.date_fields = head_fields;
-        // And ruby: the part before the split keeps the reading.
-        let mut head_ruby = Vec::new();
-        let mut tail_ruby = Vec::new();
-        for mut r in std::mem::take(&mut self.ruby) {
-            if r.range.start >= at {
-                r.range = r.range.start - at..r.range.end - at;
-                tail_ruby.push(r);
-            } else {
-                r.range.end = r.range.end.min(at);
-                head_ruby.push(r);
-            }
-        }
-        self.ruby = head_ruby;
-        // A link cut by the split stays a link on both sides.
-        let mut head_links = Vec::new();
-        let mut tail_links = Vec::new();
-        for l in std::mem::take(&mut self.links) {
-            if l.range.end <= at {
-                head_links.push(l);
-            } else if l.range.start >= at {
-                let mut l = l;
-                l.range = l.range.start - at..l.range.end - at;
-                tail_links.push(l);
-            } else {
-                let mut tail = l.clone();
-                tail.range = 0..l.range.end - at;
-                let mut head = l;
-                head.range.end = at;
-                head_links.push(head);
-                tail_links.push(tail);
-            }
-        }
-        self.links = head_links;
-        Paragraph {
-            id: new_id,
-            version: 0,
-            text: right_text,
-            runs: right,
+        let mut tail = Paragraph {
             props,
-            notes: tail_notes,
-            bookmarks: tail_bookmarks,
-            images: tail_images,
-            cross_refs: tail_refs,
-            date_fields: tail_fields,
-            ruby: tail_ruby,
-            links: tail_links,
-        }
+            runs: ranges_past(&self.runs, at),
+            notes: self.notes.extract_if(.., |n| n.offset >= at).collect(),
+            bookmarks: self.bookmarks.extract_if(.., |b| b.offset >= at).collect(),
+            images: self.images.extract_if(.., |i| i.offset >= at).collect(),
+            // A link cut by the split stays a link on both sides.
+            links: ranges_past(&self.links, at),
+            // A reference, a date field or ruby keeps its first part; the rest becomes plain
+            // text.
+            cross_refs: split_ranges(&mut self.cross_refs, at),
+            date_fields: split_ranges(&mut self.date_fields, at),
+            ruby: split_ranges(&mut self.ruby, at),
+            ..Paragraph::new(new_id, self.text.split_off(at))
+        };
+        split_ranges(&mut self.links, at);
+        tail.move_points(|x| x - at);
+        tail.move_ranges(|x| x.saturating_sub(at));
+        tail.runs = normalise_runs(tail.text.len(), tail.runs);
+        self.runs = normalise_runs(at, std::mem::take(&mut self.runs));
+        self.version += 1;
+        tail
     }
 
     /// Appends `other` to the end of this paragraph (the merge half of a split).
     pub fn append(&mut self, mut other: Paragraph) {
         let boundary = self.text.len();
         self.text.push_str(&other.text);
-        for run in &mut other.runs {
-            run.range.start += boundary;
-            run.range.end += boundary;
-        }
-        for note in &mut other.notes {
-            note.offset += boundary;
-        }
-        for bookmark in &mut other.bookmarks {
-            bookmark.offset += boundary;
-        }
+        other.move_points(|x| x + boundary);
+        other.move_ranges(|x| x + boundary);
         self.notes.extend(other.notes);
         self.notes.sort_by_key(|note| note.offset);
         self.bookmarks.extend(other.bookmarks);
         self.bookmarks
             .sort_by(|a, b| a.offset.cmp(&b.offset).then_with(|| a.name.cmp(&b.name)));
-        for image in &mut other.images {
-            image.offset += boundary;
-        }
         self.images.extend(other.images);
-        for r in &mut other.cross_refs {
-            r.range = r.range.start + boundary..r.range.end + boundary;
-        }
         self.cross_refs.extend(other.cross_refs);
-        for f in &mut other.date_fields {
-            f.range = f.range.start + boundary..f.range.end + boundary;
-        }
         self.date_fields.extend(other.date_fields);
-        for r in &mut other.ruby {
-            r.range = r.range.start + boundary..r.range.end + boundary;
-        }
         self.ruby.extend(other.ruby);
-        for l in &mut other.links {
-            l.range = l.range.start + boundary..l.range.end + boundary;
-        }
         self.links.extend(other.links);
         // The two halves of a link cut by a split join again when the address matches.
         self.links = merge_adjacent_links(std::mem::take(&mut self.links));
@@ -942,7 +650,7 @@ impl Paragraph {
 }
 
 /// A top-level document block: a paragraph or a table. (Section breaks, page breaks and
-/// generated TOC entries are modelled on paragraphs for now; opaque preserved content joins
+/// generated TOC entries are modelled on paragraphs for now. Opaque preserved content joins
 /// this enum with the importers.)
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1012,28 +720,28 @@ pub(crate) fn normalise_runs(len: usize, mut runs: Vec<Run>) -> Vec<Run> {
     }
     runs.retain(|r| r.range.start < r.range.end && !r.format.is_empty());
     runs.sort_by_key(|r| r.range.start);
-    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
-    for mut run in runs {
-        if let Some(last) = out.last_mut() {
-            if last.range.end == run.range.start && last.format == run.format {
-                last.range.end = run.range.end;
-                continue;
-            }
-            // Overlaps (never produced by this module) keep the earlier run's claim.
-            if run.range.start < last.range.end {
-                if run.range.end <= last.range.end {
-                    continue;
-                }
-                run.range.start = last.range.end;
-            }
+    runs.dedup_by(|run, last| {
+        if last.range.end == run.range.start && last.format == run.format {
+            last.range.end = run.range.end;
+            return true;
         }
-        out.push(run);
-    }
-    out
+        // Overlaps (never produced by this module) keep the earlier run's claim.
+        run.range.start = run.range.start.max(last.range.end);
+        run.range.start >= run.range.end
+    });
+    runs
 }
 
-/// A paragraph annotation anchored to a byte range in the paragraph text.
-trait RangedAnnotation {
+/// Copies of `runs` moved `by` bytes to the right.
+pub(crate) fn shifted_runs(runs: &[Run], by: usize) -> impl Iterator<Item = Run> {
+    runs.iter().map(move |r| Run {
+        range: r.range.start + by..r.range.end + by,
+        format: r.format.clone(),
+    })
+}
+
+/// Something in a paragraph that covers a byte range of its text.
+pub(crate) trait Ranged {
     fn range(&self) -> &Range<usize>;
     fn range_mut(&mut self) -> &mut Range<usize>;
     fn is_valid(&self) -> bool {
@@ -1041,7 +749,7 @@ trait RangedAnnotation {
     }
 }
 
-impl RangedAnnotation for CrossRef {
+impl Ranged for Run {
     fn range(&self) -> &Range<usize> {
         &self.range
     }
@@ -1050,7 +758,7 @@ impl RangedAnnotation for CrossRef {
     }
 }
 
-impl RangedAnnotation for DateTimeField {
+impl Ranged for CrossRef {
     fn range(&self) -> &Range<usize> {
         &self.range
     }
@@ -1059,7 +767,16 @@ impl RangedAnnotation for DateTimeField {
     }
 }
 
-impl RangedAnnotation for Ruby {
+impl Ranged for DateTimeField {
+    fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+    fn range_mut(&mut self) -> &mut Range<usize> {
+        &mut self.range
+    }
+}
+
+impl Ranged for Ruby {
     fn range(&self) -> &Range<usize> {
         &self.range
     }
@@ -1071,7 +788,7 @@ impl RangedAnnotation for Ruby {
     }
 }
 
-impl RangedAnnotation for Link {
+impl Ranged for Link {
     fn range(&self) -> &Range<usize> {
         &self.range
     }
@@ -1083,41 +800,44 @@ impl RangedAnnotation for Link {
     }
 }
 
-/// Finds the first item whose byte range covers `offset`.
-fn find_at<T: RangedAnnotation>(items: &[T], offset: usize) -> Option<&T> {
-    items.iter().find(|item| {
-        let r = item.range();
-        r.start <= offset && offset < r.end
-    })
-}
-
 /// Puts ranged annotations in normal form: clamped to the text, snapped to character
 /// boundaries, filtered to non-empty valid items, sorted, and non-overlapping.
-fn normalise_ranged<T: RangedAnnotation>(text: &str, mut items: Vec<T>) -> Vec<T> {
-    let len = text.len();
+pub(crate) fn normalise_ranged<T: Ranged>(text: &str, mut items: Vec<T>) -> Vec<T> {
     for item in &mut items {
-        let r = item.range_mut();
-        let start = floor_char_boundary(text, r.start.min(len));
-        let end = ceil_char_boundary(text, r.end.min(len).max(start));
-        *r = start..end;
+        *item.range_mut() = snap_range(text, item.range());
     }
     items.retain(|item| item.range().start < item.range().end && item.is_valid());
     items.sort_by_key(|item| item.range().start);
-    let mut out: Vec<T> = Vec::with_capacity(items.len());
-    for item in items {
-        if out
-            .last()
-            .is_some_and(|last| item.range().start < last.range().end)
-        {
-            continue;
-        }
-        out.push(item);
-    }
-    out
+    items.dedup_by(|item, last| item.range().start < last.range().end);
+    items
 }
 
-/// Text typed strictly inside a ranged annotation grows it; text at either edge stays outside.
-fn grow_or_move<T: RangedAnnotation>(items: &mut [T], at: usize, n: usize) {
+/// Moves both ends of every range: `to` gives the new byte offset of an old one.
+fn map_ranges<T: Ranged>(items: &mut [T], to: impl Fn(usize) -> usize) {
+    for item in items {
+        let r = item.range_mut();
+        *r = to(r.start)..to(r.end);
+    }
+}
+
+/// Copies of the items that reach past `at`, the one it cuts included.
+fn ranges_past<T: Ranged + Clone>(items: &[T], at: usize) -> Vec<T> {
+    let past = items.iter().filter(|item| item.range().end > at);
+    past.cloned().collect()
+}
+
+/// Takes out the items that start at or after `at`, and ends one that `at` cuts there.
+fn split_ranges<T: Ranged>(items: &mut Vec<T>, at: usize) -> Vec<T> {
+    let tail = items.extract_if(.., |i| i.range().start >= at).collect();
+    for item in items {
+        let r = item.range_mut();
+        r.end = r.end.min(at);
+    }
+    tail
+}
+
+/// Text typed strictly inside a ranged annotation grows it. Text at either edge stays outside.
+fn grow_or_move<T: Ranged>(items: &mut [T], at: usize, n: usize) {
     for item in items {
         let r = item.range_mut();
         if at <= r.start {
@@ -1130,38 +850,22 @@ fn grow_or_move<T: RangedAnnotation>(items: &mut [T], at: usize, n: usize) {
 }
 
 /// Joins neighbouring links with the same address and title into one.
-fn merge_adjacent_links(links: Vec<Link>) -> Vec<Link> {
-    let mut out: Vec<Link> = Vec::with_capacity(links.len());
-    for l in links {
-        if let Some(last) = out.last_mut()
-            && last.range.end == l.range.start
-            && last.url == l.url
-            && last.title == l.title
-        {
-            last.range.end = l.range.end;
-        } else {
-            out.push(l);
+fn merge_adjacent_links(mut links: Vec<Link>) -> Vec<Link> {
+    links.dedup_by(|link, last| {
+        let same_target = last.url == link.url && last.title == link.title;
+        let joins = same_target && last.range.end == link.range.start;
+        if joins {
+            last.range.end = link.range.end;
         }
-    }
-    out
+        joins
+    });
+    links
 }
 
-/// The parts of `run` outside `range`.
-fn cut_out(run: Run, range: &Range<usize>) -> Vec<Run> {
-    let mut out = Vec::new();
-    if run.range.start < range.start {
-        out.push(Run {
-            range: run.range.start..run.range.end.min(range.start),
-            format: run.format.clone(),
-        });
-    }
-    if run.range.end > range.end {
-        out.push(Run {
-            range: run.range.start.max(range.end)..run.range.end,
-            format: run.format,
-        });
-    }
-    out
+/// `range` clamped to `text` and widened to character boundaries. Never runs backwards.
+fn snap_range(text: &str, range: &Range<usize>) -> Range<usize> {
+    let start = floor_char_boundary(text, range.start);
+    start..ceil_char_boundary(text, range.end.max(start))
 }
 
 pub fn floor_char_boundary(text: &str, mut at: usize) -> usize {
@@ -1183,7 +887,7 @@ pub fn ceil_char_boundary(text: &str, mut at: usize) -> usize {
 /// Counts the words in `text` the way Word does: words are separated by white space, but each
 /// Han ideograph and each kana is a word by itself (Chinese and Japanese have no spaces),
 /// while Hangul is counted by its space-separated words like any alphabetic script. CJK
-/// punctuation and full-width forms are not words; they separate the words around them.
+/// punctuation and full-width forms are not words. They separate the words around them.
 #[inline(always)]
 pub fn count_words(text: &str) -> usize {
     // Word counts are adjusted on every keystroke, so keep prose on the vectorised white-space

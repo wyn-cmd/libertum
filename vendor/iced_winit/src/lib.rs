@@ -53,6 +53,28 @@ pub mod frame_cap {
         BACKGROUND.store(background, Ordering::Relaxed);
     }
 
+    /// When the wheel, a button or a finger was last used over the window.
+    static USED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    /// How long after that a window not in front still draws at its usual rate: a flick of the
+    /// touchpad glides on for a while.
+    const IN_USE_FOR: Duration = Duration::from_secs(3);
+
+    /// Notes that the wheel, a button or a finger is being used over the window.
+    pub(crate) fn note_use() {
+        if BACKGROUND.load(Ordering::Relaxed) {
+            *USED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+
+    /// Whether the window idles: not in front, and not being scrolled where it is.
+    fn is_idle() -> bool {
+        BACKGROUND.load(Ordering::Relaxed)
+            && USED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none_or(|used| used.elapsed() > IN_USE_FOR)
+    }
+
     /// The display's refresh rate in millihertz, 0 when unknown (Libertum patch).
     static DISPLAY_MILLIHERTZ: AtomicU32 = AtomicU32::new(0);
 
@@ -89,7 +111,7 @@ pub mod frame_cap {
     }
 
     /// Like [`skip_redraw`], but something did change and the rest of it follows in a moment:
-    /// the frame is drawn with the next message that wants one, or after 10 ms at the latest.
+    /// the frame is drawn with the next message or redraw request, or after 10 ms at the latest.
     pub fn hold_redraw() {
         HOLD.store(true, Ordering::Relaxed);
         skip_redraw();
@@ -123,9 +145,14 @@ pub mod frame_cap {
     /// many refreshes, so every frame stays up equally long. At the refresh rate itself vsync
     /// already paces the window, and a timer on top could only make a frame miss its refresh.
     pub fn slot_interval() -> Option<Duration> {
-        if BACKGROUND.load(Ordering::Relaxed) {
+        if is_idle() {
             return Some(Duration::from_millis(900));
         }
+        foreground_interval()
+    }
+
+    /// [`slot_interval`] of a window in front.
+    pub(crate) fn foreground_interval() -> Option<Duration> {
         match MAX_FPS.load(Ordering::Relaxed) {
             0 => None,
             fps => slot_for(fps, display_fps()),
@@ -284,7 +311,7 @@ pub mod frame_cap {
 
     /// How often work that follows the frame rate is worth doing, or `None` without a ceiling.
     fn min_interval() -> Option<Duration> {
-        if BACKGROUND.load(Ordering::Relaxed) {
+        if is_idle() {
             return Some(Duration::from_millis(900));
         }
         match MAX_FPS.load(Ordering::Relaxed) {
@@ -297,9 +324,9 @@ pub mod frame_cap {
 /// Where the pointer is, kept without a message per movement (Libertum patch).
 ///
 /// Subscriptions do not hear of pointer movement or the wheel unless [`set_broadcast_moves`] asks
-/// for it, nor of drawn frames after [`set_broadcast_frames`] turned them off: each event woke a
-/// worker thread for every subscription, for nothing. Widgets still see them all, movement at most
-/// once per frame.
+/// for it, nor of drawn frames after [`set_broadcast_frames`] turned them off, and never of key
+/// releases and modifier changes: each event woke a worker thread for every subscription, for
+/// nothing. Widgets still see them all, movement at most once per frame.
 pub mod pointer {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -1067,7 +1094,7 @@ async fn run_instance<P>(
                         }
                     }
                     event::Event::UserEvent(action) => {
-                        if uis_need_rebuild {
+                        if uis_need_rebuild && needs_interfaces(&action) {
                             user_interfaces =
                                 ManuallyDrop::new(build_user_interfaces(
                                     &program,
@@ -1396,6 +1423,9 @@ async fn run_instance<P>(
 
                         window.draw_preedit();
 
+                        core::window::set_paced_by_display(
+                            frame_cap::foreground_interval().is_none(),
+                        );
                         let present_span = debug::present(id);
                         // Our iced_wgpu leaves out frames that change nothing.
                         let mut presented = false;
@@ -1519,6 +1549,10 @@ async fn run_instance<P>(
                             winit::event::WindowEvent::Resized(_) => {
                                 window.raw.request_redraw();
                             }
+                            winit::event::WindowEvent::MouseWheel { .. }
+                            | winit::event::WindowEvent::MouseInput { .. }
+                            | winit::event::WindowEvent::PinchGesture { .. }
+                            | winit::event::WindowEvent::Touch(_) => frame_cap::note_use(),
                             winit::event::WindowEvent::ThemeChanged(theme) => {
                                 let mode = conversion::theme_mode(theme);
 
@@ -1650,7 +1684,9 @@ async fn run_instance<P>(
                                 }
                             });
 
-                            if window_events.is_empty() && messages.is_empty() {
+                            // Messages alone give the widgets nothing to handle, and after a
+                            // skipped update there is no interface to ask (Libertum patch).
+                            if window_events.is_empty() {
                                 continue;
                             }
 
@@ -1697,15 +1733,8 @@ async fn run_instance<P>(
                                 }) = &event
                                 {
                                     pointer::set_position(position.x, position.y);
-                                    if !pointer::broadcast_moves() {
-                                        continue;
-                                    }
                                 }
-                                if matches!(
-                                    event,
-                                    core::Event::Mouse(mouse::Event::WheelScrolled { .. })
-                                ) && !pointer::broadcast_moves()
-                                {
+                                if !is_broadcast(&event) {
                                     continue;
                                 }
                                 runtime.broadcast(
@@ -1819,6 +1848,29 @@ async fn run_instance<P>(
     }
 
     let _ = ManuallyDrop::into_inner(user_interfaces);
+}
+
+/// Whether `action` works on the interfaces, which a skipped update leaves unbuilt (Libertum patch).
+///
+/// A message is only queued, and handling it takes the interfaces apart again: building them for it
+/// was a second view and layout of the whole window for every key typed. A redraw request builds
+/// them when the frame is drawn. Public for tests.
+pub fn needs_interfaces<T>(action: &Action<T>) -> bool {
+    !matches!(
+        action,
+        Action::Output(_) | Action::Window(runtime::window::Action::RedrawAll)
+    )
+}
+
+/// Whether subscriptions hear of `event`, see [`pointer`] (Libertum patch). Public for tests.
+pub fn is_broadcast(event: &core::Event) -> bool {
+    use core::keyboard::Event::{KeyReleased, ModifiersChanged};
+    use mouse::Event::{CursorMoved, WheelScrolled};
+    match event {
+        core::Event::Mouse(CursorMoved { .. } | WheelScrolled { .. }) => pointer::broadcast_moves(),
+        core::Event::Keyboard(KeyReleased { .. } | ModifiersChanged(_)) => false,
+        _ => true,
+    }
 }
 
 /// Builds a window's [`UserInterface`] for the [`Program`].

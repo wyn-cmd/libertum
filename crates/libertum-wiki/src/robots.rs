@@ -1,16 +1,9 @@
 //! `robots.txt`, read the way RFC 9309 says.
 
-/// What a site's `robots.txt` allows.
+/// What a site's `robots.txt` allows. No group at all allows everything.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Robots {
-    kind: Kind,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Kind {
-    AllowAll,
-    DisallowAll,
-    Groups(Vec<Group>),
+    groups: Vec<Group>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -22,19 +15,22 @@ struct Group {
 
 impl Robots {
     pub fn allow_all() -> Self {
-        Self {
-            kind: Kind::AllowAll,
-        }
+        Self { groups: Vec::new() }
     }
 
     pub fn disallow_all() -> Self {
+        // The empty pattern matches every path. (An empty `Disallow` in a file is no rule.)
+        let everything = Group {
+            agents: vec!["*".to_owned()],
+            rules: vec![(false, String::new())],
+        };
         Self {
-            kind: Kind::DisallowAll,
+            groups: vec![everything],
         }
     }
 
-    /// What the answer to a request for `/robots.txt` means. A success is read; any other
-    /// 4xx (the file does not exist, or is not for us to see) allows everything; a server error
+    /// What the answer to a request for `/robots.txt` means. A success is read. Any other
+    /// 4xx (the file does not exist, or is not for us to see) allows everything. A server error
     /// or anything else allows nothing, because there is no telling what the site wants.
     pub fn from_response(status: u16, body: &str) -> Self {
         match status {
@@ -47,7 +43,6 @@ impl Robots {
     pub fn parse(text: &str) -> Self {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut groups: Vec<Group> = Vec::new();
-        let mut current: Option<Group> = None;
         let mut rules_started = false;
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
@@ -58,74 +53,46 @@ impl Robots {
             let value = value.trim();
             match key.as_str() {
                 "user-agent" => {
-                    if rules_started || current.is_none() {
-                        if let Some(done) = current.take() {
-                            groups.push(done);
-                        }
-                        current = Some(Group::default());
+                    if rules_started || groups.is_empty() {
+                        groups.push(Group::default());
                         rules_started = false;
                     }
-                    if let Some(group) = current.as_mut() {
+                    if let Some(group) = groups.last_mut() {
                         group.agents.push(value.to_ascii_lowercase());
                     }
                 }
                 "allow" | "disallow" => {
                     rules_started = true;
-                    if let Some(group) = current.as_mut() {
-                        // An empty Disallow allows everything: no rule at all.
-                        if !value.is_empty() {
-                            group.rules.push((key == "allow", value.to_owned()));
-                        }
+                    // An empty Disallow allows everything: no rule at all. Neither is one before
+                    // any agent.
+                    if !value.is_empty()
+                        && let Some(group) = groups.last_mut()
+                    {
+                        group.rules.push((key == "allow", value.to_owned()));
                     }
                 }
                 _ => {}
             }
         }
-        if let Some(done) = current {
-            groups.push(done);
-        }
-        Self {
-            kind: Kind::Groups(groups),
-        }
+        Self { groups }
     }
 
     /// Whether `agent` (the product token, such as `libertum`) may fetch `path`, which is the
     /// path and query as sent (`/w/api.php?action=query`).
     pub fn allows(&self, agent: &str, path: &str) -> bool {
-        let groups = match &self.kind {
-            Kind::AllowAll => return true,
-            Kind::DisallowAll => return false,
-            Kind::Groups(groups) => groups,
-        };
         let agent = agent.to_ascii_lowercase();
-        let named: Vec<&Group> = groups
+        // The groups that name this agent, or else those for everyone.
+        let named = self.groups.iter().any(|g| g.agents.contains(&agent));
+        let agent = if named { agent } else { "*".to_owned() };
+        // The longest matching pattern wins; Allow wins a tie.
+        self.groups
             .iter()
             .filter(|group| group.agents.contains(&agent))
-            .collect();
-        let chosen: Vec<&Group> = if named.is_empty() {
-            groups
-                .iter()
-                .filter(|group| group.agents.iter().any(|a| a == "*"))
-                .collect()
-        } else {
-            named
-        };
-        // The longest matching pattern wins; Allow wins a tie.
-        let mut best: Option<(usize, bool)> = None;
-        for group in chosen {
-            for (allow, pattern) in &group.rules {
-                if matches(pattern, path) {
-                    let length = pattern.len();
-                    best = match best {
-                        Some((len, was)) if len > length || (len == length && was) => {
-                            Some((len, was))
-                        }
-                        _ => Some((length, *allow)),
-                    };
-                }
-            }
-        }
-        best.is_none_or(|(_, allow)| allow)
+            .flat_map(|group| &group.rules)
+            .filter(|(_, pattern)| matches(pattern, path))
+            .map(|(allow, pattern)| (pattern.len(), *allow))
+            .max()
+            .is_none_or(|(_, allow)| allow)
     }
 }
 

@@ -3,7 +3,7 @@
 //!
 //! An item is a line of text plus optional extra words (aliases). Its *keywords* are the
 //! meaningful words of both, reduced to a rough stem so plural and tense forms of regular words ("steal", "steals", "stealing") meet.
-//! A chapter is summarised once as a [`ChapterProfile`] (how often each stem occurs); scoring
+//! A chapter is summarised once as a [`ChapterProfile`] (how often each stem occurs). Scoring
 //! an item against it is then a handful of hash lookups, so the list can be re-ranked on
 //! every edit.
 //!
@@ -287,10 +287,10 @@ impl Checklist {
     pub fn set_happened(&mut self, id: u64, chapters: &[ChapterRef], happened: bool) {
         if let Some(item) = self.item_mut(id) {
             item.happened = happened;
-            let applicable: Vec<&ChapterRef> =
-                chapters.iter().filter(|c| item.applies_to(c)).collect();
-            for chapter in applicable {
-                item.set_done(chapter, happened);
+            for chapter in chapters {
+                if item.applies_to(chapter) {
+                    item.set_done(chapter, happened);
+                }
             }
         }
     }
@@ -397,8 +397,8 @@ impl ChapterProfile {
     }
 
     /// Brings the profile in line with the chapter's paragraphs, each given as its id and text.
-    /// Paragraphs whose text is the same as last time cost a comparison; changed ones are
-    /// counted again; paragraphs that are no longer there are taken out. Returns whether the
+    /// Paragraphs whose text is the same as last time cost a comparison. Changed ones are
+    /// counted again. Paragraphs that are no longer there are taken out. Returns whether the
     /// counts changed.
     pub fn sync<'a>(&mut self, paragraphs: impl IntoIterator<Item = (u64, &'a str)>) -> bool {
         self.pass = self.pass.wrapping_add(1);
@@ -418,19 +418,12 @@ impl ChapterProfile {
             self.add(text);
             self.seen.insert(id, (text.to_owned(), pass));
         }
-        let gone: Vec<u64> = self
-            .seen
-            .iter()
-            .filter(|(_, (_, seen))| *seen != pass)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in gone {
-            changed = true;
-            if let Some((old, _)) = self.seen.remove(&id) {
-                self.remove(&old);
-            }
+        let gone = self.seen.extract_if(|_, (_, seen)| *seen != pass);
+        let gone: Vec<String> = gone.map(|(_, (old, _))| old).collect();
+        for old in &gone {
+            self.remove(old);
         }
-        changed
+        changed || !gone.is_empty()
     }
 
     /// Words in the chapter, stop words included.
@@ -494,41 +487,31 @@ pub fn rank(
     chapter: &ChapterRef,
     order: ChecklistOrder,
 ) -> Vec<Ranked> {
-    let mut rows: Vec<(usize, Ranked)> = checklist
+    let mut rows: Vec<Ranked> = checklist
         .items()
         .iter()
-        .enumerate()
-        .filter(|(_, item)| item.applies_to(chapter))
-        .map(|(position, item)| {
-            (
-                position,
-                Ranked {
-                    id: item.id,
-                    score: score(item, profile),
-                    done: item.is_done_in(chapter),
-                },
-            )
+        .filter(|item| item.applies_to(chapter))
+        .map(|item| Ranked {
+            id: item.id,
+            score: score(item, profile),
+            done: item.is_done_in(chapter),
         })
         .collect();
-    rows.sort_by(|(pa, a), (pb, b)| {
+    // The sort is stable, so ties keep the order the items were made in.
+    rows.sort_by(|a, b| {
         // Open items before done ones.
         a.done
             .cmp(&b.done)
             .then_with(|| match (a.score.coverage, b.score.coverage) {
-                (Some(x), Some(y)) => {
-                    let by_coverage = x.total_cmp(&y);
-                    match order {
-                        ChecklistOrder::LeastCovered | ChecklistOrder::Timeline => by_coverage,
-                        ChecklistOrder::MostRelevant => by_coverage.reverse(),
-                    }
-                }
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
+                (Some(x), Some(y)) => match order {
+                    ChecklistOrder::LeastCovered | ChecklistOrder::Timeline => x.total_cmp(&y),
+                    ChecklistOrder::MostRelevant => y.total_cmp(&x),
+                },
+                // Items with a score first.
+                (x, y) => y.is_some().cmp(&x.is_some()),
             })
-            .then(pa.cmp(pb))
     });
-    rows.into_iter().map(|(_, ranked)| ranked).collect()
+    rows
 }
 
 /// The words of `text`: runs of letters and digits, with an apostrophe kept inside a word.
@@ -563,15 +546,12 @@ fn stem(word: &str) -> String {
     if !word.is_ascii() {
         return word.to_owned();
     }
-    let mut w = word.to_owned();
-    for suffix in ["ing", "ed", "es", "ly", "s"] {
-        if w.len() >= suffix.len() + 4
-            && let Some(rest) = w.strip_suffix(suffix)
-        {
-            w = rest.to_owned();
-            break;
-        }
-    }
+    let mut w = ["ing", "ed", "es", "ly", "s"]
+        .into_iter()
+        .filter(|suffix| word.len() >= suffix.len() + 4)
+        .find_map(|suffix| word.strip_suffix(suffix))
+        .unwrap_or(word)
+        .to_owned();
     // "stopped" and "stopping" lose a doubled final letter: stopp -> stop.
     let bytes = w.as_bytes();
     if w.len() >= 4

@@ -16,10 +16,10 @@
 //! - **Paragraphs:** `\ql`/`\qc`/`\qr`/`\qj`, `\li`/`\ri`/`\fi`, `\sb`/`\sa`, `\sl`/`\slmult`,
 //!   `\keep`/`\keepn`, `\widctlpar`, `\pagebb`, explicit tab stops, and `\s` paragraph
 //!   styles resolved through `\stylesheet`. Built-in names (Normal/Body, Title, Heading 1 to
-//!   3, Quote) map to the model's styles; other styles are appended to the model style sheet.
+//!   3, Quote) map to the model's styles. Other styles are appended to the model style sheet.
 //! - **Lists:** `\listtable`/`\listoverridetable`, `\ls`, `\ilvl`, and `\listtext`/`\pntext`
 //!   markers (which are skipped, because the model regenerates markers). A list's level
-//!   format chooses one of the model's four list styles; the `\ls` id becomes the model group,
+//!   format chooses one of the model's four list styles. The `\ls` id becomes the model group,
 //!   so numbering continues per list instance.
 //! - **Tables:** `\trowd`, `\cellx`, `\cell`, `\row`, `\trhdr`, cell fills, horizontal
 //!   merges (`\clmgf`/`\clmrg`) and vertical merges (`\clvmgf`/`\clvmrg`). Every cell gets at
@@ -48,14 +48,14 @@
 //! - **Table styles:** the style name is carried in `{\*\libertumtblstyle Name}` and the
 //!   resolved fills are written into each cell, so other readers see the same colours. On
 //!   import a built-in name sets the style and clears the fills it resolves to.
-//! - **Rows:** `\trkeep` maps to `TableRow::keep_together`; absent means the row may split.
+//! - **Rows:** `\trkeep` maps to `TableRow::keep_together`. Absent means the row may split.
 //! - **Notes:** `{\footnote …}` and `{\endnote …}` destinations are read as plain-text notes
 //!   anchored at the offset where the reference appeared, and written back as destination
 //!   groups at each note's byte offset in the paragraph. Several notes of both kinds may sit
 //!   on one paragraph. Word's `{\footnote\ftnalt …}` form is read as an endnote and is what export writes.
 //! - **Encoding:** `\uN` is decoded directly (surrogate pairs included), `\ucN` fallback bytes
 //!   are skipped, and raw bytes are decoded through `encoding_rs` under `\ansicpgN`. CP1252
-//!   and UTF-8 are always available; other Windows and ANSI pages use `encoding_rs`'s labels,
+//!   and UTF-8 are always available. Other Windows and ANSI pages use `encoding_rs`'s labels,
 //!   and an unknown page falls back to CP1252 with a warning. Export writes ASCII only and
 //!   encodes every non-ASCII character as `\uN?`.
 //!
@@ -70,13 +70,13 @@
 //!   copied byte for byte and attached to that paragraph, at the byte offset in the paragraph
 //!   where it appeared. It is written back at the same offset. If the paragraph is deleted,
 //!   its snippets go with it. Unknown field groups, revision marks and unknown destinations
-//!   survive this way; bookmarks (`\*\bkmkstart`/`\*\bkmkend`) are read into the model and
+//!   survive this way. Bookmarks (`\*\bkmkstart`/`\*\bkmkend`) are read into the model and
 //!   written back at their offsets.
 //! - An unknown group inside a header or footer is kept per section, header/footer kind and
 //!   variant, and written back inside the same furniture group.
 //! - Font, colour and style tables are **regenerated** from the model, like the DOCX and ODT
 //!   writers. A preserved snippet that refers to an old font, colour or style index may
-//!   therefore resolve differently after an edit that changes those tables; the bytes survive,
+//!   therefore resolve differently after an edit that changes those tables. The bytes survive,
 //!   but their table references are not remapped.
 //!
 //! # What is refused
@@ -91,7 +91,7 @@
 //!
 //! - RTF has no separate document-default character and paragraph formatting: Word's Normal
 //!   style *is* the default. Export folds [`StyleSheet::defaults`] and [`StyleSheet::para_defaults`]
-//!   into the Normal style; import puts that formatting back into the defaults and leaves the
+//!   into the Normal style. Import puts that formatting back into the defaults and leaves the
 //!   Body style empty. Resolved formatting is unchanged, but a Body style that carried its own
 //!   direct formatting is normalised into the document defaults.
 //! - Lengths are written in twips (1/20 pt), font sizes in half-points and weights as
@@ -100,17 +100,17 @@
 //!   (with a negative `\sl`) a minimum height. [`LineSpacing::Leading`] is written as an exact
 //!   height (1.2 × the default font size plus the extra) and comes back as `Exactly`.
 //! - Paragraph borders, ligatures and the model's separately drawn page numbers have no RTF
-//!   mapping here; they are not written and do not survive a round trip. (Header/footer page
+//!   mapping here. They are not written and do not survive a round trip. (Header/footer page
 //!   fields and `{page}`/`{pages}` tokens do.) Tab stops and per-paragraph hyphenation are
 //!   written as `\tx`/`\hyphpar` and read back.
 //! - Notes are plain text. Formatting inside a footnote or endnote is flattened on import
 //!   (with a warning) and is not written back, so the note body is not a styled paragraph.
 //!   Paragraph breaks inside a note become newlines (`\line` on export). The reference is
-//!   written exactly at the note's byte offset, snapped back to a character boundary; an
+//!   written exactly at the note's byte offset, snapped back to a character boundary. An
 //!   offset past the end of the paragraph puts the group at the paragraph end, and an offset
 //!   that falls inside a multi-byte character is snapped to the start of that character. Notes
 //!   in a header or footer are dropped with a warning, because the model's furniture is plain
-//!   text with no notes. RTF itself encodes an endnote as `\footnote\ftnalt`; export uses that Word form.
+//!   text with no notes. RTF itself encodes an endnote as `\footnote\ftnalt`. Export uses that Word form.
 
 mod encoding;
 mod read;
@@ -170,29 +170,17 @@ pub struct Rtf {
     /// back inside the regenerated style sheet.
     stylesheet_extras: Vec<Vec<u8>>,
     warnings: Vec<String>,
-    /// The source stream, kept as the "original" for callers that want to know it existed.
-    source: Option<Vec<u8>>,
 }
 
 impl Rtf {
     /// Reads an RTF stream from memory.
     pub fn parse(bytes: &[u8]) -> Result<Self, RtfError> {
-        let parsed = read::read(bytes)?;
-        Ok(Self {
-            document: parsed.document,
-            preamble: parsed.preamble,
-            snippets: parsed.snippets,
-            header_snippets: parsed.header_snippets,
-            stylesheet_extras: parsed.stylesheet_extras,
-            warnings: parsed.warnings,
-            source: Some(bytes.to_vec()),
-        })
+        read::read(bytes)
     }
 
     /// Reads an RTF file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RtfError> {
-        let bytes = std::fs::read(path)?;
-        Self::parse(&bytes)
+        Self::parse(&std::fs::read(path)?)
     }
 
     /// Wraps a document for export. The first save writes a complete RTF stream.
@@ -204,7 +192,6 @@ impl Rtf {
             header_snippets: HashMap::new(),
             stylesheet_extras: Vec::new(),
             warnings: Vec::new(),
-            source: None,
         }
     }
 
@@ -218,30 +205,15 @@ impl Rtf {
         self.document = document;
     }
 
-    pub fn into_document(self) -> Document {
-        self.document
-    }
-
     /// Non-fatal things noticed while reading (code-page fallbacks, flattened lines, cached
     /// fields and the like).
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
 
-    /// The original source stream, when this value was parsed from one.
-    pub fn source(&self) -> Option<&[u8]> {
-        self.source.as_deref()
-    }
-
     /// Writes the document as an RTF 1.9.1 stream.
     pub fn to_bytes(&self) -> Result<Vec<u8>, RtfError> {
-        write::build(
-            &self.document,
-            &self.preamble,
-            &self.snippets,
-            &self.header_snippets,
-            &self.stylesheet_extras,
-        )
+        Ok(write::build(self))
     }
 
     /// Writes the document to a file.

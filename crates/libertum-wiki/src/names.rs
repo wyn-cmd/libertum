@@ -48,8 +48,7 @@ const NOT_PEOPLE_PREFIXES: &[&str] = &[
 ///   tells two characters of one name apart.
 pub fn ao3_name(title: &str, fandom: &str) -> Option<String> {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    if title.is_empty() || title.chars().count() > 80 || title.contains('/') || title.contains('#')
-    {
+    if title.is_empty() || title.chars().count() > 80 || title.contains(['/', '#']) {
         return None;
     }
     let lower = title.to_lowercase();
@@ -62,17 +61,15 @@ pub fn ao3_name(title: &str, fandom: &str) -> Option<String> {
         return None;
     }
     let (stem, qualifier) = match title.strip_suffix(')').and_then(|t| t.rsplit_once(" (")) {
-        Some((stem, qualifier)) if !stem.trim().is_empty() => {
-            (stem.trim().to_owned(), Some(qualifier.trim().to_owned()))
-        }
-        _ => (title.clone(), None),
+        Some((stem, qualifier)) if !stem.trim().is_empty() => (stem.trim(), Some(qualifier.trim())),
+        _ => (title.as_str(), None),
     };
     // "Last, First" with exactly one comma.
     let stem = match stem.split_once(", ") {
         Some((last, first)) if !first.contains(',') && !last.is_empty() && !first.is_empty() => {
             format!("{first} {last}")
         }
-        _ => stem,
+        _ => stem.to_owned(),
     };
     if stem.contains(',') || stem.chars().all(|c| !c.is_alphabetic()) {
         return None;

@@ -372,7 +372,7 @@ impl BorderStyle {
         }
     }
 
-    /// The line width this preset draws; zero for none.
+    /// The line width this preset draws. Zero for none.
     pub fn width(self) -> f32 {
         match self {
             Self::None => 0.0,
@@ -496,7 +496,7 @@ impl Units {
     }
 
     /// Guess from a POSIX-style locale name such as `en_US.UTF-8`. The United States, Liberia
-    /// and Myanmar use imperial measures; everything else (and anything unrecognised) is
+    /// and Myanmar use imperial measures. Everything else (and anything unrecognised) is
     /// metric, which is the default.
     pub fn from_locale(locale: &str) -> Self {
         let region = locale
@@ -928,7 +928,7 @@ impl Field {
         }
     }
 
-    /// Current value in the displayed unit; `None` when the selection is mixed.
+    /// Current value in the displayed unit. `None` when the selection is mixed.
     pub fn get(self, state: &AppState) -> Option<f32> {
         let f = &state.format;
         let d = &state.document;
@@ -1052,7 +1052,7 @@ pub struct FindState {
     pub replace: String,
     pub match_case: bool,
     pub whole_word: bool,
-    /// The match found last; Replace replaces it.
+    /// The match found last. Replace replaces it.
     pub last: Option<libertum_editor::SearchMatch>,
     /// How many times the query occurs in the document and which occurrence `last` is
     /// (1-based), shown in the bar as "3 of 17".
@@ -1092,7 +1092,7 @@ pub struct AppState {
     pub document_pane: DocumentPane,
     /// Fraction of the sidebar width currently shown, 0.0 to 1.0 (animated).
     pub sidebar_open: f32,
-    /// When the current slide started and from which fraction; `None` when settled.
+    /// When the current slide started and from which fraction. `None` when settled.
     pub sidebar_anim: Option<(Instant, f32)>,
     pub show_word_count: bool,
     pub open_menu: Option<Menu>,
@@ -1252,7 +1252,7 @@ impl AppState {
         self.sidebar_open = if self.sidebar_visible { 1.0 } else { 0.0 };
     }
 
-    /// Advance the slide animation; returns `true` while it is still running.
+    /// Advance the slide animation. Returns `true` while it is still running.
     pub fn tick_sidebar(&mut self, now: Instant) -> bool {
         let Some((start, from)) = self.sidebar_anim else {
             return false;

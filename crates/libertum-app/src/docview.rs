@@ -3,9 +3,9 @@
 //!
 //! Threading model (Phase 0):
 //! - the UI thread never locks the layout state. It reads page hashes from [`PageMap`] and
-//!   page bitmaps from the handle cache, both behind short-lived mutexes;
+//!   page bitmaps from the handle cache, both behind short-lived mutexes,
 //! - a *paginator* thread paginates the rest of the document in small chunks, taking the
-//!   layout write lock per chunk and publishing page hashes to the [`PageMap`];
+//!   layout write lock per chunk and publishing page hashes to the [`PageMap`],
 //! - a *render worker* thread rasterises the pages the UI asked for (closest to the viewport
 //!   first). A page bitmap is cut into horizontal **strips** (bands) of under 2 MiB each and
 //!   every strip is cached under a hash of what it shows (see [`BandKey`]): after an edit only
@@ -14,7 +14,7 @@
 //!   created once per strip content and never per frame.
 //! - strips stay **under iced_wgpu's 2 MiB synchronous-upload limit**. Larger images are
 //!   uploaded on a background thread and draw *nothing* until the upload lands, which flashed
-//!   the canvas background after every edit and delayed each keystroke by a frame or more;
+//!   the canvas background after every edit and delayed each keystroke by a frame or more,
 //!   a small image is uploaded in the frame that first draws it. While a changed strip is
 //!   rendering, the page's previous strips stay visible underneath, so nothing flashes.
 
@@ -27,12 +27,12 @@ use std::time::{Duration, Instant};
 use iced::advanced::image::Handle;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use libertum_editor::{DocPosition, Editor, EditorError};
-use libertum_layout::spike::{CHARS_PER_PAGE, generate_model_document};
+use libertum_layout::spike::{CHARS_PER_PAGE, NoteSnapshot, generate_model_document};
 use libertum_layout::{
     CaretRect, LayoutOptions, LayoutState, PageGeometry, ParagraphSnapshot, SelectionRect,
     table_snapshots,
 };
-use libertum_model::{BlockId, ChangeSet, Document};
+use libertum_model::{BlockId, ChangeSet, Document, NoteKind};
 use libertum_render::{PageRenderer, page_pixel_size};
 
 use crate::perf;
@@ -45,7 +45,7 @@ const PAGINATE_CHUNK: usize = 4;
 const LARGE_DOC_PAGINATE_CHUNK: usize = 8;
 /// How often the paginator tells the UI that more pages exist. A message per 4-page chunk
 /// made the UI rebuild its page geometry thousands of times while a very long document
-/// paginated; 10 updates a second keep the scroll extent current without the quadratic work.
+/// paginated. 10 updates a second keep the scroll extent current without the quadratic work.
 const PAGINATION_NOTIFY: Duration = Duration::from_millis(100);
 /// Pages paginated synchronously on open and after a page-setup change, so the first
 /// screenful can be drawn before the background pass catches up.
@@ -53,6 +53,8 @@ const FIRST_SCREEN_PAGES: usize = 4;
 /// A change to more paragraphs than this is not repaginated on the UI thread: the new
 /// snapshots go in at once and the background pass rebuilds the pages (about 20 pages' worth).
 const BULK_PARAGRAPHS: usize = 200;
+/// The same for paragraphs added to or removed from a document with tables.
+const BULK_ABOVE_TABLES: usize = 2;
 /// Pending render requests from the previous frame are kept when they are this many pages
 /// from the new visible range, so fast scrolling has a backlog the worker can chew through.
 const PENDING_MARGIN: usize = 8;
@@ -60,7 +62,7 @@ const PENDING_MARGIN: usize = 8;
 const PENDING_MAX: usize = 32;
 /// Pages on either side of the viewport whose strip plans are kept. A plan is small, and
 /// keeping a margin means scrolling back finds its strips in the handle cache (the plan's
-/// keys still match); plans further away are forgotten so the map cannot grow with every
+/// keys still match). Plans further away are forgotten so the map cannot grow with every
 /// page ever visited. Looking up a page with no current plan has to scan the map.
 const PLAN_MARGIN: usize = 128;
 /// Pages either side of the ones the view asks for whose strips stay cached once it moves
@@ -72,7 +74,7 @@ const KEEP_PAGES: usize = 15;
 /// a millisecond or two, so far fewer need to stay in memory.
 const LITE_KEEP_PAGES: usize = 6;
 /// The previous plan at the same scale (the page as it was before an edit) stands in for the
-/// current one when at least this much of the page is cached; below it, any other plan that
+/// current one when at least this much of the page is cached. Below it, any other plan that
 /// covers more is used instead.
 const SAME_SCALE_COVERAGE: f32 = 0.5;
 /// Pages at each end of the document kept rendered sharp, so dragging the scroll bar to the
@@ -80,21 +82,19 @@ const SAME_SCALE_COVERAGE: f32 = 0.5;
 const PIN_ENDS: usize = 2;
 /// The chapter and table-of-contents pages kept as reduced pictures, nearest to the reader
 /// first: a jump from the Headers pane or a contents entry lands on a page already there
-/// while the sharp one renders. The count bounds the memory: about 3 MB each at 2/3 scale on
-/// a 1,115 px wide page (6.7 MB sharp), so 30 and the sharp ends come to about 117 MB, inside
-/// [`PIN_BUDGET_BYTES`] with room to spare. Raise the count only with that budget.
+/// while the sharp one renders. About 3 MB each at 2/3 scale on a 1,115 px wide page (6.7 MB
+/// sharp). Fewer are kept when the cache has no room for this many.
 pub const PIN_CHAPTERS: usize = 30;
 /// Smaller background pin budget for large documents (>= 100 pages) on battery so distant
 /// chapters are not pre-rasterised while writing.
 pub const LARGE_DOC_PIN_CHAPTERS: usize = 8;
 /// The scale of a pinned chapter page against the sharp one (four ninths of the pixels).
 const PIN_FACTOR: f32 = 2.0 / 3.0;
-/// Pinned strips are only exempt from eviction while they total no more than this, so a very
-/// large screen cannot let them crowd out the pages being read. The strip cache holds 200 MB,
-/// so this leaves at least 72 MB for the pages around the view.
-const PIN_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// Cache space left out of the plan in [`PageSource::request_tiered`]: the blank strips every
+/// page shares, and rounding.
+const SPARE_BYTES: usize = 2 * SYNC_UPLOAD_BYTES as usize;
 /// Cap on cached strip bitmaps (bytes of RGBA). A 600 MB working-set ceiling
-/// (2026-11-09); this leaves room for the layout caches and iced's GPU atlas.
+/// (2026-11-09). This leaves room for the layout caches and iced's GPU atlas.
 const HANDLE_CACHE_BYTES: usize = 200 * 1024 * 1024;
 /// The strip cache's cap in the lightweight (focus) view, for lower-end machines. Strips are
 /// cheap to draw again, and focus mode has no thumbnails or chapter list to feed.
@@ -264,7 +264,7 @@ pub fn preview_factor() -> f32 {
     })
 }
 
-/// The scale previews are rendered at when sharp pages are at `scale`; `None` with previews off.
+/// The scale previews are rendered at when sharp pages are at `scale`. `None` with previews off.
 fn preview_scale(scale: f32) -> Option<f32> {
     let f = preview_factor();
     (f > 0.0 && f < 1.0 && scale.is_finite() && scale > 0.0).then_some(scale * f)
@@ -376,7 +376,7 @@ fn layout_threads_for(pages: usize) -> usize {
 
 /// Layout options for a document opened in the app. `LIBERTUM_LAYOUT_THREADS=<n>` sets how
 /// many threads shape paragraphs ahead of pagination (0 or unset: up to 4 on AC, 2 on
-/// battery below 100 pages or 3 from 100 pages upward; 1: none), for measuring.
+/// battery below 100 pages or 3 from 100 pages upward. 1: none), for measuring.
 fn layout_options() -> LayoutOptions {
     LayoutOptions {
         threads: layout_threads_for(0),
@@ -518,15 +518,22 @@ impl PageMap {
             m.hashes
                 .push(state.page_content_hash(page).unwrap_or_default());
         }
-        for (page, slot) in m.hashes.iter_mut().enumerate().take(count) {
+        m.hashes.truncate(count);
+        m.complete = state.is_complete();
+        drop(m);
+        self.refresh_final(state);
+    }
+
+    /// Re-hashes the pages that show the page count or a table of contents entry, which an edit
+    /// anywhere can change.
+    fn refresh_final(&self, state: &LayoutState) {
+        for (page, slot) in lock(&self.0).hashes.iter_mut().enumerate() {
             if state.page_hash_needs_final(page)
                 && let Some(hash) = state.page_content_hash(page)
             {
                 *slot = hash;
             }
         }
-        m.hashes.truncate(count);
-        m.complete = state.is_complete();
     }
 }
 
@@ -721,7 +728,7 @@ struct CacheNode {
 
 /// LRU cache of strip image handles (PLAN §4.4 bitmap cache, per strip).
 /// Backed by a flat intrusive doubly-linked list so lookups, promotions and evictions are O(1)
-/// with no heap allocations, and tracks `pinned_bytes` incrementally so pin-budget checks are O(1).
+/// with no heap allocations.
 pub struct HandleCache {
     map: HashMap<BandKey, usize>,
     nodes: Vec<CacheNode>,
@@ -731,10 +738,12 @@ pub struct HandleCache {
     /// Least-recently-used node.
     tail: usize,
     bytes: usize,
-    pinned_bytes: usize,
+    /// What the cache may hold in this kind of view, and what it may hold now: more only when
+    /// the pages in view need it.
+    budget: usize,
     cap: usize,
     /// (page, scale bits) of strips that eviction and [`HandleCache::retain_pages`] leave
-    /// alone while they fit [`PIN_BUDGET_BYTES`].
+    /// alone. [`PageSource::queue_pins`] only pins what fits beside the pages near the view.
     pinned: std::collections::HashSet<(usize, u32)>,
 }
 
@@ -747,7 +756,7 @@ impl HandleCache {
             head: NONE_IDX,
             tail: NONE_IDX,
             bytes: 0,
-            pinned_bytes: 0,
+            budget: cap,
             cap,
             pinned: std::collections::HashSet::new(),
         }
@@ -791,37 +800,31 @@ impl HandleCache {
     }
 
     #[inline]
-    fn remove_node(&mut self, idx: usize) -> usize {
+    fn remove_node(&mut self, idx: usize) {
         self.unlink(idx);
         let key = self.nodes[idx].key;
         let bytes = self.nodes[idx].bytes;
         self.map.remove(&key);
         self.bytes -= bytes;
-        if Self::key_is_pinned(&self.pinned, &key) {
-            self.pinned_bytes -= bytes;
-        }
         self.free.push(idx);
-        bytes
     }
 
-    /// Changes the cap, dropping the least recently used strips (pinned ones last) to fit it.
-    fn resize(&mut self, cap: usize) {
-        self.cap = cap;
-        if self.bytes <= self.cap || self.map.len() <= 1 {
-            return;
-        }
+    /// Sets the cap to the budget, or to `needed` where that is more, and returns it.
+    fn make_room(&mut self, needed: usize) -> usize {
+        self.cap = self.budget.max(needed);
+        self.evict();
+        self.cap
+    }
+
+    /// Drops the least recently used strips until the cap holds, but never the newest strip or
+    /// a pinned one.
+    fn evict(&mut self) {
         let mut idx = self.tail;
-        while idx != NONE_IDX && self.bytes > self.cap && self.map.len() > 1 {
+        while self.bytes > self.cap && idx != self.head {
             let prev = self.nodes[idx].prev;
             if !self.is_pinned(&self.nodes[idx].key) {
                 self.remove_node(idx);
             }
-            idx = prev;
-        }
-        let mut idx = self.tail;
-        while idx != NONE_IDX && self.bytes > self.cap && self.map.len() > 1 {
-            let prev = self.nodes[idx].prev;
-            self.remove_node(idx);
             idx = prev;
         }
     }
@@ -834,38 +837,11 @@ impl HandleCache {
         self.head = NONE_IDX;
         self.tail = NONE_IDX;
         self.bytes = 0;
-        self.pinned_bytes = 0;
-    }
-
-    /// Replaces the set of pinned (page, scale) pairs.
-    fn set_pinned(&mut self, pinned: std::collections::HashSet<(usize, u32)>) {
-        self.pinned = pinned;
-        let mut held = 0usize;
-        let mut idx = self.head;
-        while idx != NONE_IDX {
-            if Self::key_is_pinned(&self.pinned, &self.nodes[idx].key) {
-                held += self.nodes[idx].bytes;
-            }
-            idx = self.nodes[idx].next;
-        }
-        self.pinned_bytes = held;
-    }
-
-    #[inline]
-    fn key_is_pinned(pinned: &std::collections::HashSet<(usize, u32)>, key: &BandKey) -> bool {
-        key.page != BLANK_BAND_PAGE && pinned.contains(&(key.page, key.scale_bits))
     }
 
     #[inline]
     fn is_pinned(&self, key: &BandKey) -> bool {
-        Self::key_is_pinned(&self.pinned, key)
-    }
-
-    /// Whether pins are honoured: the pinned strips held fit their budget.
-    #[inline]
-    fn pins_honoured(&self) -> bool {
-        // Never let pins take more than half the cache, or pages in view get evicted as fast as they are drawn
-        self.pinned_bytes <= PIN_BUDGET_BYTES.min(self.cap / 2)
+        key.page != BLANK_BAND_PAGE && self.pinned.contains(&(key.page, key.scale_bits))
     }
 
     pub fn contains(&self, key: &BandKey) -> bool {
@@ -880,17 +856,11 @@ impl HandleCache {
     }
 
     fn insert(&mut self, key: BandKey, handle: Handle, bytes: usize) {
-        let pinned = self.is_pinned(&key);
-        let idx = if let Some(&existing) = self.map.get(&key) {
-            let old_bytes = self.nodes[existing].bytes;
+        if let Some(&existing) = self.map.get(&key) {
+            self.bytes = self.bytes - self.nodes[existing].bytes + bytes;
             self.nodes[existing].handle = handle;
             self.nodes[existing].bytes = bytes;
-            self.bytes = self.bytes - old_bytes + bytes;
-            if pinned {
-                self.pinned_bytes = self.pinned_bytes - old_bytes + bytes;
-            }
             self.move_to_front(existing);
-            existing
         } else {
             let node = CacheNode {
                 key,
@@ -910,43 +880,48 @@ impl HandleCache {
             self.push_front(idx);
             self.map.insert(key, idx);
             self.bytes += bytes;
-            if pinned {
-                self.pinned_bytes += bytes;
-            }
-            idx
-        };
-        if self.bytes > self.cap && self.map.len() > 1 {
-            let honour = self.pins_honoured();
-            let mut victim = self.tail;
-            while victim != NONE_IDX && self.bytes > self.cap && self.map.len() > 1 {
-                let prev = self.nodes[victim].prev;
-                if victim != idx && !(honour && self.is_pinned(&self.nodes[victim].key)) {
-                    self.remove_node(victim);
-                }
-                victim = prev;
-            }
         }
+        self.evict();
+    }
+
+    /// Adds the strips just drawn for `page` and drops those of its earlier versions at this
+    /// scale. Nothing asks for them again, and being newer than the pages around the view they
+    /// would push those out of a full cache first.
+    fn store(
+        &mut self,
+        page: usize,
+        scale: f32,
+        plan: &BandPlan,
+        strips: Vec<(BandKey, Handle, usize)>,
+    ) {
+        let bits = scale.to_bits();
+        self.retain(|_, key| key.page != page || key.scale_bits != bits || plan.keys.contains(key));
+        for (key, handle, bytes) in strips {
+            self.insert(key, handle, bytes);
+        }
+    }
+
+    /// Drops the strips `keep` refuses and returns the bytes freed.
+    fn retain(&mut self, keep: impl Fn(&Self, &BandKey) -> bool) -> usize {
+        let before = self.bytes;
+        let mut idx = self.tail;
+        while idx != NONE_IDX {
+            let prev = self.nodes[idx].prev;
+            if !keep(self, &self.nodes[idx].key) {
+                self.remove_node(idx);
+            }
+            idx = prev;
+        }
+        before - self.bytes
     }
 
     /// Drops the strips of pages outside `lo..=hi` and returns the bytes freed. Strips shared
     /// by every page (blank ones) stay. Eviction by age alone keeps a full cache of pages
     /// the view left long ago for as long as the document is open.
     fn retain_pages(&mut self, lo: usize, hi: usize) -> usize {
-        let mut freed = 0;
-        let honour = self.pins_honoured();
-        let mut idx = self.tail;
-        while idx != NONE_IDX {
-            let prev = self.nodes[idx].prev;
-            let key = self.nodes[idx].key;
-            let keep = key.page == BLANK_BAND_PAGE
-                || (lo..=hi).contains(&key.page)
-                || (honour && Self::key_is_pinned(&self.pinned, &key));
-            if !keep {
-                freed += self.remove_node(idx);
-            }
-            idx = prev;
-        }
-        freed
+        self.retain(|cache, key| {
+            key.page == BLANK_BAND_PAGE || (lo..=hi).contains(&key.page) || cache.is_pinned(key)
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -1022,8 +997,8 @@ struct Queue {
     /// rendered while a fast scroll holds the sharp pages back, and after them otherwise.
     preview: Vec<usize>,
     preview_scale: f32,
-    /// The pages in view at the last request. Ring pages (the others in `wanted`) wait while a
-    /// fast scroll runs.
+    /// The pages in view at the last request. Ring pages (the others in `wanted`), but for the
+    /// next one, wait while a fast scroll runs.
     visible: std::ops::Range<usize>,
     /// Ring pages that were rastered small (a lower tier) and get their sharp render when
     /// nothing else is waiting: (page, sharp scale), most urgent first.
@@ -1031,24 +1006,29 @@ struct Queue {
     /// Pinned pages still to render: the document's ends sharp, then chapter pages small.
     /// The last thing the worker does, and never during a fast scroll.
     pins: Vec<(usize, f32)>,
-    /// What `pins` was built for (sharp scale bits, pin epoch, pagination complete).
-    pin_key: Option<(u32, u64, bool)>,
-    /// The sharp scale of the last request, zero before the first.
-    pin_scale: f32,
+    /// What `pins` was built for, `None` before the first request.
+    pin_basis: Option<PinBasis>,
+    /// The chapter pages the reader might jump to, nearest first, as set by the app.
+    chapters: Vec<usize>,
     shutdown: bool,
 }
 
 /// What the render worker takes next. Sharp pages come first, unless `hold_sharp` (a fast
 /// scroll: they would be passed before they were looked at, so the CPU goes to previews).
 ///
-/// While `fast` (a fling) the pages around the view are not rastered either: only the pages in
-/// view are, and the ring catches up a moment after the scroll slows.
+/// While `fast` (a fling) only the pages in view are rastered, then the one about to scroll in:
+/// started when it shows, it would miss that frame. The rest of the ring catches up a moment
+/// after the scroll slows.
 fn next_job(q: &mut Queue, hold_sharp: bool, fast: bool) -> Option<(usize, f32)> {
     if !hold_sharp && !q.wanted.is_empty() {
         let at = if fast {
-            q.wanted
-                .iter()
-                .position(|(page, _)| q.visible.contains(page))
+            let next = match q.dir {
+                1 => Some(q.visible.end),
+                -1 => q.visible.start.checked_sub(1),
+                _ => None,
+            };
+            let find = |wanted: &dyn Fn(usize) -> bool| q.wanted.iter().position(|j| wanted(j.0));
+            find(&|page| q.visible.contains(&page)).or_else(|| find(&|page| Some(page) == next))
         } else {
             Some(0)
         };
@@ -1069,12 +1049,16 @@ fn next_job(q: &mut Queue, hold_sharp: bool, fast: bool) -> Option<(usize, f32)>
     None
 }
 
-/// The chapter pages the reader might jump to, as set by the app.
-#[derive(Default)]
-struct Pins {
-    chapters: Vec<usize>,
-    /// Changes with `chapters`, so a queue built for older ones is rebuilt.
-    epoch: u64,
+/// What decides which pages are pinned, beside the chapters.
+#[derive(Clone, Copy, PartialEq)]
+struct PinBasis {
+    /// The sharp scale, and the bytes of a page at it.
+    scale: f32,
+    page_bytes: usize,
+    /// Bytes of the cache the pins may fill.
+    room: usize,
+    /// Pagination is done, so the last page is known.
+    complete: bool,
 }
 
 #[derive(Default)]
@@ -1097,7 +1081,6 @@ pub struct PageSource {
     plans: Arc<Mutex<Plans>>,
     queue: Arc<RenderQueue>,
     pace: Arc<Pace>,
-    pins: Arc<Mutex<Pins>>,
 }
 
 /// One strip to draw: its image and its vertical extent as fractions of the page height.
@@ -1133,10 +1116,12 @@ impl PageSource {
             .store(started, std::sync::atomic::Ordering::Release);
     }
 
-    /// Whether the last frame was drawn after every strip announced so far was in the cache.
-    pub fn ready_strips_are_drawn(&self) -> bool {
+    /// Tells whether the last frame was drawn after every strip announced so far was in the cache.
+    /// It can outlive the document without keeping its strips in memory.
+    pub fn ready_strips_are_drawn(&self) -> impl Fn() -> bool + Send + 'static + use<> {
         use std::sync::atomic::Ordering::Acquire;
-        self.queue.drawn.load(Acquire) >= self.queue.ready.load(Acquire)
+        let queue = self.queue.clone();
+        move || queue.drawn.load(Acquire) >= queue.ready.load(Acquire)
     }
 
     /// Whether a laid-out page still has strips to render at `scale`.
@@ -1237,86 +1222,73 @@ impl PageSource {
         out
     }
 
-    fn pin_key(&self, scale: f32) -> (u32, u64, bool) {
-        (
-            scale.to_bits(),
-            lock(&self.pins).epoch,
-            self.pages.is_complete(),
-        )
-    }
-
-    /// Rebuilds the pinned pages for sharp scale `scale`: the first and last pages of the
-    /// document sharp (the last only once pagination is done, or it is a guess), and the
-    /// chapter pages at [`PIN_FACTOR`] of it. Marks them in the cache and queues those not
-    /// yet drawn.
-    fn queue_pins(&self, q: &mut Queue, scale: f32) {
-        if !scale.is_finite() || scale <= 0.0 {
+    /// Rebuilds the pinned pages for [`Queue::pin_basis`]: the first and last pages of the
+    /// document sharp (the last only once pagination is done, or it is a guess), then the
+    /// chapter pages at [`PIN_FACTOR`] of it, as far as there is room. Marks them in the cache
+    /// and queues those not yet drawn.
+    fn queue_pins(&self, q: &mut Queue) {
+        let Some(basis) = q.pin_basis else {
             return;
-        }
+        };
         let known = self.pages.known_pages();
         let mut ends: Vec<usize> = (0..PIN_ENDS.min(known)).collect();
-        if self.pages.is_complete() {
+        if basis.complete {
             let from = known.saturating_sub(PIN_ENDS).max(ends.len());
             ends.extend(from..known);
         }
-        let low = scale * PIN_FACTOR;
-        let chapters = lock(&self.pins).chapters.clone();
-        let mut keep = std::collections::HashSet::new();
+        let small = (basis.page_bytes as f32 * PIN_FACTOR * PIN_FACTOR) as usize;
+        let ends = ends.iter().map(|&p| (p, basis.scale, basis.page_bytes));
+        let chapters = q.chapters.iter().filter(|&&p| p < known);
+        let chapters = chapters.map(|&p| (p, basis.scale * PIN_FACTOR, small));
+        let mut room = basis.room;
+        let mut pinned = std::collections::HashSet::new();
         let mut jobs = Vec::new();
-        for page in ends {
-            keep.insert((page, scale.to_bits()));
+        for (page, scale, bytes) in ends.chain(chapters) {
+            if bytes > room {
+                continue;
+            }
+            room -= bytes;
+            pinned.insert((page, scale.to_bits()));
             if !self.has_exact(page, scale) {
                 jobs.push((page, scale));
             }
         }
-        for page in chapters.into_iter().filter(|&p| p < known) {
-            keep.insert((page, low.to_bits()));
-            if !self.has_exact(page, low) {
-                jobs.push((page, low));
-            }
-        }
-        lock(&self.cache).set_pinned(keep);
+        lock(&self.cache).pinned = pinned;
         q.pins = jobs;
-        q.pin_scale = scale;
     }
 
     /// Switches the strip memory between the normal and the lightweight (focus) budget. The
     /// strips held were drawn the other way, so they are let go rather than left to age out.
     pub fn set_lite_budget(&self, on: bool) {
+        lock(&self.queue.inner).pin_basis = None;
         let mut cache = lock(&self.cache);
         cache.clear();
-        cache.resize(if on {
+        cache.budget = if on {
             LITE_HANDLE_CACHE_BYTES
         } else {
             HANDLE_CACHE_BYTES
-        });
+        };
+        cache.cap = cache.budget;
     }
 
     /// Sets the chapter and table-of-contents pages to keep as small pictures, nearest the
-    /// reader first (at most [`PIN_CHAPTERS`] are used). They are drawn when the worker has
-    /// nothing else to do, and stay in the cache until the set changes.
+    /// reader first (at most [`PIN_CHAPTERS`] are used, fewer if the cache is short of room).
+    /// They are drawn when the worker has nothing else to do, and stay in the cache until the
+    /// set changes.
     pub fn set_chapter_pins(&self, mut pages: Vec<usize>) {
         pages.truncate(PIN_CHAPTERS);
-        {
-            let mut pins = lock(&self.pins);
-            if pins.chapters == pages {
-                return;
-            }
-            tracing::info!(pages = pages.len(), "chapter pages pinned");
-            pins.chapters = pages;
-            pins.epoch += 1;
-        }
         let mut q = lock(&self.queue.inner);
-        q.pin_key = None;
-        if q.pin_scale > 0.0 {
-            let scale = q.pin_scale;
-            self.queue_pins(&mut q, scale);
-            q.pin_key = Some(self.pin_key(scale));
-            self.queue.wake.notify_one();
+        if q.chapters == pages {
+            return;
         }
+        tracing::info!(pages = pages.len(), "chapter pages pinned");
+        q.chapters = pages;
+        self.queue_pins(&mut q);
+        self.queue.wake.notify_one();
     }
 
-    /// True when every strip of the page's current content is cached at `scale`.
+    /// True when every strip of the page's current content is cached at `scale`. Marks them as
+    /// recently used, so the pages the view asks for are never the ones evicted.
     fn has_exact(&self, page: usize, scale: f32) -> bool {
         let Some(hash) = self.pages.hash(page) else {
             return false;
@@ -1325,8 +1297,8 @@ impl PageSource {
         let Some(plan) = plans.current(page, scale, hash) else {
             return false;
         };
-        let cache = lock(&self.cache);
-        plan.keys.iter().all(|k| cache.contains(k))
+        let mut cache = lock(&self.cache);
+        plan.keys.iter().all(|k| cache.get(k).is_some())
     }
 
     /// Updates the render worker's to-do list. `pages` is most urgent first. Pages that are
@@ -1345,19 +1317,25 @@ impl PageSource {
     /// rendered before the page behind.
     #[cfg(test)]
     pub fn request(&self, pages: &[usize], scale: f32) {
-        self.request_tiered(pages, scale, 0..usize::MAX, scale);
+        self.request_tiered(pages, scale, 0..usize::MAX, scale, 0);
     }
 
     /// Like [`PageSource::request`], but pages outside `visible` (the ring rendered ahead and
     /// behind the view) are rastered at `ring_scale`, normally lower than `scale`: they are
     /// stretched until the page scrolls in and its sharp strips replace them. Pages in view are
     /// always requested at `scale`.
+    ///
+    /// The cache is planned here, before anything is drawn, at `page_bytes` for a sharp page:
+    /// the pages in view always fit, then come the ring pages there is room for, nearest first,
+    /// and pins fill at most half the cache from what is left. Drawing more than fits would
+    /// evict pages that the next request, one keystroke later, draws again.
     pub fn request_tiered(
         &self,
         pages: &[usize],
         scale: f32,
         visible: std::ops::Range<usize>,
         ring_scale: f32,
+        page_bytes: usize,
     ) {
         if pages.is_empty() {
             return;
@@ -1369,14 +1347,8 @@ impl PageSource {
         // The most urgent page (the current one) is first.
         let centre = pages[0];
         let mut q = lock(&self.queue.inner);
-        // Before the trim below, so what is pinned at this scale survives it.
-        let pin_key = self.pin_key(scale);
-        let pins_changed = q.pin_key != Some(pin_key);
-        if pins_changed {
-            self.queue_pins(&mut q, scale);
-            q.pin_key = Some(pin_key);
-        }
-        if q.span != Some((lo, hi)) {
+        let moved = q.span != Some((lo, hi));
+        if moved {
             if let Some((old_lo, old_hi)) = q.span {
                 match (lo + hi).cmp(&(old_lo + old_hi)) {
                     std::cmp::Ordering::Greater => q.dir = 1,
@@ -1386,13 +1358,57 @@ impl PageSource {
             }
             q.span = Some((lo, hi));
             self.pace.moved();
+        }
+        let dir = q.dir;
+        let mut pages = pages.to_vec();
+        if dir != 0 {
+            // Pages in view from the current one outwards, then the ring outwards from the view.
+            pages.sort_by_key(|&p| {
+                let outside = visible.start.saturating_sub(p) + (p + 1).saturating_sub(visible.end);
+                let behind = (dir > 0 && p < centre) || (dir < 0 && p > centre);
+                (outside, outside > 0 && behind, p.abs_diff(centre), behind)
+            });
+        }
+        let asked = pages.len();
+        // With previews on, each page is held at the preview's scale too.
+        let each = page_bytes + (page_bytes as f32 * preview_factor().powi(2)) as usize;
+        let in_view = pages.iter().filter(|p| visible.contains(p)).count() * each;
+        let cap = lock(&self.cache).make_room(in_view + SPARE_BYTES);
+        let mut room = cap - SPARE_BYTES - in_view;
+        pages.retain(|p| {
+            let ring = !visible.contains(p);
+            let fits = !ring || each <= room;
+            if ring && fits {
+                room -= each;
+            }
+            fits
+        });
+        let mut basis = PinBasis {
+            scale,
+            page_bytes,
+            room: room.min(cap / 2),
+            complete: self.pages.is_complete(),
+        };
+        // The number of pages in view changes at every page edge. Pins that gave way stay away
+        // until the page size changes, or a scroll would drop and redraw them at each one.
+        if let Some(old) = q.pin_basis
+            && (old.scale, old.page_bytes) == (scale, page_bytes)
+        {
+            basis.room = basis.room.min(old.room);
+        }
+        let pins_changed = q.pin_basis != Some(basis);
+        if pins_changed {
+            q.pin_basis = Some(basis);
+            self.queue_pins(&mut q);
+        }
+        if moved {
+            // After the pins are marked, so they survive it.
             let keep = if lite() { LITE_KEEP_PAGES } else { KEEP_PAGES };
             lock(&self.cache).retain_pages(lo.saturating_sub(keep), hi.saturating_add(keep));
         }
         self.pace.want(hi + 1);
-        let dir = q.dir;
         let behind = |p: usize| (dir > 0 && p < lo) || (dir < 0 && p > hi);
-        let mut wanted: Vec<(usize, f32)> = pages
+        let wanted: Vec<(usize, f32)> = pages
             .iter()
             .copied()
             .filter_map(|p| {
@@ -1402,8 +1418,8 @@ impl PageSource {
                     ring_scale
                 };
                 // A ring page already sharp (scrolled past, say) needs no reduced copy.
-                let done = self.has_exact(p, wanted_scale)
-                    || (wanted_scale != scale && self.has_exact(p, scale));
+                let done = self.has_exact(p, scale)
+                    || (wanted_scale != scale && self.has_exact(p, wanted_scale));
                 // With previews on, a ring page's reduced copy is its preview: rastering both
                 // would do the same job twice. Its sharp render comes at idle (`idle` below).
                 let preview_covers = wanted_scale != scale && preview_scale(scale).is_some();
@@ -1411,17 +1427,13 @@ impl PageSource {
                     .then_some((p, wanted_scale))
             })
             .collect();
-        if dir != 0 {
-            let behind_centre = |p: usize| (dir > 0 && p < centre) || (dir < 0 && p > centre);
-            wanted.sort_by_key(|&(p, _)| (p.abs_diff(centre), behind_centre(p)));
-        }
         // Previews: the same pages at a fraction of the scale, which cost little, so a page
         // that scrolls in before its sharp strips are ready has something to show. While a
         // fast scroll runs, the pages beyond the ring in the direction of travel get one too.
         let preview_at = preview_scale(scale);
         let mut previews: Vec<usize> = Vec::new();
         if let Some(at) = preview_at {
-            previews.extend_from_slice(pages);
+            previews.extend_from_slice(&pages);
             if self.pace.fast() {
                 if dir > 0 {
                     previews.extend(hi + 1..=hi + PREVIEW_AHEAD);
@@ -1430,10 +1442,6 @@ impl PageSource {
                 }
             }
             previews.retain(|&p| self.pages.hash(p).is_some() && !self.has_exact(p, at));
-            if dir != 0 {
-                let behind = |p: usize| (dir > 0 && p < centre) || (dir < 0 && p > centre);
-                previews.sort_by_key(|&p| (p.abs_diff(centre), behind(p)));
-            }
         }
         // Ring pages rastered small get their sharp render once the worker is free.
         let mut idle: Vec<(usize, f32)> = Vec::new();
@@ -1471,7 +1479,8 @@ impl PageSource {
         );
         let mut merged = wanted;
         for &(page, s) in &q.wanted {
-            if merged.len() >= PENDING_MAX {
+            // With no room for the whole ring there is none for older requests either.
+            if merged.len() >= PENDING_MAX || pages.len() < asked {
                 break;
             }
             if (s == scale || s == ring_scale)
@@ -1504,7 +1513,7 @@ static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The open document: the model, the editor, paginated layout and the render pipeline.
 pub struct DocView {
-    /// Identifies this open document to MCP clients; a different document gets a different id.
+    /// Identifies this open document to MCP clients. A different document gets a different id.
     id: u64,
     pub source: PageSource,
     /// The page geometry currently laid out, derived from the document's page setup.
@@ -1521,14 +1530,14 @@ pub struct DocView {
     /// Page count guess used for the scroll extent until pagination completes.
     pub estimated_pages: usize,
     /// Any page shows a `{pages}` field or a TOC entry, so an edit can change pages before
-    /// the one edited. Kept up to date cheaply; false on most documents.
+    /// the one edited. Kept up to date cheaply. False on most documents.
     final_page_fields: bool,
     queue: Arc<RenderQueue>,
     /// The model document and editor state. Owned by the UI thread.
     editor: Editor,
     /// Shared with the paginator and render worker.
     layout: Arc<SharedLayout>,
-    /// Where worker threads report; kept so a page-setup change can restart the paginator.
+    /// Where worker threads report. Kept so a page-setup change can restart the paginator.
     events: UnboundedSender<DocEvent>,
     /// Bumped to retire a running paginator before a new one starts.
     paginate_epoch: Arc<AtomicU64>,
@@ -1586,13 +1595,15 @@ impl Drop for DocView {
     fn drop(&mut self) {
         lock(&self.queue.inner).shutdown = true;
         self.queue.wake.notify_all();
+        // The page count of a document nobody has open is not worth finishing.
+        self.paginate_epoch.fetch_add(1, Ordering::AcqRel);
     }
 }
 
 impl DocView {
     /// Builds the 500-page demo document, paginates the first screenful synchronously and
     /// starts the background threads. Returns the receiver for [`DocEvent`]s.
-    /// The generated demo document: 500 pages, or `LIBERTUM_DEMO_PAGES` (1 to 5,000; the
+    /// The generated demo document: 500 pages, or `LIBERTUM_DEMO_PAGES` (1 to 5,000, the
     /// Phase 1 acceptance run uses 1,000). `LIBERTUM_HEADERS=1` gives it a running header and
     /// footer, for screenshots of the header and footer feature.
     pub fn open_demo() -> (Self, UnboundedReceiver<DocEvent>) {
@@ -1624,7 +1635,7 @@ impl DocView {
     }
 
     /// Opens `document` with layout options (from a template). The page geometry comes from
-    /// the document's page setup (section 0; every section shares it for now).
+    /// the document's page setup (section 0, every section shares it for now).
     pub fn open_with(
         document: Document,
         options: LayoutOptions,
@@ -1750,7 +1761,6 @@ impl DocView {
             plans: plans.clone(),
             queue: queue.clone(),
             pace,
-            pins: Arc::new(Mutex::new(Pins::default())),
         };
         (
             Self {
@@ -1770,7 +1780,7 @@ impl DocView {
                 events: tx,
                 paginate_epoch,
                 style_epoch: 0,
-                thumbs: libertum_render::PageRenderer::new(0),
+                thumbs: libertum_render::PageRenderer::new(),
                 page_views: Mutex::new(None),
                 players_cache: Mutex::new(None),
                 has_players,
@@ -1792,7 +1802,7 @@ impl DocView {
 
     /// Whether the text runs vertically, in columns from the right. The canvas, caret and
     /// selection rectangles and pointer positions this view deals in are on the sheet either
-    /// way; the layout underneath is turned a quarter turn.
+    /// way. The layout underneath is turned a quarter turn.
     pub fn is_vertical(&self) -> bool {
         self.layout
             .read()
@@ -1998,7 +2008,7 @@ impl DocView {
     }
 
     /// Turns the pageless view on or off. In the pageless view the document is one endless
-    /// column as wide as its own paper; off, it is pages as the document's page setup says.
+    /// column as wide as its own paper. Off, it is pages as the document's page setup says.
     ///
     /// The column width changes, so this is a whole-document action like a page-setup change:
     /// the first screenful is laid out here and the rest in the background.
@@ -2111,7 +2121,7 @@ impl DocView {
     }
 
     /// Applies a change set to the layout incrementally. Text-only edits replace the dirty
-    /// paragraphs; structural edits reconcile the paragraph list with the model in order.
+    /// paragraphs. Structural edits reconcile the paragraph list with the model in order.
     fn sync(&mut self, change: ChangeSet) {
         if change.is_empty() {
             return;
@@ -2143,6 +2153,10 @@ impl DocView {
                 self.layout.write().unwrap_or_else(|e| e.into_inner())
             });
             let pages_before = layout.page_count();
+            if layout.is_complete() {
+                // Should this edit drop pages, the scroll area keeps its length meanwhile.
+                self.estimated_pages = pages_before;
+            }
             // Where the first edited paragraph is before the edit lands: a paragraph that grows
             // can be pushed to the next page (widow/orphan or keep-together rules), and the page
             // it leaves has changed even though the paragraph is no longer on it.
@@ -2155,85 +2169,141 @@ impl DocView {
             // Structural edits can renumber lists after them.
             let mut relabel = change.structural;
             let mut lists_changed = false;
-            let mut tables_changed = false;
             // Set by an edit that re-paginated only up to a page it already had.
             let mut converged_to: Option<usize> = None;
             let mut min_stats_first: Option<usize> = None;
             let mut track_rebuilt = |rebuilt_to: &mut Option<usize>,
                                      stats: Option<libertum_layout::PaginationStats>,
                                      has_notes: bool| {
+                if let Some(s) = stats {
+                    let first = min_stats_first.map_or(s.first_page, |m| m.min(s.first_page));
+                    min_stats_first = Some(first);
+                }
                 *rebuilt_to = match (*rebuilt_to, stats) {
                     (Some(to), Some(s)) if s.converged && !has_notes => {
-                        min_stats_first =
-                            Some(min_stats_first.map_or(s.first_page, |m| m.min(s.first_page)));
                         Some(to.max(s.first_page + s.pages_rebuilt))
                     }
                     _ => None,
                 };
             };
+            // Whether pages past the edited one show other notes: later numbers move when a note
+            // comes, goes or changes kind, and endnotes are at the end of the document.
+            let renumbers = |old: &[NoteSnapshot], new: &[NoteSnapshot]| {
+                old.len() != new.len()
+                    || old.iter().zip(new).any(|(old, new)| {
+                        old.kind != new.kind
+                            || (old.kind == NoteKind::Endnote
+                                && (old.text != new.text || old.spans != new.spans))
+                    })
+            };
             if change.structural {
                 // Drop blocks the document no longer has, from the back.
-                // When the tables change `set_tables` below drops every page, so re-paginating
-                // after each paragraph that comes or goes (four for a new row, each from its
-                // page to the end of the document) is work thrown away.
                 let tables = if doc.has_tables() || !layout.tables().is_empty() {
                     table_snapshots(doc)
                 } else {
                     Vec::new()
                 };
-                tables_changed = tables != layout.tables();
-                let mut rebuilt_to = (!tables_changed).then_some(0usize);
-                let mut i = layout.paragraph_count();
-                while i > 0 {
-                    i -= 1;
-                    let id = layout.paragraphs()[i].id;
-                    if doc.paragraph(libertum_model::BlockId(id)).is_none() {
-                        if tables_changed {
-                            layout.remove_paragraph_unpaginated(i);
+                let id_at = |index: usize| Some(doc.paragraph_at(index)?.id.0);
+                let changed_table = layout.first_changed_table(&tables, id_at);
+                // Paragraphs come and go only between the start and the end that both lists
+                // share, so only that part is compared by id.
+                let (count, new_count) = (layout.paragraph_count(), doc.paragraph_count());
+                let same = |(old, id): &(&ParagraphSnapshot, BlockId)| old.id == id.0;
+                let before = layout.paragraphs().iter().zip(doc.paragraph_ids());
+                let before = before.take_while(same).count();
+                let after = layout.paragraphs().iter().rev();
+                let after = after.zip(doc.paragraph_ids().rev());
+                let after = after.take(count.min(new_count) - before);
+                let after = after.take_while(same).count();
+                let between = before..new_count - after;
+                // Each paragraph that comes or goes above a table moves all of its cells.
+                let few = if layout.tables().is_empty() {
+                    BULK_PARAGRAPHS
+                } else {
+                    BULK_ABOVE_TABLES
+                };
+                let bulk = changed_table.is_some()
+                    || change.dirty.len() > BULK_PARAGRAPHS
+                    || count.abs_diff(new_count) > few;
+                let mut rebuilt_to = (!bulk).then_some(0usize);
+                // The changed paragraphs on either side of it.
+                let mut beside: Vec<_> = change
+                    .dirty
+                    .iter()
+                    .filter_map(|id| Some((doc.index_of(*id)?, *id)))
+                    .filter(|(index, _)| !between.contains(index))
+                    .collect();
+                beside.sort_unstable();
+                if bulk {
+                    // A long paste, a deletion of many paragraphs, a change to a table, and
+                    // their undo: the list is rebuilt once and the background pass lays the pages
+                    // out, instead of re-paginating after each paragraph on this thread.
+                    let same_list = before == count && before == new_count;
+                    let (mut from, mut to) = (between.start, between.end);
+                    if let (Some((first, _)), Some((last, _))) = (beside.first(), beside.last()) {
+                        from = if same_list { *first } else { from.min(*first) };
+                        to = if same_list {
+                            last + 1
                         } else {
+                            to.max(last + 1)
+                        };
+                    }
+                    let replaced = from..count + to - new_count;
+                    let old: std::collections::HashMap<_, _> = layout.paragraphs()
+                        [replaced.clone()]
+                    .iter()
+                    .map(|p| (p.id, (p.list_label.clone(), p.upright)))
+                    .collect();
+                    let ids = doc.paragraph_ids().skip(from).take(to - from);
+                    let new = ids.filter_map(|id| doc.paragraph(id)).map(|p| {
+                        let mut snapshot = snap(p);
+                        if let Some((label, upright)) = old.get(&snapshot.id) {
+                            snapshot.list_label = label.clone();
+                            snapshot.upright = *upright;
+                        }
+                        snapshot
+                    });
+                    let first = changed_table.map_or(from, |table| table.min(from));
+                    layout.splice_deferred(replaced, new.collect(), tables, first);
+                    relayout = true;
+                } else {
+                    for i in (before..count - after).rev() {
+                        let id = layout.paragraphs()[i].id;
+                        if doc.paragraph(BlockId(id)).is_none() {
                             let had_notes = !layout.paragraphs()[i].notes.is_empty();
                             let stats = layout.remove_paragraph(i);
                             track_rebuilt(&mut rebuilt_to, stats, had_notes);
                         }
                     }
-                }
-                // Walk the document in order (table cell paragraphs included): replace dirty
-                // paragraphs, insert new blocks.
-                // Only paragraphs that are new or changed need a snapshot: building one for each
-                // of the others cost about 1.3 µs apiece (160 ms at 120,000 paragraphs) and the
-                // result was thrown away. `relabel` is already set for a structural edit.
-                for (index, id) in doc.paragraph_ids().enumerate() {
-                    let same = layout.paragraphs().get(index).map(|s| s.id) == Some(id.0);
-                    if same && !change.dirty.contains(&id) {
-                        continue;
+                    // Insert the new paragraphs in order (those in table cells included), then
+                    // replace the changed ones. The rest need no snapshot. `relabel` is already
+                    // set for a structural edit.
+                    let inside = doc.paragraph_ids().enumerate();
+                    let inside = inside.skip(between.start).take(between.len());
+                    for (index, id) in inside.chain(beside) {
+                        let same = layout.paragraphs().get(index).map(|s| s.id) == Some(id.0);
+                        if same && !change.dirty.contains(&id) {
+                            continue;
+                        }
+                        let Some(p) = doc.paragraph(id) else {
+                            continue;
+                        };
+                        let mut snapshot = snap(p);
+                        let mut notes = !snapshot.notes.is_empty();
+                        if let Some(old) = layout.paragraphs().get(index)
+                            && old.id == snapshot.id
+                        {
+                            snapshot.list_label = old.list_label.clone();
+                            notes = renumbers(&old.notes, &snapshot.notes);
+                        }
+                        if same {
+                            let stats = layout.replace_paragraph(index, snapshot);
+                            track_rebuilt(&mut rebuilt_to, stats, notes);
+                        } else {
+                            let s = layout.insert_paragraph(index, snapshot);
+                            track_rebuilt(&mut rebuilt_to, Some(s), notes);
+                        }
                     }
-                    let Some(p) = doc.paragraph(id) else {
-                        continue;
-                    };
-                    let mut snapshot = snap(p);
-                    let mut notes = !snapshot.notes.is_empty();
-                    if let Some(old) = layout.paragraphs().get(index)
-                        && old.id == snapshot.id
-                    {
-                        relabel |= old.list != snapshot.list;
-                        snapshot.list_label = old.list_label.clone();
-                        notes |= !old.notes.is_empty();
-                    }
-                    if same {
-                        let stats = layout.replace_paragraph(index, snapshot);
-                        track_rebuilt(&mut rebuilt_to, stats, notes);
-                    } else if tables_changed {
-                        layout.insert_paragraph_unpaginated(index, snapshot);
-                    } else {
-                        let s = layout.insert_paragraph(index, snapshot);
-                        track_rebuilt(&mut rebuilt_to, Some(s), notes);
-                    }
-                }
-                // A table's structure may have changed (insert, delete, replace). Rebuilding
-                // the snapshots is O(paragraphs) and only happens on structural edits.
-                if tables_changed {
-                    layout.set_tables(tables);
-                    relayout = true;
                 }
                 converged_to = rebuilt_to;
             } else if change.dirty.len() > BULK_PARAGRAPHS {
@@ -2265,7 +2335,7 @@ impl DocView {
                             // Typing in a list item keeps its number; a list change renumbers.
                             relabel |= old.list != snapshot.list;
                             snapshot.list_label = old.list_label.clone();
-                            notes |= !old.notes.is_empty();
+                            notes = renumbers(&old.notes, &snapshot.notes);
                         }
                         let stats = perf::timed("sync.replace", || {
                             layout.replace_paragraph(index, snapshot)
@@ -2369,7 +2439,10 @@ impl DocView {
             if relayout {
                 // The first screenful is laid out here so the canvas has something to draw
                 // straight away; the background pass catches up.
-                layout.paginate_until(FIRST_SCREEN_PAGES);
+                // It starts where the edit is: the pages before it still stand.
+                let kept = layout.page_count();
+                min_stats_first = Some(min_stats_first.map_or(kept, |first| first.min(kept)));
+                layout.paginate_until(kept + FIRST_SCREEN_PAGES);
             }
             let pages_after = layout.page_count();
             let page_after = change
@@ -2394,12 +2467,8 @@ impl DocView {
             // could have moved, or layout-wide structure/styles changed. When `to` is `None`
             // (for example, typing on the document's last page), `refresh_range` still starts
             // at `first_page` and only hashes through the end.
-            let whole_document = change.sections
-                || change.all_styles
-                || !change.styles.is_empty()
-                || tables_changed
-                || lists_changed
-                || (self.final_page_fields && (pages_after != pages_before || toc_stale));
+            let whole_document =
+                change.sections || change.all_styles || !change.styles.is_empty() || lists_changed;
             perf::timed("sync.hashes", || {
                 if whole_document {
                     self.source.pages.refresh(&layout);
@@ -2407,6 +2476,9 @@ impl DocView {
                     // One page of slack past where re-pagination stopped. An edit on the first
                     // page starts at page 0 too, and still stops where re-pagination did.
                     self.source.pages.refresh_range(&layout, first_page, to);
+                    if self.final_page_fields && (pages_after != pages_before || toc_stale) {
+                        self.source.pages.refresh_final(&layout);
+                    }
                 }
             });
         }
@@ -2785,7 +2857,7 @@ impl DocView {
     }
 
     /// The highlight rectangles of the part of the selection on `pages` only. The canvas
-    /// asks for this every frame; with the whole of a long document selected, walking every
+    /// asks for this every frame. With the whole of a long document selected, walking every
     /// selected paragraph took a layout per paragraph each time (and starved the paginator).
     pub fn selection_rects_on(&self, pages: std::ops::Range<usize>) -> Vec<SelectionRect> {
         self.selection_rects_within(Some(pages))
@@ -2868,7 +2940,7 @@ impl DocView {
     }
 
     /// Whether a page point lies on the selected text. A right-click there keeps the selection
-    /// for the menu (as in a word processor); one anywhere else moves the caret first.
+    /// for the menu (as in a word processor). One anywhere else moves the caret first.
     pub fn pointer_in_selection(&self, page: usize, x_pt: f32, y_pt: f32) -> bool {
         self.selection_rects_on(page..page + 1).iter().any(|r| {
             r.page == page
@@ -3232,12 +3304,14 @@ fn spawn_render_worker(
                 let lite = lite();
                 renderer.set_lite(lite);
                 let plan_changed;
+                let plan;
                 let mut raw: Vec<(BandKey, u32, u32, Vec<u8>)> = Vec::new();
                 {
                     let st = layout.read().unwrap_or_else(|e| e.into_inner());
-                    let Some(plan) = plan_bands_for(&st, page, scale, theme, lite) else {
+                    let Some(new) = plan_bands_for(&st, page, scale, theme, lite) else {
                         continue;
                     };
+                    plan = new;
                     plan_changed = lock(&plans).set(page, scale, plan.clone());
                     let missing: Vec<(usize, BandKey)> = {
                         let c = lock(&cache);
@@ -3261,7 +3335,7 @@ fn spawn_render_worker(
                         }
                     }
                 }
-                if !raw.is_empty() {
+                if plan_changed || !raw.is_empty() {
                     let prepared: Vec<(BandKey, Handle, usize)> = raw
                         .into_iter()
                         .map(|(key, w, h, mut pixels)| {
@@ -3271,11 +3345,8 @@ fn spawn_render_worker(
                             (key, Handle::from_rgba(w, h, pixels), bytes)
                         })
                         .collect();
-                    let mut c = lock(&cache);
-                    for (key, handle, bytes) in prepared {
-                        c.insert(key, handle, bytes);
-                        rendered += 1;
-                    }
+                    rendered = prepared.len();
+                    lock(&cache).store(page, scale, &plan, prepared);
                 }
                 if rendered > 0 {
                     tracing::debug!(
@@ -4241,6 +4312,175 @@ mod tests {
         }
     }
 
+    /// The pages are those of a layout built from scratch.
+    fn check_pages(view: &mut DocView, what: &str) {
+        view.paginate_everything();
+        let doc = view.document();
+        let geometry = PageGeometry::from_setup(&doc.page_setup());
+        let mut fresh = LayoutState::from_document(doc, geometry, LayoutOptions::default());
+        fresh.paginate_all();
+        assert_eq!(view.page_total(), fresh.page_count(), "{what}: page count");
+        let layout = view.layout.read().unwrap();
+        assert_eq!(layout.paragraph_count(), fresh.paragraph_count(), "{what}");
+        for page in 0..fresh.page_count() {
+            assert_eq!(
+                layout.page_content_hash(page),
+                fresh.page_content_hash(page),
+                "{what}: page {page}"
+            );
+        }
+    }
+
+    /// Edits that add or remove many paragraphs at once, and their undo and redo, end in the
+    /// same pages as a layout built from scratch.
+    #[test]
+    fn a_bulk_structural_edit_matches_a_fresh_layout() {
+        use libertum_editor::DocPosition;
+        let (mut view, _rx) = DocView::open(generate_model_document(60, 5));
+        view.paginate_everything();
+        let count = view.document().paragraph_count();
+        assert!(count > 2 * BULK_PARAGRAPHS);
+        let at = |view: &DocView, i: usize| DocPosition {
+            block: view.document().paragraph_at(i).unwrap().id,
+            offset: 0,
+        };
+        let text = "A pasted line.\n".repeat(BULK_PARAGRAPHS + 50);
+        for place in [0, count / 2, count - 1] {
+            let caret = at(&view, place);
+            view.edit(|e| {
+                e.set_caret(caret, false);
+                e.paste(&text)
+            })
+            .unwrap();
+            check_pages(&mut view, "paste");
+            view.undo().unwrap();
+            check_pages(&mut view, "undo paste");
+            view.redo().unwrap();
+            check_pages(&mut view, "redo paste");
+            view.undo().unwrap();
+        }
+        let (from, to) = (
+            at(&view, count / 4),
+            at(&view, count / 4 + BULK_PARAGRAPHS + 30),
+        );
+        view.edit(|e| {
+            e.set_caret(from, false);
+            e.set_caret(to, true);
+            e.delete_forward()
+        })
+        .unwrap();
+        check_pages(&mut view, "delete a range");
+        view.undo().unwrap();
+        check_pages(&mut view, "undo delete");
+        view.select_all();
+        view.edit(|e| e.delete_forward()).unwrap();
+        check_pages(&mut view, "delete all");
+        view.undo().unwrap();
+        check_pages(&mut view, "undo delete all");
+        // Without waiting for the background pass in between.
+        view.redo().unwrap();
+        view.undo().unwrap();
+        check_pages(&mut view, "redo and undo at once");
+    }
+
+    /// Text that comes or goes above a table moves the table and leaves the pages after the edit
+    /// standing. A change to a table keeps the pages before it.
+    #[test]
+    fn an_edit_near_a_table_keeps_the_pages_it_does_not_touch() {
+        use libertum_editor::DocPosition;
+        let (mut view, _rx) = DocView::open(generate_model_document(40, 5));
+        let count = view.document().paragraph_count();
+        let at = |view: &DocView, i: usize| DocPosition {
+            block: view.document().paragraph_at(i).unwrap().id,
+            offset: 0,
+        };
+        let place = at(&view, count * 3 / 4);
+        view.edit(|e| {
+            e.set_caret(place, false);
+            e.insert_table(3, 3, 400.0)
+        })
+        .unwrap();
+        let cell = view.editor().caret();
+        check_pages(&mut view, "table");
+        let pages = view.page_total();
+
+        let above = at(&view, count / 2);
+        view.edit(|e| {
+            e.set_caret(above, false);
+            e.insert_text("\n")
+        })
+        .unwrap();
+        assert!(view.source.pages.is_complete(), "no page was dropped");
+        check_pages(&mut view, "Return above the table");
+        view.undo().unwrap();
+        assert!(view.source.pages.is_complete());
+        check_pages(&mut view, "undo");
+
+        view.edit(|e| {
+            e.set_caret(cell, false);
+            e.insert_text("\n")
+        })
+        .unwrap();
+        let page = view.caret_rect().expect("the caret's page is there").page;
+        assert!(page > pages / 2);
+        assert!(
+            view.page_total() + 1 >= pages,
+            "the scroll area keeps its length"
+        );
+        check_pages(&mut view, "Return in the table");
+    }
+
+    /// On a vertical page a list item in a cell turns its table. A later edit further down
+    /// must not leave the table's pages as they were.
+    #[test]
+    fn a_turned_table_is_laid_out_again_with_a_later_edit() {
+        use libertum_editor::DocPosition;
+        let mut document = generate_model_document(20, 5);
+        for section in &mut document.sections {
+            section.vertical = true;
+        }
+        let (mut view, _rx) = DocView::open(document);
+        view.paginate_everything();
+        let count = view.document().paragraph_count();
+        let at = |view: &DocView, i: usize| DocPosition {
+            block: view.document().paragraph_at(i).unwrap().id,
+            offset: 0,
+        };
+        let mut cells = Vec::new();
+        for place in [at(&view, count / 4), at(&view, count * 3 / 4)] {
+            view.edit(|e| {
+                e.set_caret(place, false);
+                e.insert_table(2, 2, 200.0)
+            })
+            .unwrap();
+            cells.push(view.editor().caret());
+        }
+        view.paginate_everything();
+        view.edit(|e| {
+            e.set_caret(cells[0], false);
+            e.set_list(Some(libertum_model::ListStyle::Numbered))
+        })
+        .unwrap();
+        view.edit(|e| {
+            e.set_caret(cells[1], false);
+            e.insert_row_below()
+        })
+        .unwrap();
+        // A paragraph that turned counts as changed, so what is on the pages is compared and
+        // not their hashes.
+        view.paginate_everything();
+        let geometry = PageGeometry::from_setup(&view.document().page_setup());
+        let mut fresh =
+            LayoutState::from_document(view.document(), geometry, LayoutOptions::default());
+        fresh.paginate_all();
+        let layout = view.layout.read().unwrap();
+        assert_eq!(layout.page_count(), fresh.page_count());
+        for (page, fresh) in layout.pages().iter().zip(fresh.pages()) {
+            assert_eq!(page.slices, fresh.slices);
+            assert_eq!(page.tables, fresh.tables);
+        }
+    }
+
     /// Select All on a long document: the canvas asks for the highlight of the pages near the
     /// view only, and what it gets is the same as the matching part of the full highlight.
     #[test]
@@ -4278,7 +4518,6 @@ mod tests {
             plans: Arc::new(Mutex::new(Plans::default())),
             queue: Arc::new(RenderQueue::default()),
             pace: Arc::new(Pace::default()),
-            pins: Arc::new(Mutex::new(Pins::default())),
         };
         let plan = || BandPlan {
             page_hash: 1,
@@ -4317,8 +4556,125 @@ mod tests {
             plans: Arc::new(Mutex::new(Plans::default())),
             queue: Arc::new(RenderQueue::default()),
             pace: Arc::new(Pace::default()),
-            pins: Arc::new(Mutex::new(Pins::default())),
         }
+    }
+
+    /// Does the render worker's work for `width` px wide pages until the queue is empty, and
+    /// returns the page of every strip drawn. A page's hash changes only its fourth strip.
+    fn draw_queued(source: &PageSource, width: u32) -> Vec<usize> {
+        let mut drawn = Vec::new();
+        loop {
+            let job = next_job(&mut lock(&source.queue.inner), false, false);
+            let Some((page, scale)) = job else {
+                return drawn;
+            };
+            let version = source.pages.hash(page).expect("a page");
+            let width = (width as f32 * scale) as u32;
+            let (height, rows) = (width * 99 / 70, band_rows(width));
+            let keys = (0..height.div_ceil(rows)).map(|band| BandKey {
+                page,
+                band,
+                hash: if band == 3 { version } else { 0 },
+                scale_bits: scale.to_bits(),
+            });
+            let plan = BandPlan {
+                page_hash: version,
+                height,
+                rows,
+                keys: keys.collect(),
+            };
+            lock(&source.plans).set(page, scale, plan.clone());
+            let mut cache = lock(&source.cache);
+            let strips: Vec<_> = (0..plan.keys.len())
+                .filter(|&i| !cache.contains(&plan.keys[i]))
+                .map(|i| {
+                    let handle = Handle::from_rgba(1, 1, vec![255u8; 4]);
+                    (plan.keys[i], handle, (plan.span(i).1 * width * 4) as usize)
+                })
+                .collect();
+            drawn.extend(strips.iter().map(|_| page));
+            cache.store(page, scale, &plan, strips);
+        }
+    }
+
+    /// What the app asks for with `visible` in view on `width` px wide pages.
+    fn ask(source: &PageSource, width: u32, visible: std::ops::Range<usize>) {
+        let mut pages: Vec<usize> = (visible.start - 2..visible.end + 2).collect();
+        pages.sort_by_key(|p| p.abs_diff(visible.start));
+        let bytes = (width * (width * 99 / 70) * 4) as usize;
+        source.request_tiered(&pages, 1.0, visible, 1.0, bytes);
+    }
+
+    /// The cache used to fill up with pins and with strips of earlier versions, which pushed
+    /// out the pages around the view (or in it), and each keystroke drew those again.
+    #[test]
+    fn typing_draws_only_the_strip_it_changed_at_every_page_size() {
+        let _lite = lock_previews_for_test();
+        set_previews(false);
+        for (lite, width, visible) in [
+            (true, 794, 50..51),
+            (true, 1115, 50..51),
+            (true, 1115, 50..52),
+            (true, 1588, 50..52),
+            (true, 3176, 50..52),
+            (false, 1115, 50..52),
+            (false, 1588, 50..52),
+            (false, 2230, 50..52),
+            (false, 3176, 50..52),
+        ] {
+            let case = format!("lite {lite}, {width} px, {visible:?} in view");
+            let source = queue_source(400);
+            source.set_lite_budget(lite);
+            if !lite {
+                source.set_chapter_pins((0..30).map(|c| 60 + c * 10).collect());
+            }
+            ask(&source, width, visible.clone());
+            draw_queued(&source, width);
+            let held = source.cache_stats();
+            for key in 0..200 {
+                lock(&source.pages.0).hashes[50] += 1;
+                ask(&source, width, visible.clone());
+                assert_eq!(draw_queued(&source, width), [50], "{case}, key {key}");
+                assert!(
+                    visible.clone().all(|p| source.has_exact(p, 1.0)),
+                    "{case}, key {key}: every page in view is complete"
+                );
+            }
+            assert_eq!(source.cache_stats(), held, "{case}: nothing piles up");
+        }
+    }
+
+    #[test]
+    fn a_ring_that_does_not_fit_keeps_the_page_ahead() {
+        let _lite = lock_previews_for_test();
+        set_previews(false);
+        let source = queue_source(400);
+        source.set_lite_budget(true);
+        // Three pages of this size fit the lightweight cache.
+        ask(&source, 1588, 50..52);
+        ask(&source, 1588, 60..62);
+        assert_eq!(queued(&source), [60, 61, 62]);
+        ask(&source, 1588, 55..57);
+        assert_eq!(queued(&source), [55, 56, 54]);
+    }
+
+    #[test]
+    fn a_pin_that_gave_way_is_not_drawn_again_at_every_page_edge() {
+        let _lite = lock_previews_for_test();
+        set_previews(false);
+        let source = queue_source(400);
+        source.set_lite_budget(true);
+        // One end fits beside one page in view and its ring, none beside two.
+        let mut drawn = Vec::new();
+        for page in 50..60 {
+            ask(&source, 1115, page..page + 1);
+            drawn.extend(draw_queued(&source, 1115));
+            ask(&source, 1115, page..page + 2);
+            drawn.extend(draw_queued(&source, 1115));
+        }
+        let strips = drawn.iter().filter(|p| **p == 50).count();
+        let pins: Vec<usize> = drawn.into_iter().filter(|p| *p < 40).collect();
+        assert_eq!(pins, vec![0; strips], "the first page, once");
     }
 
     fn queued(source: &PageSource) -> Vec<usize> {
@@ -4393,27 +4749,32 @@ mod tests {
     #[test]
     fn pinned_strips_cannot_fill_a_small_cache_and_push_out_the_pages_in_view() {
         // The lightweight cache is 48 MB, and pinned ends alone can exceed that at a large scale.
-        let mut cache = HandleCache::new(48 * 1024 * 1024);
+        let _lite = lock_previews_for_test();
+        set_previews(false);
+        let source = queue_source(100);
+        source.set_lite_budget(true);
         let h = || Handle::from_rgba(1, 1, vec![255u8; 4]);
-        let scale = 1.0f32.to_bits();
         let key = |page| BandKey {
             page,
             band: 0,
             hash: 1,
-            scale_bits: scale,
+            scale_bits: 1.0f32.to_bits(),
         };
-        let mb = 1024 * 1024;
-        cache.set_pinned([(0, scale), (1, scale), (98, scale), (99, scale)].into());
+        let bytes = 16 * 1024 * 1024;
         for page in [0, 1, 98, 99] {
-            cache.insert(key(page), h(), 16 * mb);
+            lock(&source.cache).insert(key(page), h(), bytes);
         }
-        // Three pages in view at 16 MB each, more than the cache can hold beside the pins.
+        // Three pages in view at 16 MB each leave no room for pins, or for the ring.
+        source.request_tiered(&[51, 50, 52, 49, 53], 1.0, 50..53, 1.0, bytes);
+        assert_eq!(queued(&source), [51, 50, 52]);
+        assert!(lock(&source.queue.inner).pins.is_empty());
         for page in 50..53 {
-            cache.insert(key(page), h(), 16 * mb);
+            lock(&source.cache).insert(key(page), h(), bytes);
         }
+        let cache = lock(&source.cache);
         assert!(
-            cache.contains(&key(51)) && cache.contains(&key(52)),
-            "the pages in view should survive after pins over the cap are evicted"
+            (50..53).all(|page| cache.contains(&key(page))),
+            "every page in view is held"
         );
     }
 
@@ -4499,7 +4860,7 @@ mod tests {
             scale_bits: scale,
         };
         cache.insert(key(3), h(), 400);
-        cache.set_pinned([(3, scale)].into_iter().collect());
+        cache.pinned = [(3, scale)].into();
         // Newer strips push the cache over its cap: the oldest unpinned go, the pinned stays.
         for page in 10..14 {
             cache.insert(key(page), h(), 400);
@@ -4511,7 +4872,7 @@ mod tests {
         assert!(cache.contains(&key(3)));
         assert!(!cache.contains(&key(11)));
         // A pin at another scale is not this strip.
-        cache.set_pinned([(3, 2.0f32.to_bits())].into_iter().collect());
+        cache.pinned = [(3, 2.0f32.to_bits())].into();
         cache.retain_pages(12, 13);
         assert!(!cache.contains(&key(3)), "unpinned once the scale moved on");
     }
@@ -4870,8 +5231,15 @@ mod typing_probe {
         // Fast: the one page in view first, then nothing until the fling slows.
         assert_eq!(next_job(&mut q, false, true), Some((11, 1.0)));
         assert_eq!(next_job(&mut q, false, true), None);
+        // Once it is known which way the view moves, the page about to scroll in is not held.
+        q.dir = 1;
+        assert_eq!(next_job(&mut q, false, true), Some((12, 1.0)));
+        assert_eq!(next_job(&mut q, false, true), None);
+        q.dir = -1;
+        assert_eq!(next_job(&mut q, false, true), Some((10, 1.0)));
+        assert_eq!(next_job(&mut q, false, true), None);
         // Slow again: the ring follows, in order.
-        assert_eq!(next_job(&mut q, false, false), Some((10, 1.0)));
+        assert_eq!(next_job(&mut q, false, false), Some((9, 0.5)));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Paragraph layout, pagination and layout caches for Libertum.
 //!
 //! This crate isolates parley behind Libertum's own types (PLAN §10, "parley API churn").
-//! Layout consumes [`ParagraphSnapshot`]s converted from `libertum-model` paragraphs; the
+//! Layout consumes [`ParagraphSnapshot`]s converted from `libertum-model` paragraphs. The
 //! model never depends on parley.
 //!
 //! Units: everything in this crate is in typographic points (1/72 in) at scale 1.0.

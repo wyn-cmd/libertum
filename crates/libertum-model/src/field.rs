@@ -2,7 +2,7 @@
 //!
 //! A field is a range of a paragraph's text that shows a date, a time or both, plus the
 //! recipe it was written with. The text itself is stored in the paragraph, so selection,
-//! word count, layout and every format that only understands text behave normally; the
+//! word count, layout and every format that only understands text behave normally. The
 //! descriptor is what lets the native `.lbtd` format keep the field a field and update an
 //! *updated* one when the document is next saved.
 //!

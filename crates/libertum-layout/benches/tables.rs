@@ -1,13 +1,13 @@
 //! Criterion benchmarks for tables and text boxes (a text box is a one-column table).
 //!
 //! Each document is `repeats` copies of: a long paragraph, a `rows` by 4-column table, a text
-//! box with a body paragraph, and an empty paragraph. Three sizes are run (see `SCALES`); the
+//! box with a body paragraph, and an empty paragraph. Three sizes are run (see `SCALES`). The
 //! largest is one table of 30,000 rows.
 //!
 //! - `tables/full_paginate`: `LayoutState::from_document` + `paginate_all`.
 //! - `tables/edit_cell`, `tables/edit_box`, `tables/edit_body`: one character typed in the
 //!   middle of a cell, a text box body and a plain paragraph of the middle repeat, in a fully
-//!   paginated document. Only the edit is timed; it is reverted outside the timed region.
+//!   paginated document. Only the edit is timed. It is reverted outside the timed region.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};

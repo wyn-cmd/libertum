@@ -10,7 +10,7 @@ use libertum_model::Document;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::html::{ImageAsset, chapter_html};
+use crate::html::{ImageAsset, chapter_html, escape_attr as escape};
 use crate::{Chapter, ChapterLevels, chapters};
 
 #[derive(Debug, thiserror::Error)]
@@ -21,8 +21,18 @@ pub enum EpubError {
     Io(#[from] std::io::Error),
 }
 
+/// One XHTML document of the book.
+struct Part {
+    /// File name inside `OEBPS/`.
+    name: String,
+    title: String,
+    body: String,
+    /// Its heading level in the contents list. Front matter sits at the top level.
+    level: u8,
+}
+
 /// Builds an EPUB 3 book. `title` is the book's title (the app passes the file's name when
-/// the document has no title of its own); a document without matching headings becomes one
+/// the document has no title of its own). A document without matching headings becomes one
 /// chapter.
 pub fn build_epub(
     document: &Document,
@@ -31,22 +41,18 @@ pub fn build_epub(
     language: &str,
 ) -> Result<Vec<u8>, EpubError> {
     let chapters = chapters(document, levels);
-    let title = if title.trim().is_empty() {
-        chapters
-            .first()
-            .map_or_else(|| "Untitled".to_owned(), |chapter| chapter.title.clone())
-    } else {
-        title.trim().to_owned()
+    let first = chapters.first();
+    let title = match title.trim() {
+        "" => first.map_or("Untitled", |chapter| chapter.title.as_str()),
+        title => title,
     };
 
     let mut images: BTreeMap<String, ImageAsset> = BTreeMap::new();
-    let mut documents: Vec<(String, String, String)> = Vec::new();
-    // Each document's heading level in the contents list; front matter sits at the top level.
-    let mut levels_of: Vec<u8> = Vec::new();
+    let mut documents: Vec<Part> = Vec::new();
     // What comes before the first chapter (a title page, a dedication) is still part of the
     // book: it becomes its own first document rather than being dropped.
     let mut parts: Vec<Chapter> = Vec::new();
-    if let Some(first) = chapters.first().filter(|first| first.start > 0) {
+    if let Some(first) = first.filter(|first| first.start > 0) {
         parts.push(Chapter {
             title: FRONT_MATTER.to_owned(),
             start: 0,
@@ -55,9 +61,8 @@ pub fn build_epub(
         });
     }
     parts.extend(chapters.iter().cloned());
-    for chapter in &parts {
-        let index = documents.len();
-        let html = chapter_html(document, chapter, Some("../images/"));
+    for chapter in parts {
+        let html = chapter_html(document, &chapter, Some("../images/"));
         if chapter.title == FRONT_MATTER
             && chapter.level.is_none()
             && !has_content(&html.body)
@@ -65,40 +70,41 @@ pub fn build_epub(
         {
             continue;
         }
-        levels_of.push(chapter.level.unwrap_or(1));
-        for image in html.images {
-            images.insert(image.name.clone(), image);
-        }
-        let heading = if chapter.level.is_some() {
-            format!("<h1>{}</h1>\n", escape(&chapter.title))
-        } else {
-            String::new()
+        images.extend(
+            html.images
+                .into_iter()
+                .map(|image| (image.name.clone(), image)),
+        );
+        let heading = match chapter.level {
+            Some(_) => format!("<h1>{}</h1>\n", escape(&chapter.title)),
+            None => String::new(),
         };
-        let name = format!("text/chapter-{:04}.xhtml", index + 1);
-        let body = format!("{heading}{}", html.body);
-        documents.push((name, chapter.title.clone(), body));
+        documents.push(Part {
+            name: format!("text/chapter-{:04}.xhtml", documents.len() + 1),
+            title: chapter.title,
+            body: heading + &html.body,
+            level: chapter.level.unwrap_or(1),
+        });
     }
 
     // A stable identifier: the same book bytes produce the same EPUB.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     title.hash(&mut hasher);
-    for (_, _, body) in &documents {
-        body.hash(&mut hasher);
+    for part in &documents {
+        part.body.hash(&mut hasher);
     }
     let identifier = format!("urn:libertum:{:016x}", hasher.finish());
     let modified = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let language = if language.trim().is_empty() {
-        "en-GB"
-    } else {
-        language.trim()
+    let language = match language.trim() {
+        "" => "en-GB",
+        language => language,
     };
     // EPUB 3 cover art: the first image in the book becomes the cover. The package marks
     // it with properties="cover-image" and a legacy meta name="cover" for readers that
     // still look for the EPUB 2 form.
-    let cover = images.keys().next().cloned();
+    let cover = images.keys().next();
 
-    let mut manifest = String::new();
-    manifest.push_str(
+    let mut manifest = String::from(
         "    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n",
     );
     manifest.push_str("    <item id=\"css\" href=\"style.css\" media-type=\"text/css\"/>\n");
@@ -107,43 +113,34 @@ pub fn build_epub(
             "    <item id=\"cover\" href=\"text/cover.xhtml\" media-type=\"application/xhtml+xml\"/>\n",
         );
     }
-    for (index, (name, _, _)) in documents.iter().enumerate() {
+    for (index, part) in documents.iter().enumerate() {
         manifest.push_str(&format!(
             "    <item id=\"text-{}\" href=\"{}\" media-type=\"application/xhtml+xml\"/>\n",
             index + 1,
-            escape_attr(name)
+            escape(&part.name)
         ));
     }
     for (index, (name, image)) in images.iter().enumerate() {
-        let properties = if cover.as_deref() == Some(name.as_str()) {
-            " properties=\"cover-image\""
-        } else {
-            ""
+        let properties = match index {
+            0 => " properties=\"cover-image\"",
+            _ => "",
         };
         manifest.push_str(&format!(
             "    <item id=\"image-{}\" href=\"images/{}\" media-type=\"{}\"{properties}/>\n",
             index + 1,
-            escape_attr(name),
+            escape(name),
             image.mime
         ));
     }
     let mut spine = String::new();
+    let mut cover_meta = "";
     if cover.is_some() {
         spine.push_str("    <itemref idref=\"cover\"/>\n");
+        cover_meta = "    <meta name=\"cover\" content=\"image-1\"/>\n";
     }
-    for index in 0..documents.len() {
-        spine.push_str(&format!("    <itemref idref=\"text-{}\"/>\n", index + 1));
+    for number in 1..=documents.len() {
+        spine.push_str(&format!("    <itemref idref=\"text-{number}\"/>\n"));
     }
-    let cover_meta = cover
-        .as_ref()
-        .and_then(|name| images.keys().position(|other| other == name))
-        .map(|index| {
-            format!(
-                "    <meta name=\"cover\" content=\"image-{}\"/>\n",
-                index + 1
-            )
-        })
-        .unwrap_or_default();
     let package = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"bookid\" xml:lang=\"{language}\">\n\
@@ -156,13 +153,11 @@ pub fn build_epub(
   <manifest>\n{manifest}  </manifest>\n\
   <spine>\n{spine}  </spine>\n\
 </package>\n",
-        title = escape(&title),
-        identifier = escape(&identifier),
+        title = escape(title),
         language = escape(language),
-        modified = modified,
     );
 
-    let nav_items = nav_list(&documents, &levels_of);
+    let nav_items = nav_list(&documents);
     let nav = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <!DOCTYPE html>\n\
@@ -175,64 +170,55 @@ pub fn build_epub(
   </nav>\n\
 </body>\n\
 </html>\n",
-        title = escape(&title),
+        title = escape(title),
     );
 
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = ZipWriter::new(&mut cursor);
-        let stored = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored)
-            .last_modified_time(zip::DateTime::default());
-        let deflated = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .last_modified_time(zip::DateTime::default());
-
-        // EPUB requires the mimetype entry first, stored, with no extra fields.
-        zip.start_file("mimetype", stored)?;
-        zip.write_all(b"application/epub+zip")?;
-        zip.start_file("META-INF/container.xml", deflated)?;
-        zip.write_all(CONTAINER.as_bytes())?;
-        zip.start_file("OEBPS/content.opf", deflated)?;
-        zip.write_all(package.as_bytes())?;
-        zip.start_file("OEBPS/nav.xhtml", deflated)?;
-        zip.write_all(nav.as_bytes())?;
-        if let Some(cover) = &cover {
-            let page = format!(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+    let page = |title: &str, body: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <!DOCTYPE html>\n\
 <html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"{language}\" xml:lang=\"{language}\">\n\
 <head><meta charset=\"utf-8\"/><title>{title}</title><link rel=\"stylesheet\" type=\"text/css\" href=\"../style.css\"/></head>\n\
-<body><img src=\"../images/{cover}\" alt=\"Cover\"/></body>\n\
+<body>{body}</body>\n\
 </html>\n",
-                title = escape(&title),
-                cover = escape_attr(cover),
-            );
-            zip.start_file("OEBPS/text/cover.xhtml", deflated)?;
-            zip.write_all(page.as_bytes())?;
-        }
-        zip.start_file("OEBPS/style.css", deflated)?;
-        zip.write_all(STYLE.as_bytes())?;
-        for (name, chapter_title, body) in &documents {
-            let xhtml = format!(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-<!DOCTYPE html>\n\
-<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"{language}\" xml:lang=\"{language}\">\n\
-<head><meta charset=\"utf-8\"/><title>{title}</title><link rel=\"stylesheet\" type=\"text/css\" href=\"../style.css\"/></head>\n\
-<body>\n{body}</body>\n\
-</html>\n",
-                title = escape(chapter_title),
-            );
-            zip.start_file(format!("OEBPS/{name}"), deflated)?;
-            zip.write_all(xhtml.as_bytes())?;
-        }
-        for (name, image) in &images {
-            zip.start_file(format!("OEBPS/images/{name}"), deflated)?;
-            zip.write_all(&image.bytes)?;
-        }
-        zip.finish()?;
+            title = escape(title),
+        )
+    };
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut add = |name: &str, method: CompressionMethod, bytes: &[u8]| -> Result<(), EpubError> {
+        let options = SimpleFileOptions::default()
+            .compression_method(method)
+            .last_modified_time(zip::DateTime::default());
+        zip.start_file(name, options)?;
+        Ok(zip.write_all(bytes)?)
+    };
+    let deflated = CompressionMethod::Deflated;
+    // EPUB requires the mimetype entry first, stored, with no extra fields.
+    add(
+        "mimetype",
+        CompressionMethod::Stored,
+        b"application/epub+zip",
+    )?;
+    add("META-INF/container.xml", deflated, CONTAINER.as_bytes())?;
+    add("OEBPS/content.opf", deflated, package.as_bytes())?;
+    add("OEBPS/nav.xhtml", deflated, nav.as_bytes())?;
+    if let Some(cover) = cover {
+        let picture = format!("<img src=\"../images/{}\" alt=\"Cover\"/>", escape(cover));
+        add(
+            "OEBPS/text/cover.xhtml",
+            deflated,
+            page(title, &picture).as_bytes(),
+        )?;
     }
-    Ok(cursor.into_inner())
+    add("OEBPS/style.css", deflated, STYLE.as_bytes())?;
+    for part in &documents {
+        let xhtml = page(&part.title, &format!("\n{}", part.body));
+        add(&format!("OEBPS/{}", part.name), deflated, xhtml.as_bytes())?;
+    }
+    for (name, image) in &images {
+        add(&format!("OEBPS/images/{name}"), deflated, &image.bytes)?;
+    }
+    Ok(zip.finish()?.into_inner())
 }
 
 const CONTAINER: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
@@ -252,25 +238,6 @@ table { border-collapse: collapse; margin: 0.8em 0; }\n\
 td { border: 1px solid #999; padding: 0.2em 0.4em; vertical-align: top; }\n\
 img { max-width: 100%; height: auto; }\n\
 hr { border: 0; border-top: 1px solid #999; margin: 1.2em 0; }\n";
-
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn escape_attr(text: &str) -> String {
-    escape(text)
-}
 
 /// Whether an XHTML body holds any text, table or picture (empty paragraphs do not count).
 fn has_content(body: &str) -> bool {
@@ -294,57 +261,24 @@ const FRONT_MATTER: &str = "Front matter";
 
 /// The navigation list: chapters nested under the heading above them that has a lower level,
 /// so a book with parts and chapters shows them as a tree.
-fn nav_list(documents: &[(String, String, String)], levels: &[u8]) -> String {
+fn nav_list(documents: &[Part]) -> String {
     let mut out = String::new();
     // The levels of the lists currently open, innermost last.
     let mut open: Vec<u8> = Vec::new();
-    for (index, (name, title, _)) in documents.iter().enumerate() {
-        let level = levels.get(index).copied().unwrap_or(1);
-        while let Some(&top) = open.last() {
-            if level < top {
-                out.push_str(
-                    "</li>
-</ol>
-",
-                );
-                open.pop();
-            } else {
-                break;
-            }
+    for part in documents {
+        while open.last().is_some_and(|top| part.level < *top) {
+            out.push_str("</li>\n</ol>\n");
+            open.pop();
         }
         match open.last() {
-            Some(&top) if level > top => {
-                out.push_str(
-                    "
-<ol>
-",
-                );
-                open.push(level);
-            }
-            Some(_) => out.push_str(
-                "</li>
-",
-            ),
-            None => {
-                out.push_str(
-                    "<ol>
-",
-                );
-                open.push(level);
+            Some(top) if part.level == *top => out.push_str("</li>\n"),
+            top => {
+                out.push_str(if top.is_some() { "\n<ol>\n" } else { "<ol>\n" });
+                open.push(part.level);
             }
         }
-        out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a>",
-            escape_attr(name),
-            escape(title)
-        ));
+        let (name, title) = (escape(&part.name), escape(&part.title));
+        out.push_str(&format!("<li><a href=\"{name}\">{title}</a>"));
     }
-    while open.pop().is_some() {
-        out.push_str(
-            "</li>
-</ol>
-",
-        );
-    }
-    out
+    out + &"</li>\n</ol>\n".repeat(open.len())
 }

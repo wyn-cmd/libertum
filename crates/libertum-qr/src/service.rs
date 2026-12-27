@@ -6,7 +6,7 @@
 //!
 //! **Nothing here sends a request.** This only builds the address text. Libertum writes one
 //! only for the service the writer chose and acknowledged in Settings (see the app's
-//! `qr_service` setting); no other service's address is ever produced.
+//! `qr_service` setting). No other service's address is ever produced.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +15,7 @@ use crate::{AO3_QUIET_ZONE, Qr, QrError};
 /// Pixels the picture draws each module with. Whole pixels keep the edges sharp.
 pub const SERVICE_SCALE: usize = 5;
 
-/// The most text sent to a service. goQR says "up to 900 characters should work in general";
+/// The most text sent to a service. goQR says "up to 900 characters should work in general",
 /// longer text falls back to the text block.
 pub const SERVICE_MAX_BYTES: usize = 800;
 
@@ -71,16 +71,11 @@ impl Service {
         let px = Self::pixels(text).ok()?;
         let data = percent_encode(text);
         let quiet = AO3_QUIET_ZONE;
-        Some(match self {
-            Service::GoQr => format!(
-                "{}data={data}&size={px}x{px}&ecc=L&margin=0&qzone={quiet}&format=png",
-                self.base()
-            ),
-            Service::QrGen => format!(
-                "{}data={data}&format=png&size={px}&ec=L&margin={quiet}",
-                self.base()
-            ),
-        })
+        let options = match self {
+            Service::GoQr => format!("size={px}x{px}&ecc=L&margin=0&qzone={quiet}&format=png"),
+            Service::QrGen => format!("format=png&size={px}&ec=L&margin={quiet}"),
+        };
+        Some(format!("{}data={data}&{options}", self.base()))
     }
 }
 

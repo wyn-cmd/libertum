@@ -2,7 +2,7 @@
 //!
 //! [`crate::tags`] ranks a vocabulary the writer keeps. This module needs no vocabulary: it
 //! reads the chapter and proposes characters, relationships and additional tags, so a new
-//! story gets suggestions before a single tag is typed. Everything is a plain-text heuristic;
+//! story gets suggestions before a single tag is typed. Everything is a plain-text heuristic,
 //! nothing leaves the computer and nothing is applied. Each suggestion carries its evidence
 //! and the review list starts unticked.
 //!
@@ -17,11 +17,11 @@
 //! * **Relationships** are pairs of those characters who keep turning up in the same
 //!   paragraph. Text alone cannot tell a romance from a friendship, so a pair is written the
 //!   romantic way (`A/B`) only when romantic cue words (kiss, love, lips ...) show up in
-//!   paragraphs they share; otherwise it is written the platonic way (`A & B`).
+//!   paragraphs they share. Otherwise it is written the platonic way (`A & B`).
 //! * **Full names.** A [`NameBook`] holds the full names (two or three capitalised words, seen
 //!   at least twice) of the whole story, plus any the writer has used before. A chapter that
 //!   says only "Mara" suggests "Mara Ellison" when that is the one full name with "Mara" in
-//!   it; a part shared by two full names ("Ellison" in "Mara Ellison" and "James Ellison")
+//!   it. A part shared by two full names ("Ellison" in "Mara Ellison" and "James Ellison")
 //!   stays as it is. Mentions are counted over every form of the name, and pairings use the
 //!   full names and count a paragraph that uses any form.
 //! * **Additional tags** are the words and two-word phrases the chapter leans on most, after
@@ -31,7 +31,11 @@
 //! The fandom cannot be told from a chapter's text and is never suggested, and neither are
 //! ratings or warnings, which the writer chooses on AO3.
 
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use libertum_model::{Characters, FandomTagKind, short_name};
 
 use crate::tags::{Tag, TagCategory, TagMatch, TagSuggestion, is_stopword, stem};
 
@@ -54,38 +58,30 @@ pub struct NameBook {
 impl NameBook {
     /// The full names in `text`: runs of two or three capitalised words seen at least twice.
     pub fn from_text(text: &str) -> Self {
-        let paragraphs: Vec<&str> = text
-            .split('\n')
-            .map(str::trim)
-            .filter(|paragraph| !paragraph.is_empty())
-            .collect();
-        let scan = scan_names(&paragraphs);
-        let mut totals: HashMap<&String, usize> = HashMap::new();
+        let scan = scan_names(&paragraphs(text));
+        let mut totals: HashMap<&str, usize> = HashMap::new();
         for (run, count) in scan.runs.iter().chain(&scan.tails) {
-            *totals.entry(run).or_insert(0) += count;
+            *totals.entry(run).or_default() += count;
         }
-        let mut runs: Vec<(&String, usize)> = totals
-            .into_iter()
-            .filter(|(run, count)| {
-                *count >= MIN_FULL_NAME
-                    && run
-                        .split(' ')
-                        .all(|part| !scan.lower.contains(&part.to_lowercase()))
-            })
-            .collect();
+        totals.retain(|run, count| {
+            *count >= MIN_FULL_NAME
+                && run
+                    .split(' ')
+                    .all(|part| !scan.lower.contains(&part.to_lowercase()))
+        });
         // "Later Mara Ellison" gives way to "Mara Ellison" when the shorter name is seen as
         // often: the extra word is a sentence's opening word.
-        let counts: HashMap<&String, usize> = runs.iter().map(|(r, c)| (*r, *c)).collect();
-        runs.retain(|(run, count)| {
-            run.split_once(' ').is_none_or(|(_, tail)| {
-                !tail.contains(' ')
-                    || !counts
-                        .iter()
-                        .any(|(other, c)| other.as_str() == tail && *c >= *count)
+        let mut runs: Vec<(&str, usize)> = totals
+            .iter()
+            .map(|(run, count)| (*run, *count))
+            .filter(|(run, count)| {
+                run.split_once(' ')
+                    .and_then(|(_, tail)| totals.get(tail))
+                    .is_none_or(|shorter| shorter < count)
             })
-        });
+            .collect();
         // Most used first, so a longer, rarer run does not shadow the usual full name.
-        runs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        runs.sort_by(most_first);
         let mut book = Self::default();
         for (run, _) in runs {
             let parts: Vec<String> = run.split(' ').map(str::to_owned).collect();
@@ -130,13 +126,13 @@ impl NameBook {
     }
 
     /// The one full name `part` belongs to, if exactly one has it.
-    fn resolve(&self, part: &str) -> Option<&Vec<String>> {
+    fn resolve(&self, part: &str) -> Option<&[String]> {
         let mut found = self
             .full
             .iter()
             .filter(|full| full.iter().any(|p| p == part));
         match (found.next(), found.next()) {
-            (Some(only), None) => Some(only),
+            (Some(only), None) => Some(only.as_slice()),
             _ => None,
         }
     }
@@ -144,10 +140,23 @@ impl NameBook {
     /// The single words that stand for `full` alone (its parts no other full name has).
     fn aliases(&self, full: &[String]) -> Vec<String> {
         full.iter()
-            .filter(|part| self.resolve(part).is_some_and(|f| f.as_slice() == full))
+            .filter(|part| self.resolve(part) == Some(full))
             .cloned()
             .collect()
     }
+}
+
+/// The paragraphs of `text` that hold anything.
+fn paragraphs(text: &str) -> Vec<&str> {
+    text.split('\n')
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect()
+}
+
+/// Orders names or words with their counts: the highest count first, then by name.
+fn most_first<T: Ord>(a: &(T, usize), b: &(T, usize)) -> Ordering {
+    b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
 }
 
 /// A character found in a chapter: the name to suggest and every form the text uses.
@@ -181,285 +190,25 @@ const PAIR_POOL: usize = 6;
 /// Longest run of capitalised words taken as one name (`Captain Mara Voss`).
 const MAX_NAME_WORDS: usize = 3;
 
+/// The words of a bundled list.
+fn word_list(text: &'static str) -> HashSet<&'static str> {
+    text.split_whitespace().collect()
+}
+
 /// Capitalised words that are not names.
-const NOT_NAMES: &[&str] = &[
-    "i",
-    "mr",
-    "mrs",
-    "ms",
-    "dr",
-    "sir",
-    "lord",
-    "lady",
-    "miss",
-    "madam",
-    "god",
-    "january",
-    "february",
-    "march",
-    "april",
-    "may",
-    "june",
-    "july",
-    "august",
-    "september",
-    "october",
-    "november",
-    "december",
-    "monday",
-    "tuesday",
-    "wednesday",
-    "thursday",
-    "friday",
-    "saturday",
-    "sunday",
-    "christmas",
-    "english",
-    "yes",
-    "no",
-    "okay",
-    "oh",
-    "ah",
-    "well",
-    "hey",
-    "hello",
-    "please",
-    "thanks",
-    "thank",
-    "chapter",
-];
+static NOT_NAMES: LazyLock<HashSet<&str>> =
+    LazyLock::new(|| word_list(include_str!("../data/not-names.txt")));
 
 /// Abbreviations whose full stop does not end a sentence.
 const ABBREVIATIONS: &[&str] = &["mr", "mrs", "ms", "dr", "st", "mt", "sr", "jr"];
 
 /// Very common words in fiction that say nothing about a story. Together with the function
 /// words of [`is_stopword`] they are never offered as additional tags.
-const COMMON_WORDS: &[&str] = &[
-    "said",
-    "says",
-    "asked",
-    "replied",
-    "answered",
-    "looked",
-    "looking",
-    "looks",
-    "went",
-    "going",
-    "gone",
-    "came",
-    "coming",
-    "comes",
-    "like",
-    "liked",
-    "back",
-    "know",
-    "knew",
-    "known",
-    "think",
-    "thought",
-    "thinks",
-    "would",
-    "could",
-    "should",
-    "might",
-    "must",
-    "just",
-    "even",
-    "still",
-    "also",
-    "then",
-    "there",
-    "here",
-    "away",
-    "into",
-    "over",
-    "out",
-    "down",
-    "off",
-    "after",
-    "before",
-    "again",
-    "around",
-    "through",
-    "between",
-    "something",
-    "nothing",
-    "anything",
-    "everything",
-    "someone",
-    "anyone",
-    "everyone",
-    "every",
-    "much",
-    "many",
-    "more",
-    "most",
-    "some",
-    "other",
-    "another",
-    "such",
-    "only",
-    "very",
-    "really",
-    "never",
-    "always",
-    "ever",
-    "maybe",
-    "perhaps",
-    "however",
-    "though",
-    "although",
-    "because",
-    "while",
-    "until",
-    "since",
-    "without",
-    "within",
-    "upon",
-    "toward",
-    "towards",
-    "been",
-    "being",
-    "made",
-    "make",
-    "makes",
-    "take",
-    "took",
-    "taken",
-    "taking",
-    "see",
-    "saw",
-    "seen",
-    "want",
-    "wanted",
-    "need",
-    "needed",
-    "tell",
-    "told",
-    "turn",
-    "turned",
-    "give",
-    "gave",
-    "given",
-    "find",
-    "found",
-    "feel",
-    "felt",
-    "seem",
-    "seemed",
-    "seems",
-    "keep",
-    "kept",
-    "left",
-    "right",
-    "long",
-    "little",
-    "good",
-    "great",
-    "small",
-    "first",
-    "last",
-    "own",
-    "same",
-    "back",
-    "come",
-    "came",
-    "get",
-    "gets",
-    "got",
-    "getting",
-    "let",
-    "lets",
-    "say",
-    "put",
-    "set",
-    "hand",
-    "hands",
-    "eyes",
-    "face",
-    "head",
-    "time",
-    "moment",
-    "something",
-    "word",
-    "words",
-    "thing",
-    "things",
-    "people",
-    "man",
-    "woman",
-    "day",
-    "night",
-    "way",
-    "door",
-    "room",
-    "voice",
-    "once",
-    "though",
-    "toward",
-    "yet",
-    "both",
-    "each",
-    "well",
-    "better",
-    "enough",
-    "least",
-    "less",
-    "next",
-    "whole",
-    "half",
-    "soon",
-    "already",
-    "almost",
-    "quite",
-    "rather",
-    "else",
-    "instead",
-    "whether",
-    "whose",
-    "whom",
-    "these",
-    "those",
-    "than",
-    "that",
-    "this",
-    "what",
-    "which",
-    "where",
-    "when",
-    "with",
-    "from",
-    "have",
-    "has",
-    "had",
-    "does",
-    "did",
-    "done",
-    "doing",
-    "were",
-    "was",
-    "are",
-    "the",
-    "and",
-];
+static COMMON_WORDS: LazyLock<HashSet<&str>> =
+    LazyLock::new(|| word_list(include_str!("../data/common-words.txt")));
 
 /// Words that suggest a romantic scene, compared by stem.
-const ROMANTIC_CUES: &[&str] = &[
-    "kiss",
-    "love",
-    "lover",
-    "lips",
-    "embrace",
-    "beloved",
-    "darling",
-    "sweetheart",
-    "romance",
-    "desire",
-    "cuddle",
-    "caress",
-    "passion",
-    "adore",
-];
+const ROMANTIC_CUES: &str = include_str!("../data/romantic-cues.txt");
 
 /// Suggestions drawn from `text` alone: characters first, then relationships, then additional
 /// tags. Deterministic for a given text.
@@ -469,22 +218,17 @@ pub fn auto_suggestions(text: &str) -> Vec<TagSuggestion> {
 
 /// [`auto_suggestions`] with the story's full names (see [`NameBook`]).
 pub fn auto_suggestions_with(text: &str, book: &NameBook) -> Vec<TagSuggestion> {
-    let paragraphs: Vec<&str> = text
-        .split('\n')
-        .map(str::trim)
-        .filter(|paragraph| !paragraph.is_empty())
-        .collect();
+    let paragraphs = paragraphs(text);
     let scan = scan_names(&paragraphs);
     let characters = resolve_characters(&paragraphs, characters(&scan), book);
     let relationships = relationships(&paragraphs, &characters);
+    // The single-word names that qualified are left out of the keywords too.
     let name_words: HashSet<String> = characters
         .iter()
-        .flat_map(|c| {
-            c.forms
-                .iter()
-                .flat_map(|f| f.split(' ').map(str::to_lowercase))
-        })
-        .chain(scan.all_name_words())
+        .flat_map(|character| &character.forms)
+        .flat_map(|form| form.split(' '))
+        .chain(scan.middle.keys().map(String::as_str))
+        .map(str::to_lowercase)
         .collect();
     let keywords = keywords(&paragraphs, &name_words);
 
@@ -500,22 +244,20 @@ pub fn auto_suggestions_with(text: &str, book: &NameBook) -> Vec<TagSuggestion> 
             character.name.clone(),
             TagCategory::Character,
             character.mentions as f32,
-            vec![TagMatch {
-                term,
-                count: character.mentions,
-            }],
+            term,
+            character.mentions,
         ));
     }
     out.extend(relationships);
     for (word, count) in keywords {
+        let name: Vec<String> = word.split(' ').map(capitalise).collect();
+        let name = name.join(" ");
         out.push(suggestion(
-            word.split(' ')
-                .map(capitalise)
-                .collect::<Vec<_>>()
-                .join(" "),
+            name,
             TagCategory::Freeform,
             count as f32,
-            vec![TagMatch { term: word, count }],
+            word,
+            count,
         ));
     }
     out
@@ -527,53 +269,48 @@ const SAVED_PRIORITY: f32 = 1_000.0;
 
 /// The story's chosen fandoms as Fandom suggestions. The fandom cannot be told from the text,
 /// but the writer has said what it is.
-pub fn saved_fandom_suggestions(cast: &libertum_model::Characters) -> Vec<TagSuggestion> {
+pub fn saved_fandom_suggestions(cast: &Characters) -> Vec<TagSuggestion> {
     cast.fandoms()
         .iter()
         .map(|fandom| {
+            let score = SAVED_PRIORITY * 2.0;
             suggestion(
                 fandom.clone(),
                 TagCategory::Fandom,
-                SAVED_PRIORITY * 2.0,
-                vec![TagMatch {
-                    term: "story fandom".to_owned(),
-                    count: 1,
-                }],
+                score,
+                "story fandom",
+                1,
             )
         })
         .collect()
+}
+
+/// Every word of `text` in lower case, and whether it was written with a capital.
+fn capital_tokens(text: &str) -> Vec<(String, bool)> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| (word.to_lowercase(), word.starts_with(char::is_uppercase)))
+        .collect()
+}
+
+fn lower_words(name: &str) -> Vec<String> {
+    name.split_whitespace().map(str::to_lowercase).collect()
 }
 
 /// The saved characters that `text` mentions, most mentioned first, named the way AO3 wants
 /// them (`Mara Voss (Tides)`, as saved). A character is mentioned by their whole short name, or
 /// by one word of it that no other saved character shares ("Mara" for "Mara Voss"). A name has
 /// to be written with a capital to count, so a character called Hope is not found in "hope".
-pub fn saved_suggestions(text: &str, cast: &libertum_model::Characters) -> Vec<TagSuggestion> {
-    let tokens: Vec<(String, bool)> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(|word| {
-            (
-                word.to_lowercase(),
-                word.chars().next().is_some_and(char::is_uppercase),
-            )
-        })
-        .collect();
-    let words_of = |character: &libertum_model::Character| -> Vec<String> {
-        character
-            .short_name()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let all: Vec<(&libertum_model::Character, Vec<String>)> = cast
+pub fn saved_suggestions(text: &str, cast: &Characters) -> Vec<TagSuggestion> {
+    let tokens = capital_tokens(text);
+    let all: Vec<Vec<String>> = cast
         .items()
         .iter()
-        .map(|character| (character, words_of(character)))
+        .map(|character| lower_words(character.short_name()))
         .collect();
 
-    let mut found: Vec<(usize, usize, TagSuggestion)> = Vec::new();
-    for (position, (character, words)) in all.iter().enumerate() {
+    let mut found: Vec<(usize, TagSuggestion)> = Vec::new();
+    for (position, (character, words)) in cast.items().iter().zip(&all).enumerate() {
         if words.is_empty() {
             continue;
         }
@@ -586,7 +323,7 @@ pub fn saved_suggestions(text: &str, cast: &libertum_model::Characters) -> Vec<T
                     && !all
                         .iter()
                         .enumerate()
-                        .any(|(other, (_, theirs))| other != position && theirs.contains(word))
+                        .any(|(other, theirs)| other != position && theirs.contains(word))
             })
             .collect();
         let mut mentions = 0_usize;
@@ -595,8 +332,8 @@ pub fn saved_suggestions(text: &str, cast: &libertum_model::Characters) -> Vec<T
             let phrase = tokens.len() - i >= words.len()
                 && words
                     .iter()
-                    .enumerate()
-                    .all(|(k, word)| tokens[i + k].0 == *word && tokens[i + k].1);
+                    .zip(&tokens[i..])
+                    .all(|(word, (token, capital))| token == word && *capital);
             if phrase {
                 mentions += 1;
                 i += words.len();
@@ -608,61 +345,41 @@ pub fn saved_suggestions(text: &str, cast: &libertum_model::Characters) -> Vec<T
             }
         }
         if mentions > 0 {
+            let score = SAVED_PRIORITY + mentions as f32;
+            let name = character.name.clone();
+            let term = "mentions (saved character)";
             found.push((
                 mentions,
-                position,
-                suggestion(
-                    character.name.clone(),
-                    TagCategory::Character,
-                    SAVED_PRIORITY + mentions as f32,
-                    vec![TagMatch {
-                        term: "mentions (saved character)".to_owned(),
-                        count: mentions,
-                    }],
-                ),
+                suggestion(name, TagCategory::Character, score, term, mentions),
             ));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // The sort is stable: characters mentioned as often stay in the cast's order.
+    found.sort_by_key(|(mentions, _)| Reverse(*mentions));
     found
         .into_iter()
-        .map(|(_, _, suggestion)| suggestion)
+        .map(|(_, suggestion)| suggestion)
         .collect()
 }
 
 /// Relationship and additional tags AO3's recent works in the story's fandom carry, offered
 /// exactly as AO3 writes them: a relationship when everyone in it is in the chapter, an
 /// additional tag when its words are (as library tags are matched). Relationships come first.
-pub fn fandom_tag_suggestions(text: &str, cast: &libertum_model::Characters) -> Vec<TagSuggestion> {
-    use libertum_model::FandomTagKind;
-    let tokens: Vec<(String, bool)> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(|word| {
-            (
-                word.to_lowercase(),
-                word.chars().next().is_some_and(char::is_uppercase),
-            )
-        })
-        .collect();
+pub fn fandom_tag_suggestions(text: &str, cast: &Characters) -> Vec<TagSuggestion> {
+    let tokens = capital_tokens(text);
     // A person is present when the whole name is written, or any one capitalised word of it.
-    let present = |person: &str| -> usize {
-        let words: Vec<String> = person
+    let present = |person: &str| {
+        let named: Vec<String> = person
             .split_whitespace()
             .map(|w| {
                 w.trim_matches(|c: char| !c.is_alphanumeric())
                     .to_lowercase()
             })
-            .filter(|w| !w.is_empty())
-            .collect();
-        let named: Vec<&String> = words
-            .iter()
             .filter(|w| w.chars().count() >= 3 && !is_stopword(w))
             .collect();
         tokens
             .iter()
-            .filter(|(token, capital)| *capital && named.iter().any(|w| **w == *token))
-            .count()
+            .any(|(token, capital)| *capital && named.contains(token))
     };
     let mut out: Vec<TagSuggestion> = Vec::new();
     for tag in cast.fandom_tags() {
@@ -675,16 +392,13 @@ pub fn fandom_tag_suggestions(text: &str, cast: &libertum_model::Characters) -> 
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .collect();
-        let counts: Vec<usize> = people.iter().map(|p| present(short_of(p))).collect();
-        if people.len() >= 2 && counts.iter().all(|c| *c > 0) {
+        if people.len() >= 2 && people.iter().all(|person| present(short_name(person))) {
             out.push(suggestion(
                 tag.name.clone(),
                 TagCategory::Relationship,
                 SAVED_PRIORITY / 2.0 + tag.uses as f32,
-                vec![TagMatch {
-                    term: "AO3 relationship in recent works".to_owned(),
-                    count: tag.uses,
-                }],
+                "AO3 relationship in recent works",
+                tag.uses,
             ));
         }
     }
@@ -703,22 +417,13 @@ pub fn fandom_tag_suggestions(text: &str, cast: &libertum_model::Characters) -> 
     out
 }
 
-/// A name without a trailing `(Fandom)`.
-fn short_of(name: &str) -> &str {
-    libertum_model::short_name(name)
-}
-
 /// Whether a character tag worked out from the text ("Mara", "Voss", "Mara Voss") is one of the
 /// saved characters under a shorter name, so the saved tag stands in for it.
-pub fn is_saved_character(name: &str, cast: &libertum_model::Characters) -> bool {
-    let words: Vec<String> = name.split_whitespace().map(str::to_lowercase).collect();
+pub fn is_saved_character(name: &str, cast: &Characters) -> bool {
+    let words = lower_words(name);
     !words.is_empty()
         && cast.items().iter().any(|character| {
-            let theirs: Vec<String> = character
-                .short_name()
-                .split_whitespace()
-                .map(str::to_lowercase)
-                .collect();
+            let theirs = lower_words(character.short_name());
             words.iter().all(|word| theirs.contains(word))
         })
 }
@@ -741,16 +446,19 @@ pub fn merge_suggestions(
     merged
 }
 
+/// A suggestion with one line of evidence: `term`, seen `count` times.
 fn suggestion(
     name: String,
     category: TagCategory,
     score: f32,
-    matched: Vec<TagMatch>,
+    term: impl Into<String>,
+    count: usize,
 ) -> TagSuggestion {
+    let term = term.into();
     TagSuggestion {
         tag: Tag::new(name, category),
         score,
-        matched,
+        matched: vec![TagMatch { term, count }],
     }
 }
 
@@ -775,7 +483,7 @@ struct Word {
 
 /// The words of one paragraph. An apostrophe or a hyphen inside a word stays in it, a
 /// possessive `'s` is taken off, and a full stop after an abbreviation (`Mr.`) does not end
-/// the sentence. A quotation opens a new sentence; its closing mark does not.
+/// the sentence. A quotation opens a new sentence. Its closing mark does not.
 fn words(paragraph: &str) -> Vec<Word> {
     let mut out: Vec<Word> = Vec::new();
     let mut buffer = String::new();
@@ -787,18 +495,13 @@ fn words(paragraph: &str) -> Vec<Word> {
         if buffer.is_empty() {
             return;
         }
-        let mut word = std::mem::take(buffer);
-        for suffix in ["'s", "\u{2019}s"] {
-            if let Some(stripped) = word.strip_suffix(suffix) {
-                word = stripped.to_owned();
-            }
-        }
-        let word = word
-            .trim_matches(|c: char| c == '\'' || c == '\u{2019}' || c == '-')
-            .to_owned();
+        let word = std::mem::take(buffer);
+        let word = word.strip_suffix("'s").unwrap_or(&word);
+        let word = word.strip_suffix("\u{2019}s").unwrap_or(word);
+        let word = word.trim_matches(['\'', '\u{2019}', '-']);
         if !word.is_empty() {
             out.push(Word {
-                text: word,
+                text: word.to_owned(),
                 initial: *initial,
                 comma,
             });
@@ -845,16 +548,13 @@ fn words(paragraph: &str) -> Vec<Word> {
 
 fn is_capitalised(word: &str) -> bool {
     let mut letters = word.chars().filter(|c| c.is_alphabetic());
-    let Some(first) = letters.next() else {
-        return false;
-    };
-    let rest: Vec<char> = letters.collect();
-    first.is_uppercase() && !rest.is_empty() && !rest.iter().all(|c| c.is_uppercase())
+    letters.next().is_some_and(char::is_uppercase) && letters.any(|c| !c.is_uppercase())
 }
 
 // ------------------------------------------------------------------ characters
 
 /// What a pass over the text found about capitalised words.
+#[derive(Default)]
 struct NameScan {
     /// Occurrences of each capitalised word away from the start of a sentence.
     middle: HashMap<String, usize>,
@@ -871,22 +571,8 @@ struct NameScan {
     lower: HashSet<String>,
 }
 
-impl NameScan {
-    /// The single-word names that qualified, lowercased, so keywords leave them out.
-    fn all_name_words(&self) -> impl Iterator<Item = String> + '_ {
-        self.middle.keys().map(|word| word.to_lowercase())
-    }
-}
-
 fn scan_names(paragraphs: &[&str]) -> NameScan {
-    let mut scan = NameScan {
-        middle: HashMap::new(),
-        initial: HashMap::new(),
-        initial_comma: HashMap::new(),
-        runs: HashMap::new(),
-        tails: HashMap::new(),
-        lower: HashSet::new(),
-    };
+    let mut scan = NameScan::default();
     for paragraph in paragraphs {
         let words = words(paragraph);
         let mut run: Vec<&str> = Vec::new();
@@ -904,7 +590,7 @@ fn scan_names(paragraphs: &[&str]) -> NameScan {
         for word in &words {
             let lower = word.text.to_lowercase();
             let name_like = is_capitalised(&word.text)
-                && !NOT_NAMES.contains(&lower.as_str())
+                && !NOT_NAMES.contains(lower.as_str())
                 && !is_stopword(&lower);
             if !name_like {
                 if word.text.chars().next().is_some_and(char::is_lowercase) {
@@ -947,8 +633,8 @@ fn characters(scan: &NameScan) -> Vec<(String, usize)> {
     // A name that is also a word the chapter uses in lower case is more likely the word.
     // A name used only at the start of sentences could be any word that was capitalised.
     let single = |name: &str| -> usize {
-        let middle = scan.middle.get(name).copied().unwrap_or(0);
-        let initial = scan.initial.get(name).copied().unwrap_or(0);
+        let count = |seen: &HashMap<String, usize>| seen.get(name).copied().unwrap_or(0);
+        let (middle, initial) = (count(&scan.middle), count(&scan.initial));
         let lower = name.to_lowercase();
         if scan.lower.contains(&lower) {
             return 0;
@@ -959,7 +645,7 @@ fn characters(scan: &NameScan) -> Vec<(String, usize)> {
         // Only ever seen opening a sentence. Names do that all the time ("Voss stood
         // watch."), and so do introductory words ("Suddenly, ..."), which are told apart by
         // an -ly ending, a comma straight after, or the NOT_NAMES list (already screened).
-        let commas = scan.initial_comma.get(name).copied().unwrap_or(0);
+        let commas = count(&scan.initial_comma);
         if initial >= MIN_INITIAL_ONLY && !lower.ends_with("ly") && commas * 10 <= initial * 4 {
             initial
         } else {
@@ -994,10 +680,12 @@ fn characters(scan: &NameScan) -> Vec<(String, usize)> {
         }
         found.push((name.clone(), total));
     }
-    for (run, count) in run_counts {
-        found.push((run.clone(), count));
-    }
-    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    found.extend(
+        run_counts
+            .into_iter()
+            .map(|(run, count)| (run.clone(), count)),
+    );
+    found.sort_by(most_first);
     found
 }
 
@@ -1010,25 +698,20 @@ fn resolve_characters(
 ) -> Vec<Character> {
     let mut out: Vec<Character> = Vec::new();
     for (name, _) in found {
-        let full: Option<Vec<String>> = if book.contains(&name) {
-            Some(name.split(' ').map(str::to_owned).collect())
-        } else if !name.contains(' ') {
-            book.resolve(&name).cloned()
+        // "Later Mara Ellison": a sentence's opening word in front of a known full name.
+        let tail = name.split_once(' ').map(|(_, tail)| tail);
+        let canonical = if book.contains(&name) {
+            name
+        } else if let Some(tail) = tail.filter(|tail| book.contains(tail)) {
+            tail.to_owned()
         } else {
-            // "Later Mara Ellison": a sentence's opening word in front of a known full name.
-            name.split_once(' ')
-                .filter(|(_, tail)| book.contains(tail))
-                .map(|(_, tail)| tail.split(' ').map(str::to_owned).collect())
+            book.resolve(&name).map_or(name, |full| full.join(" "))
         };
-        let (canonical, forms) = match full {
-            Some(parts) => {
-                let joined = parts.join(" ");
-                let mut forms = vec![joined.clone()];
-                forms.extend(book.aliases(&parts));
-                (joined, forms)
-            }
-            None => (name.clone(), vec![name]),
-        };
+        let mut forms = vec![canonical.clone()];
+        if book.contains(&canonical) {
+            let parts: Vec<String> = canonical.split(' ').map(str::to_owned).collect();
+            forms.extend(book.aliases(&parts));
+        }
         if out.iter().any(|c| c.name == canonical) {
             continue;
         }
@@ -1042,11 +725,7 @@ fn resolve_characters(
             });
         }
     }
-    out.sort_by(|a, b| {
-        b.mentions
-            .cmp(&a.mentions)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    out.sort_by(|a, b| (b.mentions, &a.name).cmp(&(a.mentions, &b.name)));
     out.truncate(MAX_CHARACTERS);
     out
 }
@@ -1054,40 +733,32 @@ fn resolve_characters(
 /// How often any of `forms` appears (a multi-word form counts once, not once per word), and
 /// which single-word forms were used, in the order they first appear.
 fn count_mentions(paragraphs: &[&str], forms: &[String]) -> (usize, Vec<String>) {
-    let long: Vec<Vec<&str>> = forms
+    let full: Vec<&str> = forms
         .iter()
-        .filter(|f| f.contains(' '))
-        .map(|f| f.split(' ').collect())
-        .collect();
-    let single: HashSet<&str> = forms
-        .iter()
-        .filter(|f| !f.contains(' '))
-        .map(String::as_str)
-        .collect();
+        .find(|form| form.contains(' '))
+        .map_or_else(Vec::new, |form| form.split(' ').collect());
     let mut count = 0;
     let mut used: Vec<String> = Vec::new();
     for paragraph in paragraphs {
         let words = words(paragraph);
         let mut i = 0;
         while i < words.len() {
-            if let Some(n) = long.iter().map(Vec::len).find(|&n| {
-                long.iter().any(|parts| {
-                    parts.len() == n
-                        && words.len() >= i + n
-                        && parts
-                            .iter()
-                            .zip(&words[i..i + n])
-                            .all(|(p, w)| *p == w.text)
-                })
-            }) {
+            let is_full = !full.is_empty()
+                && words.len() - i >= full.len()
+                && full
+                    .iter()
+                    .zip(&words[i..])
+                    .all(|(part, word)| *part == word.text);
+            if is_full {
                 count += 1;
-                i += n;
+                i += full.len();
                 continue;
             }
-            if single.contains(words[i].text.as_str()) {
+            let word = &words[i].text;
+            if forms.contains(word) {
                 count += 1;
-                if !used.contains(&words[i].text) {
-                    used.push(words[i].text.clone());
+                if !used.contains(word) {
+                    used.push(word.clone());
                 }
             }
             i += 1;
@@ -1112,7 +783,7 @@ fn relationships(paragraphs: &[&str], characters: &[Character]) -> Vec<TagSugges
     if pool.len() < 2 {
         return Vec::new();
     }
-    let cues: HashSet<String> = ROMANTIC_CUES.iter().map(|cue| stem(cue)).collect();
+    let cues: HashSet<String> = ROMANTIC_CUES.split_whitespace().map(stem).collect();
     // (together, with a romantic cue word) per pair of pool indices, first before second.
     let mut pairs: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
     for paragraph in paragraphs {
@@ -1151,22 +822,31 @@ fn relationships(paragraphs: &[&str], characters: &[Character]) -> Vec<TagSugges
             let romantic = cue >= MIN_ROMANTIC_PARAGRAPHS;
             let separator = if romantic { "/" } else { " & " };
             let name = format!("{}{separator}{}", pool[a].name, pool[b].name);
-            let mut matched = vec![TagMatch {
-                term: "paragraphs together".to_owned(),
-                count: together,
-            }];
+            let score = together as f32;
+            let term = "paragraphs together";
+            let mut pair = suggestion(name, TagCategory::Relationship, score, term, together);
             if romantic {
-                matched.push(TagMatch {
+                pair.matched.push(TagMatch {
                     term: "romantic cue words in".to_owned(),
                     count: cue,
                 });
             }
-            suggestion(name, TagCategory::Relationship, together as f32, matched)
+            pair
         })
         .collect()
 }
 
 // ------------------------------------------------------------------ keywords
+
+/// Whether a lower-case word of at least `shortest` letters says something about a story: it is
+/// no name, function word or very common narrative word.
+fn is_topic_word(lower: &str, shortest: usize, names: &HashSet<String>) -> bool {
+    lower.chars().count() >= shortest
+        && !names.contains(lower)
+        && !is_stopword(lower)
+        && !COMMON_WORDS.contains(lower)
+        && lower.chars().all(char::is_alphabetic)
+}
 
 /// The words the chapter leans on, as `(word, count)`, most used first.
 fn keywords(paragraphs: &[&str], names: &HashSet<String>) -> Vec<(String, usize)> {
@@ -1175,12 +855,7 @@ fn keywords(paragraphs: &[&str], names: &HashSet<String>) -> Vec<(String, usize)
     for paragraph in paragraphs {
         for word in words(paragraph) {
             let lower = word.text.to_lowercase();
-            if lower.chars().count() < 4
-                || names.contains(&lower)
-                || is_stopword(&lower)
-                || COMMON_WORDS.contains(&lower.as_str())
-                || !lower.chars().all(char::is_alphabetic)
-            {
+            if !is_topic_word(&lower, 4, names) {
                 continue;
             }
             let entry = groups.entry(stem(&lower)).or_default();
@@ -1191,15 +866,12 @@ fn keywords(paragraphs: &[&str], names: &HashSet<String>) -> Vec<(String, usize)
     let mut ranked: Vec<(String, usize)> = groups
         .into_values()
         .filter(|(total, _)| *total >= MIN_KEYWORD)
-        .map(|(total, forms)| {
+        .filter_map(|(total, forms)| {
             // Show the form the chapter uses most (the shorter one on a tie).
-            let mut forms: Vec<(String, usize)> = forms.into_iter().collect();
-            forms.sort_by(|a, b| {
-                b.1.cmp(&a.1)
-                    .then_with(|| a.0.len().cmp(&b.0.len()))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            (forms.remove(0).0, total)
+            let (form, _) = forms
+                .into_iter()
+                .min_by(|a, b| (b.1, a.0.len(), &a.0).cmp(&(a.1, b.0.len(), &b.0)))?;
+            Some((form, total))
         })
         .collect();
     let phrases = phrases(paragraphs, names);
@@ -1209,11 +881,7 @@ fn keywords(paragraphs: &[&str], names: &HashSet<String>) -> Vec<(String, usize)
             phrase.split(' ').any(|part| part == word) && phrase_count * 2 >= *count
         })
     });
-    ranked.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.0.len().cmp(&a.0.len()))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    ranked.sort_by(|a, b| (b.1, b.0.len(), &a.0).cmp(&(a.1, a.0.len(), &b.0)));
     let mut out = phrases;
     out.extend(ranked);
     out.truncate(MAX_KEYWORDS);
@@ -1224,13 +892,7 @@ fn keywords(paragraphs: &[&str], names: &HashSet<String>) -> Vec<(String, usize)
 /// name, a function word or a very common narrative word, and no sentence break or comma
 /// between them.
 fn phrases(paragraphs: &[&str], names: &HashSet<String>) -> Vec<(String, usize)> {
-    let usable = |lower: &str| {
-        lower.chars().count() >= 3
-            && !names.contains(lower)
-            && !is_stopword(lower)
-            && !COMMON_WORDS.contains(&lower)
-            && lower.chars().all(char::is_alphabetic)
-    };
+    let usable = |lower: &str| is_topic_word(lower, 3, names);
     let mut counts: HashMap<String, usize> = HashMap::new();
     for paragraph in paragraphs {
         let words = words(paragraph);
@@ -1249,7 +911,7 @@ fn phrases(paragraphs: &[&str], names: &HashSet<String>) -> Vec<(String, usize)>
         .into_iter()
         .filter(|(_, count)| *count >= MIN_PHRASE)
         .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_by(most_first);
     ranked.truncate(MAX_PHRASES);
     ranked
 }

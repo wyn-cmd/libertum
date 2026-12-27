@@ -23,7 +23,7 @@ const LABEL_PAD: f32 = 8.0;
 const GLYPH_WEIGHT: f32 = 30.0;
 
 /// About how wide `label` is at the segment's text size. The face is proportional, so a rough
-/// per-character width is enough to tell "Timeline" from "Characters"; the padding absorbs the
+/// per-character width is enough to tell "Timeline" from "Characters". The padding absorbs the
 /// error.
 fn label_width(label: &str) -> f32 {
     label
@@ -91,7 +91,7 @@ fn minimum(content: &Content<'_>) -> f32 {
 
 /// The width of each segment in a track `room` wide. Each keeps at least its minimum (its
 /// label and padding). When the room allows, they are all the same width, so the control looks
-/// even; when the widest label needs more than an equal share, every segment keeps its
+/// even. When the widest label needs more than an equal share, every segment keeps its
 /// minimum and the spare room is shared out equally on top. Never narrower than the room.
 fn widths(minimums: &[f32], room: f32) -> Vec<f32> {
     let count = minimums.len().max(1) as f32;

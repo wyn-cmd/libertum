@@ -1,6 +1,6 @@
 //! Colour tokens for the Pages-style look, light and dark.
 //!
-//! Every colour the UI uses comes from [`Tokens`]; view code never writes a hex value. The
+//! Every colour the UI uses comes from [`Tokens`]. View code never writes a hex value. The
 //! tokens are `Copy`, so view functions take them by value and style closures capture them.
 //! [`app_theme`] also builds an Iced `Theme` from the same colours so the widgets we do not
 //! restyle (pick list menus, scrollbars) pick up the accent and the dark background.
@@ -64,7 +64,7 @@ pub struct Tokens {
     pub text_secondary: Color,
     pub text_disabled: Color,
     /// The highlight colour (selection, active controls, focus). Coral orange, so the neutral
-    /// grey chrome stays grey; nothing else in the palette leans warm.
+    /// grey chrome stays grey. Nothing else in the palette leans warm.
     pub accent: Color,
     /// Text and icons drawn on the accent colour.
     pub on_accent: Color,

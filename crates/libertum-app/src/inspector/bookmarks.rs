@@ -34,7 +34,7 @@ pub fn header<'a>(t: Tokens) -> Element<'a, Message> {
     .into()
 }
 
-/// `draft` is the name being typed for one row; it is committed on Return so the model never
+/// `draft` is the name being typed for one row. It is committed on Return so the model never
 /// sees a half-typed, repaired name.
 pub fn body<'a>(
     bookmarks: &'a [BookmarkEntry],

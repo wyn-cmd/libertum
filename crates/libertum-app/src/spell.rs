@@ -1,7 +1,7 @@
 //! Spelling checks with `spellbook` and Hunspell-format dictionaries.
 //!
-//! The British dictionary is the MIT/BSD `wooorm/dictionaries` build of SCOWL; the American
-//! one is the SCOWL `en_US` dictionary from LibreOffice's dictionary collection; the Ukrainian
+//! The British dictionary is the MIT/BSD `wooorm/dictionaries` build of SCOWL. The American
+//! one is the SCOWL `en_US` dictionary from LibreOffice's dictionary collection. The Ukrainian
 //! (MPL 1.1) and Russian (BSD-style) ones come from the same collection. All are embedded and
 //! loaded lazily, so a document only pays for the dictionary it uses. Checks run off the UI
 //! thread and only cover the paragraphs near the viewport.
@@ -39,7 +39,7 @@ impl Language {
         }
     }
 
-    /// The dictionary for a document's language tag, if one fits. `en-US` is American; any
+    /// The dictionary for a document's language tag, if one fits. `en-US` is American. Any
     /// other regional English (`en-GB`, `en-AU`, `en-NZ`, `en-ZA`, `en-IN`, `en-SG`,
     /// `en-CA` and so on) spells closest to British. A bare `en` does not say which, so it
     /// gives `None` (the caller's default), as does a language with no dictionary here.
@@ -258,7 +258,7 @@ fn is_spelt(dict: &Dictionary, word: &str) -> bool {
 }
 
 /// The words of `text` with their byte offsets. A word is a run of letters, digits and
-/// combining marks; an apostrophe or hyphen between two of them stays inside it (`don't`,
+/// combining marks. An apostrophe or hyphen between two of them stays inside it (`don't`,
 /// `well-known`, `п'ять`), and one at either end does not.
 fn words(text: &str) -> Vec<(usize, &str)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -396,7 +396,7 @@ pub fn check_paragraphs_any(
 }
 
 /// Suggestions for `word` from several dictionaries, taken in turn so each language's best
-/// come first; up to five.
+/// come first. Up to five.
 pub fn suggestions_any(word: &str, languages: &[Language]) -> Vec<String> {
     // Only the dictionaries that judge the word's script have anything to suggest.
     let lists: Vec<Vec<String>> = languages
@@ -440,7 +440,7 @@ pub fn personal_path() -> Option<PathBuf> {
     crate::appdirs::data_dir().map(|dir| dir.join("dictionary.txt"))
 }
 
-/// Loads the personal word list; a missing file is an empty list.
+/// Loads the personal word list. A missing file is an empty list.
 pub fn load_personal(path: &Path) -> HashSet<String> {
     fs::read_to_string(path)
         .map(|text| {
@@ -472,7 +472,7 @@ pub fn add_personal(path: &Path, word: &str) -> Result<(), String> {
 }
 
 /// The word around a byte offset, for the right-click menu. Apostrophes and hyphens count as
-/// part of a word; surrounding punctuation does not.
+/// part of a word. Surrounding punctuation does not.
 pub fn word_at(text: &str, offset: usize) -> Option<(usize, usize, String)> {
     let offset = offset.min(text.len());
     let is_word = |c: char| c.is_alphabetic() || c == '\'' || c == '\u{2019}' || c == '-';

@@ -4,10 +4,10 @@
 //! [`CanvasEvent`]. The widget owns no document state:
 //!
 //! - **Scroll offset and zoom live in `App`** and are passed in. The widget turns wheel,
-//!   scrollbar-drag and resize input into [`CanvasEvent`]s; `App` clamps and stores them.
+//!   scrollbar-drag and resize input into [`CanvasEvent`]s. `App` clamps and stores them.
 //! - **Pages come from a [`PageSource`]** (`docview.rs`), which hands back a cached
 //!   `image::Handle` per (page, content hash, scale), a stale stand-in, or nothing (blank page).
-//!   The widget only *draws* the pages that intersect the viewport; it never renders.
+//!   The widget only *draws* the pages that intersect the viewport. It never renders.
 //! - Cursor, selection and IME overlays (Phase 1+) will be drawn here on top of the bitmaps as
 //!   Iced primitives, so caret blinking never touches the bitmap cache.
 //!
@@ -44,7 +44,7 @@ const STRIP_PADDING: f32 = 24.0;
 const LINE_PX: f32 = 100.0;
 
 /// Whether a wheel event is a notch of a mouse wheel rather than a trackpad's fine motion.
-/// A wheel reports whole lines; a precision trackpad reports pixels (macOS, Linux) or small
+/// A wheel reports whole lines. A precision trackpad reports pixels (macOS, Linux) or small
 /// fractions of a line many times a second (Windows), already smoothed by the system.
 fn wheel_is_stepped(delta: &mouse::ScrollDelta) -> bool {
     match *delta {
@@ -57,7 +57,7 @@ fn wheel_is_stepped(delta: &mouse::ScrollDelta) -> bool {
 }
 
 /// Whether a wheel event carries no movement. Wayland sends an axis-source and an axis-stop
-/// event around every touchpad gesture as zero-delta wheels; treating one as movement would
+/// event around every touchpad gesture as zero-delta wheels. Treating one as movement would
 /// zero the fling velocity just as the fingers lift.
 fn wheel_is_empty(delta: &mouse::ScrollDelta) -> bool {
     match *delta {
@@ -95,7 +95,7 @@ const COMPARE_REMOVED_COLOUR: iced::Color = iced::Color {
     b: 0.12,
     a: 1.0,
 };
-/// Misspelling underline; readable on white paper in both themes.
+/// Misspelling underline. Readable on white paper in both themes.
 const SPELL_COLOUR: iced::Color = iced::Color {
     r: 0.82,
     g: 0.16,
@@ -114,6 +114,33 @@ const CORRECTION_COLOUR: iced::Color = iced::Color {
 /// Width of a dot and the distance between two of them, logical pixels.
 const DOT: f32 = 2.0;
 const DOT_PITCH: f32 = 4.0;
+
+/// Caret blink half-period (on, then off). 530 ms is the long-standing Windows default.
+const BLINK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(530);
+/// The caret blinks this long after the last keystroke, click or edit, then stays solid and no
+/// more frames are asked for, so an idle document costs no CPU (PLAN §2, the Windows caret does
+/// the same). Agreed 2026-11-09.
+const BLINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the caret shows at `now`, and when that next changes (`None`: it stays solid).
+/// See [`CanvasProps::caret_activity`].
+fn blink(
+    activity: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> (bool, Option<std::time::Instant>) {
+    let Some(activity) = activity else {
+        return (true, None);
+    };
+    let since = now.saturating_duration_since(activity);
+    let half = (since.as_millis() / BLINK_INTERVAL.as_millis()) as u32;
+    if BLINK_INTERVAL * half >= BLINK_TIMEOUT {
+        return (true, None);
+    }
+    (
+        half.is_multiple_of(2),
+        Some(activity + BLINK_INTERVAL * (half + 1)),
+    )
+}
 
 /// Drag-selection auto-scroll: minimum step and cap per pointer move, logical pixels.
 const DRAG_SCROLL_MIN: f32 = 10.0;
@@ -498,7 +525,7 @@ struct CachedMetrics {
 }
 
 /// Cache for [`Metrics`]. A long document's metrics hold several page-sized vectors, so
-/// rebuilding them for every draw or scroll event was O(pages) per frame; the cache makes a
+/// rebuilding them for every draw or scroll event was O(pages) per frame. The cache makes a
 /// hit a comparison and an `Arc` clone.
 #[derive(Default)]
 pub struct MetricsCache(Mutex<Option<CachedMetrics>>);
@@ -575,11 +602,15 @@ pub struct CanvasProps {
     /// The motion shared with the app. Its position wins over `scroll` once the app published it.
     pub live: Arc<crate::motion::LiveScroll>,
     pub source: PageSource,
-    /// The document's page colour (straight RGBA); `None` is white paper. Drawn under each
+    /// The document's page colour (straight RGBA). `None` is white paper. Drawn under each
     /// page so a page that is still rendering already shows its colour.
     pub paper: Option<[u8; 4]>,
     /// Caret rectangle in page coordinates, drawn as an overlay (never baked into the bitmap).
+    /// The IME candidate window sits there too.
     pub caret: Option<CaretRect>,
+    /// The last keystroke, click or edit, while the document has the keyboard: the caret blinks
+    /// for a few seconds after it. `None` is a solid caret.
+    pub caret_activity: Option<std::time::Instant>,
     /// The caret's weight and slant, following the text typed there.
     pub caret_style: CaretStyle,
     /// Selection highlight rectangles in page coordinates.
@@ -599,7 +630,7 @@ pub struct CanvasProps {
     pub compare_removed: Vec<SelectionRect>,
     /// IME composition text, drawn inline at the caret until it is committed.
     pub preedit: Option<PreeditOverlay>,
-    /// Keep requesting a redraw every frame (autoscroll test; `App` ticks on `window::frames`).
+    /// Keep requesting a redraw every frame (autoscroll test, `App` ticks on `window::frames`).
     pub animate: bool,
     /// Booklet view: page 1 alone, then pairs side by side.
     pub booklet: bool,
@@ -612,8 +643,6 @@ pub struct CanvasProps {
     pub used_heights: std::sync::Arc<[f32]>,
     /// The document has keyboard focus, so the OS input method (IME) must stay enabled.
     pub ime_enabled: bool,
-    /// Where the IME candidate window should sit: the caret, unaffected by blinking.
-    pub ime_caret: Option<CaretRect>,
     /// The text runs vertically: a misspelling is underlined down the side of its column, not
     /// along the bottom of a line, and the caret is a bar across the column.
     pub vertical_text: bool,
@@ -721,7 +750,7 @@ pub enum PlayerStatus {
     Loading,
     Playing,
     Paused,
-    /// It could not be played; the text says why.
+    /// It could not be played. The text says why.
     Failed(String),
 }
 
@@ -943,7 +972,7 @@ pub struct PreeditOverlay {
 pub enum CanvasEvent {
     /// Wheel scrolling, in logical pixels (positive y scrolls down).
     /// Scroll by this many logical pixels. `stepped` is true for a mouse wheel's notches,
-    /// which the app glides to; a trackpad's fine deltas (and a drag past the edge) are
+    /// which the app glides to. A trackpad's fine deltas (and a drag past the edge) are
     /// applied as they come, because the system already smooths them.
     Wheel { dx: f32, dy: f32, stepped: bool },
     /// The canvas carried the scroll on by itself, so it is time to look at where the page is now.
@@ -1049,6 +1078,8 @@ struct State {
     last_press: Option<(std::time::Instant, Point, u8)>,
     shift: bool,
     command: bool,
+    /// The caret is in the off half of a blink.
+    caret_off: bool,
     /// Scroll offset at the previous draw, to tell "scrolling" frames from idle ones.
     last_drawn_scroll: Cell<(f32, f32)>,
 }
@@ -1099,7 +1130,7 @@ impl<Message> DocCanvas<'_, Message> {
         let viewport = Size::new(bounds.width * m.sf, bounds.height * m.sf);
         let (sx, sy) = self.clamped_scroll(&m, viewport);
         self.props
-            .ime_caret
+            .caret
             .and_then(|c| {
                 page_point_rect(
                     &m,
@@ -1397,6 +1428,19 @@ where
                     shell.publish((self.on_event)(CanvasEvent::Scrolled));
                 }
                 shell.request_redraw();
+            }
+
+            // The caret blinks here, so a blink costs one small redraw and no update of the app.
+            // The next one is asked for on a redraw only: the event loop keeps one time per
+            // window, and a request between frames would replace the wait of a frame that is held
+            // for the text being typed (`frame_cap::hold_redraw`).
+            let (shown, next) = blink(self.props.caret_activity, *now);
+            state.caret_off = !shown;
+            if let Some(next) = next
+                && self.props.caret.is_some()
+                && self.ime_cursor_area(bounds).intersects(&bounds)
+            {
+                shell.request_redraw_at(next);
             }
         }
 
@@ -1929,7 +1973,8 @@ where
                 }
             }
 
-            if let Some(caret) = self.props.caret
+            if !state.caret_off
+                && let Some(caret) = self.props.caret
                 && let Some(rect) = page_point_rect(
                     &m,
                     viewport,
@@ -2136,6 +2181,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::docview::DocView;
 
     fn m(zoom: Zoom, sf: f32, vw: f32, pages: usize) -> Metrics {
         Metrics::new(&PageGeometry::a4(), zoom, sf, vw, 700.0, pages)
@@ -2285,12 +2331,8 @@ mod tests {
         assert!((b.scale / a.scale - 1.25).abs() < 0.01);
     }
 
-    #[test]
-    fn ime_is_requested_on_every_redraw_while_the_document_is_focused() {
-        use crate::docview::DocView;
-        let (view, _rx) = DocView::open(libertum_layout::spike::generate_model_document(1, 1));
-        let caret = view.caret_rect();
-        let props = |ime_enabled| CanvasProps {
+    fn props(view: &DocView, ime_enabled: bool) -> CanvasProps {
+        CanvasProps {
             zoom: Zoom::Percent(100),
             geometry: view.geometry,
             page_count: view.page_total(),
@@ -2299,7 +2341,8 @@ mod tests {
             live: Arc::default(),
             source: view.source.clone(),
             paper: None,
-            caret,
+            caret: view.caret_rect(),
+            caret_activity: None,
             caret_style: CaretStyle::default(),
             selection: Vec::new(),
             find: Vec::new(),
@@ -2315,15 +2358,81 @@ mod tests {
             geometries: Vec::new().into(),
             used_heights: Vec::new().into(),
             ime_enabled,
-            ime_caret: caret,
             vertical_text: false,
             composition_vertical: false,
             metrics_cache: Arc::new(MetricsCache::default()),
+        }
+    }
+
+    #[test]
+    fn the_caret_blinks_on_redraws_then_stays_solid() {
+        use window::RedrawRequest::{At, Wait};
+        let (view, _rx) = DocView::open(libertum_layout::spike::generate_model_document(1, 1));
+        let start = std::time::Instant::now();
+        let mut canvas = DocCanvas {
+            props: CanvasProps {
+                caret_activity: Some(start),
+                ..props(&view, true)
+            },
+            on_event: Box::new(|e: CanvasEvent| e),
         };
+        let bounds = Rectangle::new(Point::new(0.0, 52.0), Size::new(900.0, 700.0));
+        let node = layout::Node::new(bounds.size()).move_to(bounds.position());
+        let mut tree = Tree::empty();
+        tree.state = tree::State::new(State::default());
+        // Whether the caret shows after `event`, and when the next redraw is asked for.
+        let mut after = |canvas: &mut DocCanvas<'_, CanvasEvent>, event: Event| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            Widget::<CanvasEvent, Theme, ()>::update(
+                canvas,
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &(),
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &bounds,
+            );
+            let asked = shell.redraw_request();
+            (!tree.state.downcast_ref::<State>().caret_off, asked)
+        };
+        let at = |half: u32| start + BLINK_INTERVAL * half;
+        let redraw = |now| Event::Window(window::Event::RedrawRequested(now));
+
+        assert_eq!(after(&mut canvas, redraw(start)), (true, At(at(1))));
+        // A frame for something else in between keeps the time of the change.
+        let between = start + BLINK_INTERVAL / 2;
+        assert_eq!(after(&mut canvas, redraw(between)), (true, At(at(1))));
+        assert_eq!(after(&mut canvas, redraw(at(1))), (false, At(at(2))));
+        assert_eq!(after(&mut canvas, redraw(at(2))), (true, At(at(3))));
+        // Between frames nothing is asked for: it would replace the wait of a held frame.
+        let key = Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::default(),
+        ));
+        assert_eq!(after(&mut canvas, key), (true, Wait));
+        // After the timeout the caret is solid and no more frames are asked for.
+        assert_eq!(after(&mut canvas, redraw(at(9))), (false, At(at(10))));
+        assert_eq!(after(&mut canvas, redraw(at(10))), (true, Wait));
+
+        // Losing the keyboard in the off half brings the caret back.
+        assert!(!after(&mut canvas, redraw(at(1))).0);
+        canvas.props.caret_activity = None;
+        assert_eq!(after(&mut canvas, redraw(at(1))), (true, Wait));
+        // Scrolled out of view, the caret needs no frames.
+        canvas.props.caret_activity = Some(start);
+        canvas.props.scroll = (0.0, 10_000.0);
+        assert_eq!(after(&mut canvas, redraw(start)).1, Wait);
+    }
+
+    #[test]
+    fn ime_is_requested_on_every_redraw_while_the_document_is_focused() {
+        let (view, _rx) = DocView::open(libertum_layout::spike::generate_model_document(1, 1));
         let bounds = Rectangle::new(Point::new(0.0, 52.0), Size::new(900.0, 700.0));
         let redraw = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
         let focused = DocCanvas {
-            props: props(true),
+            props: props(&view, true),
             on_event: Box::new(|e: CanvasEvent| e),
         };
         let Some(iced::advanced::InputMethod::Enabled { cursor, .. }) =
@@ -2340,7 +2449,7 @@ mod tests {
         ));
         assert!(focused.ime_request(&other, bounds).is_none());
         let blurred = DocCanvas {
-            props: props(false),
+            props: props(&view, false),
             on_event: Box::new(|e: CanvasEvent| e),
         };
         assert!(blurred.ime_request(&redraw, bounds).is_none());

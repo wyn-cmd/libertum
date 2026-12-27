@@ -1,9 +1,9 @@
 //! The MCP client: starts another program that speaks MCP over standard input and output, lists
 //! its tools and calls them on the writer's behalf (`docs/mcp-plan.md`, phase 4).
 //!
-//! Nothing here decides whether a program may be started; the application asks the writer first
+//! Nothing here decides whether a program may be started. The application asks the writer first
 //! and only then calls [`Connection::start`]. The API is blocking, so the application can call it
-//! from a worker thread; the protocol itself runs on a thread of this crate with its own small
+//! from a worker thread. The protocol itself runs on a thread of this crate with its own small
 //! tokio runtime, as the server does.
 
 use std::thread::JoinHandle;
@@ -17,6 +17,8 @@ use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ServiceExt, service::RunningService};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
+
+use crate::tools::truncate_text;
 
 /// Longest a server may take to start and answer the opening handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -100,7 +102,7 @@ pub struct ToolInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub text: String,
-    /// The server said the call failed; `text` then holds its explanation.
+    /// The server said the call failed. `text` then holds its explanation.
     pub is_error: bool,
     /// The text was cut at [`MAX_OUTPUT_BYTES`].
     pub truncated: bool,
@@ -218,13 +220,21 @@ impl Connection {
         &self.server_name
     }
 
-    /// The tools the server offers.
-    pub fn tools(&self) -> Result<Vec<ToolInfo>, ClientError> {
+    /// Hands the connection's thread a command and waits for its answer.
+    fn ask<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<T, ClientError>>) -> Command,
+    ) -> Result<T, ClientError> {
         let (reply, answer) = oneshot::channel();
         self.commands
-            .blocking_send(Command::ListTools(reply))
+            .blocking_send(command(reply))
             .map_err(|_| ClientError::Closed)?;
         answer.blocking_recv().map_err(|_| ClientError::Closed)?
+    }
+
+    /// The tools the server offers.
+    pub fn tools(&self) -> Result<Vec<ToolInfo>, ClientError> {
+        self.ask(Command::ListTools)
     }
 
     /// Call one tool. `timeout` of `None` means [`CALL_TIMEOUT`].
@@ -234,16 +244,12 @@ impl Connection {
         arguments: Map<String, Value>,
         timeout: Option<Duration>,
     ) -> Result<ToolOutput, ClientError> {
-        let (reply, answer) = oneshot::channel();
-        self.commands
-            .blocking_send(Command::CallTool {
-                name: name.to_string(),
-                arguments,
-                timeout: timeout.unwrap_or(CALL_TIMEOUT),
-                reply,
-            })
-            .map_err(|_| ClientError::Closed)?;
-        answer.blocking_recv().map_err(|_| ClientError::Closed)?
+        self.ask(|reply| Command::CallTool {
+            name: name.to_string(),
+            arguments,
+            timeout: timeout.unwrap_or(CALL_TIMEOUT),
+            reply,
+        })
     }
 
     /// Stop the program and wait for the connection thread (a few seconds at most).
@@ -286,36 +292,38 @@ fn spawn(program: &str, args: &[String]) -> std::io::Result<TokioChildProcess> {
     TokioChildProcess::new(command)
 }
 
+fn refused(why: &str) -> ClientError {
+    ClientError::Spawn(why.to_string())
+}
+
 /// Check that `url` may be contacted: https anywhere, plain http only to this computer (so
 /// nothing a writer sends travels unencrypted), and no user name or password in the address.
 pub fn check_http_url(url: &str) -> Result<(), ClientError> {
-    let bad = |why: &str| ClientError::Spawn(why.to_string());
     let lower = url.to_ascii_lowercase();
-    let (secure, rest) = if let Some(rest) = lower.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = lower.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err(bad("the address must start with https://"));
+    let (secure, rest) = match lower.split_once("://") {
+        Some(("https", rest)) => (true, rest),
+        Some(("http", rest)) => (false, rest),
+        _ => return Err(refused("the address must start with https://")),
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() {
-        return Err(bad("the address has no host name"));
+        return Err(refused("the address has no host name"));
     }
     if authority.contains('@') {
-        return Err(bad("the address must not contain a user name or password"));
+        return Err(refused(
+            "the address must not contain a user name or password",
+        ));
     }
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(bad("the address contains spaces or control characters"));
+        return Err(refused("the address contains spaces or control characters"));
     }
-    let host = if let Some(inner) = authority.strip_prefix('[') {
-        inner.split(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    let local = matches!(host, "localhost" | "127.0.0.1" | "::1");
-    if !secure && !local {
-        return Err(bad(
+    let host = match authority.strip_prefix('[') {
+        Some(inner) => inner.split(']').next(),
+        None => authority.split(':').next(),
+    }
+    .unwrap_or_default();
+    if !secure && !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return Err(refused(
             "plain http is only allowed for this computer (localhost); use https",
         ));
     }
@@ -339,17 +347,13 @@ async fn connect(spec: &ServerSpec) -> Result<Service, ClientError> {
     }
     if spec.is_http() {
         if !spec.args.is_empty() {
-            return Err(ClientError::Spawn(
-                "a web address takes no further words".to_string(),
-            ));
+            return Err(refused("a web address takes no further words"));
         }
         check_http_url(&spec.command)?;
         let mut http = StreamableHttpClientTransportConfig::with_uri(spec.command.clone());
         if let Some(token) = spec.bearer.as_deref().filter(|t| !t.is_empty()) {
             if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                return Err(ClientError::Spawn(
-                    "the token contains spaces or control characters".to_string(),
-                ));
+                return Err(refused("the token contains spaces or control characters"));
             }
             http = http.auth_header(token);
         }
@@ -381,10 +385,7 @@ async fn list_tools(service: &Service) -> Result<Vec<ToolInfo>, ClientError> {
         .into_iter()
         .map(|tool| ToolInfo {
             name: tool.name.to_string(),
-            description: tool
-                .description
-                .map(|text| text.to_string())
-                .unwrap_or_default(),
+            description: tool.description.unwrap_or_default().into_owned(),
             input_schema: Value::Object((*tool.input_schema).clone()),
         })
         .collect())
@@ -427,15 +428,6 @@ async fn call_tool(
         is_error: result.is_error.unwrap_or(false),
         truncated,
     })
-}
-
-/// Cut `text` to at most `max` bytes on a character boundary; true if anything was removed.
-fn truncate_text(text: &mut String, max: usize) -> bool {
-    if text.len() <= max {
-        return false;
-    }
-    text.truncate(text.floor_char_boundary(max));
-    true
 }
 
 #[cfg(test)]

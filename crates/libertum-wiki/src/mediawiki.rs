@@ -51,7 +51,7 @@ pub enum ApiError {
     /// The answer was not the API's JSON (an HTML page, a challenge page, a wrong address).
     #[error("the site did not answer like a MediaWiki")]
     NotMediaWiki,
-    /// The API reported an error; the code is its own (`maxlag`, `readapidenied`).
+    /// The API reported an error. The code is its own (`maxlag`, `readapidenied`).
     #[error("the site refused: {0}")]
     Refused(String),
 }

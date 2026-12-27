@@ -2,8 +2,8 @@
 //!
 //! Chosen by size and by how many fandom wikis they host (ArchiveTeam's wiki-farm tables, 2026:
 //! Fandom about 261,000 wikis, Miraheze the next largest, with WikiTide merged into it in April
-//! 2024, ShoutWiki about 12,000; wiki.gg hosts game wikis; Wikipedia covers the large franchises).
-//! Fandom is first, as asked. Each is reached through its `api.php`; the paths below are the
+//! 2024, ShoutWiki about 12,000. Wiki.gg hosts game wikis. Wikipedia covers the large franchises).
+//! Fandom is first, as asked. Each is reached through its `api.php`. The paths below are the
 //! usual ones, and a site that answers differently is simply skipped.
 
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ pub enum SiteError {
 }
 
 /// A custom site from the address the writer typed. Only `https` addresses are taken, with
-/// no login, port or query; one that names this computer or a private network is refused. A
+/// no login, port or query. One that names this computer or a private network is refused. A
 /// trailing `api.php` or `/w` is cut off, so the wiki's home page address works too.
 pub fn parse_custom(input: &str) -> Result<Site, SiteError> {
     let input = input.trim();
@@ -114,10 +114,7 @@ pub fn parse_custom(input: &str) -> Result<Site, SiteError> {
     if rest.contains(['@', '?', '#', ' ', '\\']) {
         return Err(SiteError::BadAddress);
     }
-    let (host, path) = match rest.split_once('/') {
-        Some((host, path)) => (host, path),
-        None => (rest, ""),
-    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = host.to_ascii_lowercase();
     if host.is_empty()
         || host.contains(':')
@@ -141,30 +138,24 @@ pub fn parse_custom(input: &str) -> Result<Site, SiteError> {
     {
         return Err(SiteError::Private);
     }
-    let mut path = path.trim_matches('/').to_owned();
+    let mut path = path.trim_matches('/');
     for tail in ["api.php", "index.php"] {
-        if let Some(stripped) = path.strip_suffix(tail) {
-            path = stripped.trim_matches('/').to_owned();
-        }
+        path = path.strip_suffix(tail).unwrap_or(path).trim_matches('/');
     }
     if let Some(stripped) = path.strip_suffix("w")
         && (stripped.is_empty() || stripped.ends_with('/'))
     {
-        path = stripped.trim_matches('/').to_owned();
+        path = stripped.trim_matches('/');
     }
     if path.contains("//") {
         return Err(SiteError::BadAddress);
     }
-    let base = if path.is_empty() {
-        format!("https://{host}")
-    } else {
-        format!("https://{host}/{path}")
-    };
+    let address = format!("https://{host}/{path}");
     Ok(Site {
         id: format!("custom:{host}"),
         name: host,
         kind: SiteKind::Custom,
-        base,
+        base: address.trim_end_matches('/').to_owned(),
     })
 }
 

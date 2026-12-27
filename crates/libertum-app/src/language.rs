@@ -1,6 +1,6 @@
 //! The language a document is written in, as the Document pane offers it.
 //!
-//! English comes in two spellings, and Ukrainian and Russian are Cyrillic; each has a
+//! English comes in two spellings, and Ukrainian and Russian are Cyrillic. Each has a
 //! dictionary (see [`crate::spell`]). Chinese, Japanese and Korean use ideographs and have none,
 //! so a document in one of them is not spell-checked, but its language still matters: it is
 //! stored in the file, and layout picks the regional font from it, because the same Han

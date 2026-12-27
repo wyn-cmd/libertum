@@ -1,7 +1,7 @@
 //! Cost of a structural table edit (insert a row), measured the way `DocView::sync` handles
-//! it on the UI thread. `sync` below is a copy of that branch and must be kept in step.
-//! It reconciles the layout's paragraph list with the model, rebuilds and compares the
-//! table snapshots, then paginates what is on screen. Not Criterion, because one edit
+//! it on the UI thread. `sync` below follows that branch and must be kept in step.
+//! It compares the tables and the paragraph lists, swaps in what changed, then paginates
+//! what is on screen. Not Criterion, because one edit
 //! takes long enough at large sizes that a handful of timed repetitions say it all.
 //!
 //! `cargo bench -p libertum-layout --bench table_structure`
@@ -77,65 +77,27 @@ fn build(tables: usize, rows: usize) -> (Document, BlockId) {
     (Document::from_blocks(blocks), target)
 }
 
-/// The structural branch of `DocView::sync`, phase by phase. Returns the milliseconds of
-/// (reconcile paragraphs, rebuild + compare + set tables).
-fn sync(state: &mut LayoutState, doc: &Document, dirty: &HashSet<BlockId>) -> (f64, f64) {
+/// The path of `DocView::sync` for an edit that changed a table, phase by phase. Returns the
+/// milliseconds of (compare the tables and the paragraph lists, swap the changed part in).
+fn sync(state: &mut LayoutState, doc: &Document) -> (f64, f64) {
     let started = Instant::now();
-    let (mut t_remove, mut t_insert, mut t_replace) = (0.0, 0.0, 0.0);
     let tables = table_snapshots(doc);
-    let tables_changed = tables != state.tables();
-    let live: HashSet<u64> = doc.paragraph_ids().map(|id| id.0).collect();
-    let mut i = state.paragraph_count();
-    while i > 0 {
-        i -= 1;
-        let id = state.paragraphs()[i].id;
-        if !live.contains(&id) {
-            let t = Instant::now();
-            if tables_changed {
-                state.remove_paragraph_unpaginated(i);
-            } else {
-                state.remove_paragraph(i);
-            }
-            t_remove += ms(t);
-        }
-    }
-    for (index, id) in doc.paragraph_ids().enumerate() {
-        let same = state.paragraphs().get(index).map(|s| s.id) == Some(id.0);
-        if same && !dirty.contains(&id) {
-            continue;
-        }
-        let Some(p) = doc.paragraph(id) else {
-            continue;
-        };
-        let mut snapshot = ParagraphSnapshot::from_model(p, &doc.styles, None);
-        if let Some(old) = state.paragraphs().get(index)
-            && old.id == snapshot.id
-        {
-            snapshot.list_label = old.list_label.clone();
-        }
-        let t = Instant::now();
-        if same {
-            state.replace_paragraph(index, snapshot);
-            t_replace += ms(t);
-        } else if tables_changed {
-            state.insert_paragraph_unpaginated(index, snapshot);
-            t_insert += ms(t);
-        } else {
-            state.insert_paragraph(index, snapshot);
-            t_insert += ms(t);
-        }
-    }
-    if std::env::var_os("DETAIL").is_some() && (t_insert + t_replace + t_remove) > 0.0 {
-        eprintln!(
-            "    reconcile detail: remove {t_remove:.2} insert {t_insert:.2} replace {t_replace:.2} ms"
-        );
-    }
-    let reconcile = ms(started);
+    let ids: Vec<u64> = doc.paragraph_ids().map(|id| id.0).collect();
+    let changed = state.first_changed_table(&tables, |i| ids.get(i).copied());
+    let old = state.paragraphs();
+    let before = old.iter().zip(&ids).take_while(|(p, id)| p.id == **id);
+    let before = before.count();
+    let most = old.len().min(ids.len()) - before;
+    let after = old.iter().rev().zip(ids.iter().rev()).take(most);
+    let after = after.take_while(|(p, id)| p.id == **id).count();
+    let replaced = before..old.len() - after;
+    let compared = ms(started);
     let started = Instant::now();
-    if tables_changed {
-        state.set_tables(tables);
-    }
-    (reconcile, ms(started))
+    let new = ids[before..ids.len() - after].iter();
+    let new = new.filter_map(|id| doc.paragraph(BlockId(*id)));
+    let new = new.map(|p| ParagraphSnapshot::from_model(p, &doc.styles, None));
+    state.splice_deferred(replaced, new.collect(), tables, changed.unwrap_or(before));
+    (compared, ms(started))
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -180,7 +142,7 @@ fn run(label: &str, tables: usize, rows: usize) {
         let _ = doc.apply(Operation::ReplaceTable { table: target, new });
         model.push(ms(started));
 
-        let (a, b) = sync(&mut state, &doc, &dirty);
+        let (a, b) = sync(&mut state, &doc);
         reconcile.push(a);
         rebuild.push(b);
 
@@ -203,11 +165,11 @@ fn run(label: &str, tables: usize, rows: usize) {
             table: target,
             new: back,
         });
-        sync(&mut state, &doc, &HashSet::new());
+        sync(&mut state, &doc);
         state.paginate_all();
     }
     println!(
-        "{label}: {pages} pages, {paragraphs} paragraphs, full pagination {full:.0} ms\n  insert row (median of {REPS}): model {:.2} ms | reconcile paragraphs {:.2} ms | rebuild+compare+set tables {:.2} ms | paginate to screen {:.2} ms | rest in background {:.0} ms",
+        "{label}: {pages} pages, {paragraphs} paragraphs, full pagination {full:.0} ms\n  insert row (median of {REPS}): model {:.2} ms | compare {:.2} ms | swap in {:.2} ms | paginate to screen {:.2} ms | rest in background {:.0} ms",
         median(model),
         median(reconcile),
         median(rebuild),

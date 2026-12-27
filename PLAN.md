@@ -13,7 +13,7 @@ This is the working plan for the application, phase by phase. Read the whole doc
 | Language | Rust (stable toolchain, edition 2021 or later) |
 | GUI toolkit | **Iced** (latest stable release at the time of implementation) |
 | Text shaping and layout | **parley** (Linebender), with **swash** for glyph rasterisation |
-| Rendering of page content | CPU rasterisation per page (tiny-skia + swash) into cached bitmaps shown inside Iced. The window compositor is always wgpu; a GPU page renderer (vello) exists as an experimental backend but is not offered in the UI (§4.5) |
+| Rendering of page content | CPU rasterisation per page (tiny-skia + swash) into cached bitmaps shown inside Iced. The window compositor is always wgpu (§4.5) |
 | Default format for new documents | **ODT**. The writer can change the default to DOCX in Settings |
 | DOCX/ODT support (v1) | Core text, page layout, and book features (§6). Comments and tracked changes are out of scope for v1 but must be **preserved** on save |
 | Markdown mode | WYSIWYG, using the same editor as DOCX. Unedited blocks keep their original source text on save (§7) |
@@ -79,7 +79,7 @@ Check each crate's current version and API on docs.rs before use. **Do not rely 
 - UI: `iced`, `rfd` (native file dialogs), `arboard` (clipboard)
 - Input gestures: `winit` 0.30.13, `iced_core` 0.14.0 and `iced_winit` 0.14.1 are vendored in `vendor/` with a small Wayland pinch patch (`docs/decisions.md`, 2026-11-14). Re-apply the patch when any of them is bumped. `iced_wgpu` 0.14.0 is vendored too, to redraw only what changed (`docs/decisions.md`, 2026-12-23).
 - Text: `parley`, `swash`, `fontique` (font discovery, parley's companion), `unicode-segmentation`
-- Rendering: `tiny-skia` (CPU path), `vello` (GPU path, Linebender's GPU 2D renderer that pairs with parley; must be wgpu-version-compatible with Iced, see §4.5)
+- Rendering: `tiny-skia` and `swash` on the CPU (§4.5)
 - Formats: `zip`, `quick-xml`, `comrak` (CommonMark + GFM, with source positions), `image`; for RTF code pages, `encoding_rs` (Apache-2.0 OR MIT) rather than hand-written tables
 - Data structures: `slotmap` (stable node IDs), `smallvec`. Consider `im` or a hand-rolled chunked B-tree for the block list (§4.1)
 - Infrastructure: `thiserror`, `anyhow` (app crate only), `tracing`, `serde` + `toml` (settings), `directories` (config paths)
@@ -164,8 +164,7 @@ Decided after the Phase 0 measurements in docs/spikes.md, and revised on 2026-11
 
 - **Window compositor: always the GPU when one exists.** Iced's wgpu compositor held 60 fps while scrolling 506 pages. Its tiny-skia CPU compositor measured about 15 fps, because of Iced's own CPU cost of roughly 25 ms per frame, before any pages are drawn. tiny-skia is used only as an automatic last-resort fallback when wgpu cannot start, and it is documented as degraded.
 - **Page renderer: CPU only.** Pages are rasterised with tiny-skia + swash on a worker thread (§4.4) and uploaded as image textures. There is no Graphics acceleration setting: it existed from Phase 0 until 2026-11-13 and never selected anything, because nothing in the app read it. It was removed rather than wired up: vello measured 7–12 ms per page against 2.5–8 ms for the CPU renderer on the development machine (docs/spikes.md, Spike D), so a GPU page path would not have made pages faster, and the window is already composited on the GPU.
-- A GPU page renderer still exists behind `libertum-render`'s `gpu` feature (`PageBackend`, `gpu::VelloPageRenderer`, capability checks, background initialisation and its tests). It is an experiment and a starting point if a future machine needs it; the app does not link it and must not offer a switch that does not do anything.
-- If it is ever wired in: keep both renderers behind `PageBackend`, initialise only after `gpu::caps::check_caps`, fall back to CPU on any failure, and compare both renderers against the same fixture pages within a small pixel tolerance.
+- The experimental GPU page renderer (vello, behind `libertum-render`'s `gpu` feature) was removed on 2026-12-27: the app never linked it. It is in git history up to 0.9.8. If one is ever added again: initialise it only after a capability check, fall back to CPU on any failure, and compare both renderers against the same fixture pages within a small pixel tolerance.
 
 ---
 
@@ -474,8 +473,7 @@ Each phase should end with a working, runnable app. Keep commits small. Do not s
 | Page count differs from Word/LibreOffice (font metrics, hyphenation, kerning) | High | Accept it, and document it. Never claim pixel-identical layout. Use the same fonts where available |
 | DOCX edge cases corrupt files | Medium | Preserved-parts design, a large fixture corpus, the headless LibreOffice CI check |
 | Footnote/pagination feedback loops never converge | Low–Medium | Iteration cap plus a deterministic fallback (push the footnote continuation to the next page) |
-| vello and Iced need incompatible `wgpu` versions | Medium (estimate) | Offscreen rendering to a texture (§4.5), or pin to versions that line up |
-| GPU driver crashes on old hardware in GPU mode | Medium | Off by default, automatic fallback, and crash-flag detection (§4.5) |
+| GPU driver crashes on old hardware | Medium | Automatic fallback to tiny-skia, and crash-flag detection (§4.5) |
 | Fonts referenced by a document are missing on the system | High | Fallback via fontique, and show a "missing fonts" notice in the Document tab |
 | Scope creep in Phase 6 (tables in particular) | High | Keep the table editing operations minimal in v1, and preserve the rest |
 | Stitching style and numbering collisions | Medium | Match styles by name/formatting, renumber list groups, and make "continuous numbering" an explicit choice |

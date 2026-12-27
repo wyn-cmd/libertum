@@ -1,17 +1,18 @@
 //! The document tree, its block list and its typed errors (PLAN §4.1).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::format::{StyleId, StyleSheet};
+use crate::format::{CharFormat, StyleId, StyleSheet};
 use crate::header_footer::{HeadersFooters, HfKind};
 use crate::media::Media;
 use crate::ops::Operation;
 use crate::page::PageSetup;
-use crate::paragraph::{Block, BlockId, ParaProps, Paragraph};
-use crate::table::{MIN_TABLE_COLUMN_PT, Table, TableBorders, TableCell, TableRow};
+use crate::paragraph::{Block, BlockId, ParaProps, Paragraph, Run, count_words};
+use crate::table::{MIN_TABLE_COLUMN_PT, Table, TableBorders, TableCell, TableRow, all_eq};
 
 /// Errors from applying an operation. Nothing in this crate panics on bad input.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -43,17 +44,47 @@ pub enum ModelError {
     StyleNotFound(StyleId),
 }
 
+/// A map keyed by block id. Ids are numbers the document hands out itself, so one
+/// multiplication spreads them well enough. The default hasher guards against chosen keys.
+type IdMap<V> = HashMap<BlockId, V, std::hash::BuildHasherDefault<IdHasher>>;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, id: u64) {
+        let mixed = (self.0 ^ id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+}
+
 /// Ordered top-level blocks with O(1) id lookup.
 ///
-/// The `Vec` is fine up to roughly 20k blocks (PLAN §4.1); the `HashMap` keeps a text edit's
+/// The `Vec` is fine up to roughly 20k blocks (PLAN §4.1). The `HashMap` keeps a text edit's
 /// block lookup O(1) so the keystroke path is never O(document). Structural edits rebuild the
 /// index, which is O(n) but only on split/merge/insert/remove.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "Vec<Block>", into = "Vec<Block>")]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(from = "Vec<Block>")]
 pub struct BlockList {
-    blocks: Vec<Block>,
+    // Shared between copies of the document, so the copy a save or a snapshot takes costs no
+    // text: a block is copied when it is next edited. The pointer also keeps moves cheap.
+    blocks: Vec<Arc<Block>>,
     #[serde(skip)]
-    positions: HashMap<BlockId, usize>,
+    positions: IdMap<usize>,
+    /// Set while a [`Document`] batch runs: `positions` is then a hint that lookups check, and
+    /// is rebuilt once at the end instead of after every block that comes or goes.
+    #[serde(skip)]
+    loose: bool,
 }
 
 impl From<Vec<Block>> for BlockList {
@@ -62,9 +93,9 @@ impl From<Vec<Block>> for BlockList {
     }
 }
 
-impl From<BlockList> for Vec<Block> {
-    fn from(list: BlockList) -> Self {
-        list.blocks
+impl serde::Serialize for BlockList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
     }
 }
 
@@ -75,8 +106,8 @@ impl BlockList {
 
     pub fn from_blocks(blocks: Vec<Block>) -> Self {
         let mut list = Self {
-            blocks,
-            positions: HashMap::new(),
+            blocks: blocks.into_iter().map(Arc::new).collect(),
+            ..Self::default()
         };
         list.rebuild_positions();
         list
@@ -91,42 +122,51 @@ impl BlockList {
     }
 
     pub fn get(&self, id: BlockId) -> Option<&Block> {
-        self.positions.get(&id).map(|&i| &self.blocks[i])
+        self.index_of(id).map(|i| &*self.blocks[i])
     }
 
     pub fn get_mut(&mut self, id: BlockId) -> Option<&mut Block> {
-        let i = *self.positions.get(&id)?;
-        self.blocks.get_mut(i)
+        let i = self.index_of(id)?;
+        self.at_mut(i)
     }
 
     pub fn at(&self, index: usize) -> Option<&Block> {
-        self.blocks.get(index)
+        self.blocks.get(index).map(|b| &**b)
     }
 
     pub fn at_mut(&mut self, index: usize) -> Option<&mut Block> {
-        self.blocks.get_mut(index)
+        self.blocks.get_mut(index).map(Arc::make_mut)
     }
 
     pub fn index_of(&self, id: BlockId) -> Option<usize> {
-        self.positions.get(&id).copied()
+        let hint = *self.positions.get(&id)?;
+        if self.blocks.get(hint).is_some_and(|b| b.id() == id) {
+            return Some(hint);
+        }
+        self.blocks.iter().position(|b| b.id() == id)
     }
 
     pub fn id_at(&self, index: usize) -> Option<BlockId> {
-        self.blocks.get(index).map(Block::id)
+        self.blocks.get(index).map(|b| b.id())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Block> {
-        self.blocks.iter()
+        self.blocks.iter().map(|b| &**b)
     }
 
     pub fn ids(&self) -> impl Iterator<Item = BlockId> + '_ {
-        self.blocks.iter().map(Block::id)
+        self.blocks.iter().map(|b| b.id())
     }
 
     pub fn insert(&mut self, index: usize, block: Block) {
         let index = index.min(self.blocks.len());
-        self.blocks.insert(index, block);
-        self.rebuild_positions();
+        if self.loose {
+            self.positions.insert(block.id(), index);
+        }
+        self.blocks.insert(index, Arc::new(block));
+        if !self.loose {
+            self.rebuild_positions();
+        }
     }
 
     pub fn push(&mut self, block: Block) {
@@ -138,15 +178,18 @@ impl BlockList {
             return None;
         }
         let block = self.blocks.remove(index);
-        self.rebuild_positions();
-        Some(block)
+        if self.loose {
+            self.positions.remove(&block.id());
+        } else {
+            self.rebuild_positions();
+        }
+        Some(Arc::unwrap_or_clone(block))
     }
 
     fn rebuild_positions(&mut self) {
         self.positions.clear();
-        for (i, block) in self.blocks.iter().enumerate() {
-            self.positions.insert(block.id(), i);
-        }
+        self.positions
+            .extend(self.blocks.iter().enumerate().map(|(i, b)| (b.id(), i)));
     }
 }
 
@@ -222,7 +265,7 @@ impl PageNumberPos {
 
 /// Page numbering for the whole document: whether numbers are drawn, where, and where the
 /// count begins. It lives on the document rather than on a section, so the controls apply to
-/// every page; `None` on the document means "use the first section's settings", which keeps
+/// every page. `None` on the document means "use the first section's settings", which keeps
 /// files imported before this existed showing their numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -234,7 +277,7 @@ pub struct PageNumbering {
     pub hide_first_page: bool,
     /// Physical page (1-based) where numbering begins. Pages before it carry no number.
     pub start_page: u32,
-    /// Number written on the start page; later pages count up from it.
+    /// Number written on the start page. Later pages count up from it.
     pub start_at: u32,
 }
 
@@ -253,17 +296,16 @@ impl Default for PageNumbering {
 impl PageNumbering {
     /// The settings an imported or older document's first section carries.
     pub fn from_sections(sections: &[Section]) -> Self {
-        let first = sections.first();
+        let Some(first) = sections.first() else {
+            return Self::default();
+        };
+        let default = Self::default();
         Self {
-            show: first.is_some_and(|section| section.page_numbers.is_some()),
-            position: first
-                .and_then(|section| section.page_numbers)
-                .unwrap_or(PageNumberPos::BOTTOM_CENTRE),
-            hide_first_page: first.is_some_and(|section| section.hide_first_page),
-            start_page: 1,
-            start_at: first
-                .and_then(|section| section.first_page_number)
-                .unwrap_or(1),
+            show: first.page_numbers.is_some(),
+            position: first.page_numbers.unwrap_or(default.position),
+            hide_first_page: first.hide_first_page,
+            start_at: first.first_page_number.unwrap_or(default.start_at),
+            ..default
         }
     }
 
@@ -286,12 +328,12 @@ impl PageNumbering {
     }
 }
 
-/// A section of the document. Section 0 starts at the first paragraph; section `n` starts at
+/// A section of the document. Section 0 starts at the first paragraph. Section `n` starts at
 /// the `n`-th paragraph with `ParaProps::section_start`.
 ///
 /// Page setup (paper, orientation, margins) is document-wide for now: the editor applies a
 /// change to every section, because pagination still uses one geometry for the whole document.
-/// Headers and footers are per section, and their text is laid out per page (PLAN §4.1, §4.2);
+/// Headers and footers are per section, and their text is laid out per page (PLAN §4.1, §4.2),
 /// flowing each section at its own page size still waits for columns.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -304,7 +346,7 @@ pub struct Section {
     /// also carry the number with the `{page}` field (DOCX `PAGE`, ODT `text:page-number`).
     pub page_numbers: Option<PageNumberPos>,
     /// Restart numbering at this value (DOCX `w:pgNumType w:start`, ODT
-    /// `style:page-number`); `None` continues from the previous section. Zero is allowed.
+    /// `style:page-number`). `None` continues from the previous section. Zero is allowed.
     pub first_page_number: Option<u32>,
     /// Do not show the number on the section's first page (a title page, typically).
     pub hide_first_page: bool,
@@ -343,7 +385,7 @@ pub struct Section {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// A second language for a document written in two (a tag like `language`). Spelling
-    /// accepts a word either language knows; hyphenation and the regional font for Chinese,
+    /// accepts a word either language knows. Hyphenation and the regional font for Chinese,
     /// Japanese and Korean text take what either needs. `None` for one language. The app
     /// sets it on every section at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,7 +437,7 @@ pub fn language_tag(raw: &str) -> Option<String> {
 #[serde(default)]
 pub struct Watermark {
     pub text: String,
-    /// Along the page's diagonal, rising to the right; otherwise horizontal.
+    /// Along the page's diagonal, rising to the right. Otherwise horizontal.
     pub diagonal: bool,
 }
 
@@ -426,7 +468,7 @@ impl Watermark {
     }
 }
 
-/// Most columns a section may use. Word allows up to 45; the inspector caps it at 12, and the
+/// Most columns a section may use. Word allows up to 45. The inspector caps it at 12, and the
 /// layout drops a column narrower than 0.5 in rather than drawing it.
 pub const MAX_COLUMNS: u8 = 12;
 
@@ -530,11 +572,23 @@ pub struct ChangeSet {
     pub styles: Vec<StyleId>,
     /// The document defaults changed: every paragraph must be re-resolved.
     pub all_styles: bool,
+    /// The ids in `dirty`, kept once there are too many to search one by one.
+    seen: HashSet<BlockId>,
 }
 
 impl ChangeSet {
     pub fn touch(&mut self, id: BlockId) {
-        if !self.dirty.contains(&id) {
+        const SEARCHED: usize = 32;
+        if self.dirty.len() < SEARCHED {
+            if !self.dirty.contains(&id) {
+                self.dirty.push(id);
+            }
+            return;
+        }
+        if self.seen.is_empty() {
+            self.seen.extend(self.dirty.iter().copied());
+        }
+        if self.seen.insert(id) {
             self.dirty.push(id);
         }
     }
@@ -554,11 +608,7 @@ impl ChangeSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.dirty.is_empty()
-            && !self.structural
-            && !self.sections
-            && self.styles.is_empty()
-            && !self.all_styles
+        *self == Self::default()
     }
 }
 
@@ -588,7 +638,8 @@ impl PartialEq for SavedAt {
 }
 
 /// The document: body blocks plus the bookkeeping needed by the editor.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Parts")]
 pub struct Document {
     #[serde(skip)]
     revision: Revision,
@@ -601,7 +652,7 @@ pub struct Document {
     flat: Vec<BlockId>,
     /// Where each paragraph lives: O(1) on the keystroke path.
     #[serde(skip)]
-    locations: HashMap<BlockId, ParaLocation>,
+    locations: IdMap<ParaLocation>,
     /// Flat indices of top-level paragraphs after index 0 that open a section.
     #[serde(skip)]
     section_starts: Vec<usize>,
@@ -614,10 +665,16 @@ pub struct Document {
     /// Bumped whenever structure, heading levels, TOC entries or styles change.
     #[serde(skip)]
     outline_epoch: u64,
+    /// How many batches are open (see [`begin_batch`](Self::begin_batch)).
+    #[serde(skip)]
+    batch: u32,
+    /// The indices need rebuilding when the outermost batch ends.
+    #[serde(skip)]
+    stale: bool,
     pub sections: Vec<Section>,
     pub styles: StyleSheet,
     /// Page numbering for the whole document. `None` uses the first section's settings (an
-    /// imported or pre-0.1.1 file); the app always sets `Some`.
+    /// imported or pre-0.1.1 file). The app always sets `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     page_numbering: Option<PageNumbering>,
     /// Lowercased words the writer chose to ignore (keep) in this document.
@@ -627,40 +684,39 @@ pub struct Document {
     saved_at: SavedAt,
 }
 
-/// Reading a `Document` rebuilds its indexes: the caches are derived state and are never
-/// written to a file.
-impl<'de> serde::Deserialize<'de> for Document {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(serde::Deserialize)]
-        struct Parts {
-            body: BlockList,
-            next_id: u64,
-            #[serde(default)]
-            sections: Vec<Section>,
-            #[serde(default)]
-            styles: StyleSheet,
-            #[serde(default)]
-            page_numbering: Option<PageNumbering>,
-            #[serde(default)]
-            ignored_words: BTreeSet<String>,
-            #[serde(default)]
-            saved_at: SavedAt,
+/// What a file holds of a [`Document`]. Reading one rebuilds its indexes: the caches are derived
+/// state and are never written to a file.
+#[derive(serde::Deserialize)]
+struct Parts {
+    body: BlockList,
+    next_id: u64,
+    #[serde(default)]
+    sections: Vec<Section>,
+    #[serde(default)]
+    styles: StyleSheet,
+    #[serde(default)]
+    page_numbering: Option<PageNumbering>,
+    #[serde(default)]
+    ignored_words: BTreeSet<String>,
+    #[serde(default)]
+    saved_at: SavedAt,
+}
+
+impl From<Parts> for Document {
+    fn from(parts: Parts) -> Self {
+        Self {
+            page_numbering: parts.page_numbering.map(PageNumbering::clamped),
+            ignored_words: normalise_words(parts.ignored_words),
+            saved_at: parts.saved_at,
+            ..Self::from_parts(parts.body, parts.next_id, parts.sections, parts.styles)
         }
-        let parts = Parts::deserialize(deserializer)?;
-        let mut doc = Document::from_parts(parts.body, parts.next_id, parts.sections, parts.styles);
-        doc.page_numbering = parts.page_numbering.map(PageNumbering::clamped);
-        doc.ignored_words = parts
-            .ignored_words
-            .into_iter()
-            .map(|w| w.trim().to_lowercase())
-            .filter(|w| !w.is_empty())
-            .collect();
-        doc.saved_at = parts.saved_at;
-        Ok(doc)
     }
+}
+
+/// Accepted spellings as they are kept: trimmed, in lower case, none of them blank.
+fn normalise_words(words: BTreeSet<String>) -> BTreeSet<String> {
+    let words = words.into_iter().map(|w| w.trim().to_lowercase());
+    words.filter(|w| !w.is_empty()).collect()
 }
 
 impl Default for Document {
@@ -669,44 +725,18 @@ impl Default for Document {
     }
 }
 
-/// Text that can be typed inside an existing word without changing the paragraph's word count:
-/// no white space and no character the CJK rule treats specially. The byte check keeps this
-/// cheap, and the character check catches U+00A0 and the other non-ASCII spaces below 0xE2.
-fn plain_word_text(text: &str) -> bool {
-    text.as_bytes().iter().copied().max().unwrap_or(0) < 0xE2
-        && !text.chars().any(char::is_whitespace)
-}
-
-/// A character inside an ordinary word: not white space and not a CJK ideograph, kana or
-/// East Asian punctuation (all U+2E80 and above), which start or separate words.
-fn ordinary_word_char(c: char) -> bool {
-    !c.is_whitespace() && (c as u32) < 0x2E80
+/// `range` widened to the white space on either side. An edit there cannot change the number of
+/// words outside it, so only this part of the paragraph is counted again.
+fn words_near(text: &str, range: &Range<usize>) -> Range<usize> {
+    let start = text[..range.start].rfind(char::is_whitespace);
+    let end = text[range.end..].find(char::is_whitespace);
+    start.unwrap_or(0)..end.map_or(text.len(), |at| range.end + at)
 }
 
 impl Document {
     /// A new document with one empty paragraph.
     pub fn new() -> Self {
-        let mut doc = Self {
-            body: BlockList::new(),
-            next_id: 1,
-            word_count: 0,
-            revision: Revision::default(),
-            flat: Vec::new(),
-            locations: HashMap::new(),
-            section_starts: Vec::new(),
-            toc_count: 0,
-            table_count: 0,
-            outline_epoch: 0,
-            sections: vec![Section::default()],
-            styles: StyleSheet::default(),
-            page_numbering: None,
-            ignored_words: BTreeSet::new(),
-            saved_at: SavedAt::default(),
-        };
-        let id = doc.alloc_id();
-        doc.body.push(Block::Paragraph(Paragraph::new(id, "")));
-        doc.reindex();
-        doc
+        Self::from_blocks(Vec::new())
     }
 
     /// Page numbering for the whole document (from the first section when the document has
@@ -742,12 +772,7 @@ impl Document {
     /// Replaces the document's accepted spelling list (normalised to trimmed lowercase)
     /// and returns the old one.
     pub fn set_ignored_words(&mut self, words: BTreeSet<String>) -> BTreeSet<String> {
-        let normalised = words
-            .into_iter()
-            .map(|w| w.trim().to_lowercase())
-            .filter(|w| !w.is_empty())
-            .collect();
-        let old = std::mem::replace(&mut self.ignored_words, normalised);
+        let old = std::mem::replace(&mut self.ignored_words, normalise_words(words));
         self.revision.0 = self.revision.0.wrapping_add(1);
         old
     }
@@ -763,14 +788,14 @@ impl Document {
         self.saved_at = SavedAt(Some(seconds));
     }
 
-    /// The next id this document would allocate: stitching shifts a following document's ids
-    /// from here so nothing collides.
     /// A counter that changes with every operation applied (undo and redo included). Equal
     /// values on the same document mean nothing has changed in between.
     pub fn revision(&self) -> u64 {
         self.revision.0
     }
 
+    /// The next id this document would allocate: stitching shifts a following document's ids
+    /// from here so nothing collides.
     pub fn next_free_id(&self) -> u64 {
         self.next_id
     }
@@ -787,16 +812,12 @@ impl Document {
     /// group. Table cell paragraphs shift with everything else. Used by document stitching.
     pub fn restamp(&mut self, shift: u64, list_shift: u64) {
         for block in &mut self.body.blocks {
-            match block {
+            match Arc::make_mut(block) {
                 Block::Paragraph(paragraph) => paragraph.restamp(shift, list_shift),
                 Block::Table(table) => {
                     table.id = BlockId(table.id.0 + shift);
-                    for row in &mut table.rows {
-                        for cell in &mut row.cells {
-                            for paragraph in &mut cell.paragraphs {
-                                paragraph.restamp(shift, list_shift);
-                            }
-                        }
+                    for paragraph in table.paragraphs_mut() {
+                        paragraph.restamp(shift, list_shift);
                     }
                 }
             }
@@ -813,21 +834,10 @@ impl Document {
             return;
         }
         for block in &blocks {
-            if let Block::Paragraph(paragraph) = block {
-                self.next_id = self.next_id.max(paragraph.id.0 + 1);
-            }
-            if let Block::Table(table) = block {
-                self.next_id = self.next_id.max(table.id.0 + 1);
-            }
+            self.next_id = self.next_id.max(block.id().0 + 1);
+            self.word_count += block.word_count();
         }
-        self.word_count += blocks
-            .iter()
-            .map(|block| match block {
-                Block::Paragraph(paragraph) => paragraph.word_count(),
-                Block::Table(table) => table.word_count(),
-            })
-            .sum::<usize>();
-        self.body.blocks.extend(blocks);
+        self.body.blocks.extend(blocks.into_iter().map(Arc::new));
         self.revision.0 = self.revision.0.wrapping_add(1);
         self.reindex();
     }
@@ -850,11 +860,13 @@ impl Document {
             word_count: 0,
             revision: Revision::default(),
             flat: Vec::new(),
-            locations: HashMap::new(),
+            locations: IdMap::default(),
             section_starts: Vec::new(),
             toc_count: 0,
             table_count: 0,
             outline_epoch: 0,
+            batch: 0,
+            stale: false,
             sections,
             styles,
             page_numbering: None,
@@ -879,26 +891,17 @@ impl Document {
             let Ok(paragraph) = self.paragraph_mut(id) else {
                 continue;
             };
-            if !paragraph
-                .images()
-                .iter()
-                .any(|image| image.media.is_placeholder())
-            {
-                continue;
-            }
             let mut images = paragraph.images().to_vec();
-            for image in &mut images {
-                if image.media.is_placeholder() {
-                    let Some(media) = resolve(&image.media) else {
-                        return Err(ModelError::MissingMedia {
-                            hash: image.media.hash(),
-                        });
-                    };
-                    image.media = media;
-                    filled += 1;
-                }
+            let missing = images.iter_mut().filter(|i| i.media.is_placeholder());
+            let before = filled;
+            for image in missing {
+                let hash = image.media.hash();
+                image.media = resolve(&image.media).ok_or(ModelError::MissingMedia { hash })?;
+                filled += 1;
             }
-            paragraph.restore_images(images);
+            if filled > before {
+                paragraph.restore_images(images);
+            }
         }
         Ok(filled)
     }
@@ -923,29 +926,62 @@ impl Document {
             list.push(Block::Paragraph(Paragraph::new(BlockId(1), "")));
             next_id = 2;
         }
-        let mut doc = Self {
-            body: BlockList::from_blocks(list),
-            next_id,
-            word_count: 0,
-            revision: Revision::default(),
-            flat: Vec::new(),
-            locations: HashMap::new(),
-            section_starts: Vec::new(),
-            toc_count: 0,
-            table_count: 0,
-            outline_epoch: 0,
-            sections: vec![Section::default()],
-            styles: StyleSheet::default(),
-            page_numbering: None,
-            ignored_words: BTreeSet::new(),
-            saved_at: SavedAt::default(),
-        };
-        doc.recount_words();
-        doc.reindex();
-        doc
+        let body = BlockList::from_blocks(list);
+        Self::from_parts(body, next_id, Vec::new(), StyleSheet::default())
     }
 
-    /// Rebuilds the flat paragraph order and the id-to-location map. O(paragraphs); called
+    /// Starts a run of operations that rebuilds the indices once, when the last open batch
+    /// ends, instead of after each operation. Until then paragraphs and blocks are found by id
+    /// as usual, but the flat order (`paragraph_at`, `index_of`, `section_of`) is out of date.
+    pub fn begin_batch(&mut self) {
+        self.batch += 1;
+        self.body.loose = true;
+    }
+
+    /// Ends a batch. Must be called for every [`begin_batch`](Self::begin_batch), also when an
+    /// operation in between failed.
+    pub fn end_batch(&mut self) {
+        self.batch = self.batch.saturating_sub(1);
+        if self.batch == 0 {
+            self.body.loose = false;
+            if std::mem::take(&mut self.stale) {
+                self.body.rebuild_positions();
+                self.reindex();
+            }
+        }
+    }
+
+    /// Notes that top-level paragraph `id` now sits at block `at`, or is gone.
+    fn paragraph_moved(&mut self, id: BlockId, at: Option<usize>) {
+        if self.batch == 0 {
+            return self.reindex();
+        }
+        self.stale = true;
+        match at {
+            Some(block) => {
+                let location = ParaLocation {
+                    block,
+                    table: None,
+                    index: block,
+                };
+                self.locations.insert(id, location);
+            }
+            None => {
+                self.locations.remove(&id);
+            }
+        }
+    }
+
+    /// Rebuilds every index now, also inside a batch: for tables, whose cells hold many
+    /// paragraphs.
+    fn restructured(&mut self) {
+        if self.batch > 0 {
+            self.body.rebuild_positions();
+        }
+        self.reindex();
+    }
+
+    /// Rebuilds the flat paragraph order and the id-to-location map. O(paragraphs). Called
     /// on structural edits only, never on typing.
     fn reindex(&mut self) {
         self.flat.clear();
@@ -954,49 +990,37 @@ impl Document {
         self.toc_count = 0;
         self.table_count = 0;
         self.outline_epoch = self.outline_epoch.wrapping_add(1);
-        for (block_index, block) in self.body.iter().enumerate() {
+        let mut add = |p: &Paragraph, block: usize, table: Option<TableCellLocation>| {
+            let index = self.flat.len();
+            if index > 0 && table.is_none() && p.props.section_start {
+                self.section_starts.push(index);
+            }
+            if p.props.toc_target.is_some() {
+                self.toc_count += 1;
+            }
+            self.flat.push(p.id);
+            let location = ParaLocation {
+                block,
+                table,
+                index,
+            };
+            self.locations.insert(p.id, location);
+        };
+        for (index, block) in self.body.iter().enumerate() {
             match block {
-                Block::Paragraph(p) => {
-                    let index = self.flat.len();
-                    if index > 0 && p.props.section_start {
-                        self.section_starts.push(index);
-                    }
-                    if p.props.toc_target.is_some() {
-                        self.toc_count += 1;
-                    }
-                    self.flat.push(p.id);
-                    self.locations.insert(
-                        p.id,
-                        ParaLocation {
-                            block: block_index,
-                            table: None,
-                            index,
-                        },
-                    );
-                }
+                Block::Paragraph(p) => add(p, index, None),
                 Block::Table(t) => {
                     self.table_count += 1;
                     for (row, r) in t.rows.iter().enumerate() {
                         for (cell, c) in r.cells.iter().enumerate() {
                             for (paragraph, p) in c.paragraphs.iter().enumerate() {
-                                let index = self.flat.len();
-                                if p.props.toc_target.is_some() {
-                                    self.toc_count += 1;
-                                }
-                                self.flat.push(p.id);
-                                self.locations.insert(
-                                    p.id,
-                                    ParaLocation {
-                                        block: block_index,
-                                        table: Some(TableCellLocation {
-                                            table: t.id,
-                                            row,
-                                            cell,
-                                            paragraph,
-                                        }),
-                                        index,
-                                    },
-                                );
+                                let location = TableCellLocation {
+                                    table: t.id,
+                                    row,
+                                    cell,
+                                    paragraph,
+                                };
+                                add(p, index, Some(location));
                             }
                         }
                     }
@@ -1006,7 +1030,7 @@ impl Document {
     }
 
     /// A fresh table with `rows` rows and `columns` columns, each cell holding one empty
-    /// paragraph. Ids are allocated; insert it with [`Operation::InsertTable`].
+    /// paragraph. Ids are allocated. Insert it with [`Operation::InsertTable`].
     pub fn new_table(&mut self, rows: usize, columns: usize, width_pt: f32) -> Table {
         let columns = columns.max(1);
         let rows = rows.max(1);
@@ -1021,15 +1045,10 @@ impl Document {
             borders: TableBorders::default(),
         };
         for _ in 0..rows {
-            let mut cells = Vec::with_capacity(columns);
-            for _ in 0..columns {
-                let paragraph = self.alloc_id();
-                cells.push(TableCell::new(Paragraph::new(paragraph, "")));
-            }
+            let cells = (0..columns).map(|_| Paragraph::new(self.alloc_id(), ""));
             table.rows.push(TableRow {
-                cells,
-                min_height_pt: 0.0,
-                keep_together: false,
+                cells: cells.map(TableCell::new).collect(),
+                ..TableRow::default()
             });
         }
         table
@@ -1044,23 +1063,19 @@ impl Document {
         if kind.has_title() {
             let title = kind.default_title();
             let mut paragraph = Paragraph::new(self.alloc_id(), title);
-            paragraph.set_runs(vec![crate::paragraph::Run {
+            paragraph.set_runs(vec![Run {
                 range: 0..title.len(),
-                format: crate::format::CharFormat {
-                    weight: Some(700),
-                    ..crate::format::CharFormat::default()
-                },
+                format: CharFormat::bold(),
             }]);
             rows.push(TableRow {
                 cells: vec![TableCell::new(paragraph)],
-                min_height_pt: 0.0,
                 keep_together: true,
+                ..TableRow::default()
             });
         }
         rows.push(TableRow {
             cells: vec![TableCell::new(Paragraph::new(self.alloc_id(), ""))],
-            min_height_pt: 0.0,
-            keep_together: false,
+            ..TableRow::default()
         });
         Table {
             id,
@@ -1116,7 +1131,11 @@ impl Document {
 
     pub fn paragraph(&self, id: BlockId) -> Option<&Paragraph> {
         let location = *self.locations.get(&id)?;
-        let block = self.body.at(location.block)?;
+        let holder = location.table.map_or(id, |cell| cell.table);
+        let block = match self.body.at(location.block) {
+            Some(block) if block.id() == holder => block,
+            _ => self.body.get(holder)?,
+        };
         match location.table {
             None => block.as_paragraph(),
             Some(cell) => block
@@ -1147,7 +1166,9 @@ impl Document {
     }
 
     /// Paragraph ids in document order, table cells included.
-    pub fn paragraph_ids(&self) -> impl Iterator<Item = BlockId> + '_ {
+    pub fn paragraph_ids(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = BlockId> + ExactSizeIterator + '_ {
         self.flat.iter().copied()
     }
 
@@ -1187,28 +1208,14 @@ impl Document {
                 if !p.text().is_char_boundary(offset) || offset > p.len() {
                     return Err(ModelError::NotCharBoundary { block, offset });
                 }
-                // Typing an ordinary character inside a word, or at either end of one, leaves
-                // the count alone. A separator in the text, a CJK neighbour, or the space
-                // beside a word needs a fresh count.
-                let plain = plain_word_text(&text);
-                let source = p.text();
-                let left = source[..offset].chars().next_back();
-                let right = source[offset..].chars().next();
-                let stays_in_word = match (left, right) {
-                    (None, Some(r)) => ordinary_word_char(r),
-                    (Some(l), None) => ordinary_word_char(l),
-                    (Some(l), Some(r)) => ordinary_word_char(l) && ordinary_word_char(r),
-                    (None, None) => false,
-                };
-                let before = (!(plain && stays_in_word)).then(|| p.word_count());
+                let near = words_near(p.text(), &(offset..offset));
+                let before = count_words(&p.text()[near.clone()]);
                 match &format {
                     Some(runs) => p.insert_text_formatted(offset, &text, runs),
                     None => p.insert_text(offset, &text),
                 }
-                if let Some(before) = before {
-                    let after = p.word_count();
-                    self.word_count = self.word_count - before + after;
-                }
+                let after = count_words(&p.text()[near.start..near.end + text.len()]);
+                self.word_count = self.word_count - before + after;
                 Ok(Operation::DeleteRange {
                     block,
                     range: offset..offset + text.len(),
@@ -1224,24 +1231,16 @@ impl Document {
                         len: p.len(),
                     });
                 }
-                // Removing an ordinary character from the middle of a word leaves the count
-                // alone. At either edge the word may disappear, so recount there.
-                let text = p.text();
-                let plain = plain_word_text(&text[range.clone()]);
-                let left = text[..range.start].chars().next_back();
-                let right = text[range.end..].chars().next();
-                let inside_word =
-                    left.is_some_and(ordinary_word_char) && right.is_some_and(ordinary_word_char);
-                let before = (!(plain && inside_word)).then(|| p.word_count());
-                let (removed, runs) = p.delete_range_with_runs(range.clone());
-                if let Some(before) = before {
-                    let after = p.word_count();
-                    self.word_count = self.word_count - before + after;
-                }
+                let near = words_near(p.text(), &range);
+                let before = count_words(&p.text()[near.clone()]);
+                let offset = range.start;
+                let (text, runs) = p.delete_range_with_runs(range);
+                let after = count_words(&p.text()[near.start..near.end - text.len()]);
+                self.word_count = self.word_count - before + after;
                 Ok(Operation::InsertText {
                     block,
-                    offset: range.start,
-                    text: removed,
+                    offset,
+                    text,
                     format: Some(runs),
                 })
             }
@@ -1257,173 +1256,111 @@ impl Document {
                 let location = self
                     .location_of(block)
                     .ok_or(ModelError::BlockNotFound(block))?;
-                {
-                    let p = self
-                        .paragraph(block)
-                        .ok_or(ModelError::NotParagraph(block))?;
-                    if !p.text().is_char_boundary(offset) || offset > p.len() {
-                        return Err(ModelError::NotCharBoundary { block, offset });
-                    }
+                let p = self
+                    .paragraph_mut(block)
+                    .map_err(|_| ModelError::NotParagraph(block))?;
+                if !p.text().is_char_boundary(offset) || offset > p.len() {
+                    return Err(ModelError::NotCharBoundary { block, offset });
                 }
-                let before = self
-                    .paragraph(block)
-                    .map(Paragraph::word_count)
-                    .unwrap_or(0);
-                let tail = self.paragraph_mut(block)?.split_off(offset, new_id, props);
-                let after = self
-                    .paragraph(block)
-                    .map(Paragraph::word_count)
-                    .unwrap_or(0)
-                    + tail.word_count();
+                let before = p.word_count();
+                let tail = p.split_off(offset, new_id, props);
+                let after = p.word_count() + tail.word_count();
                 self.word_count = self.word_count - before + after;
-                match location.table {
-                    Some(cell) => {
-                        let table = self
-                            .table_mut(cell.table)
-                            .ok_or(ModelError::BlockNotFound(cell.table))?;
-                        let table_cell = table
-                            .cell_mut(cell.row, cell.cell)
-                            .ok_or(ModelError::BlockNotFound(block))?;
-                        let at = (cell.paragraph + 1).min(table_cell.paragraphs.len());
-                        table_cell.paragraphs.insert(at, tail);
-                    }
-                    None => {
-                        let index = self
-                            .body
-                            .index_of(block)
-                            .ok_or(ModelError::BlockNotFound(block))?;
-                        self.body.insert(index + 1, Block::Paragraph(tail));
-                    }
+                if let Some(cell) = location.table {
+                    let paragraphs = self.cell_paragraphs_mut(block, cell)?;
+                    paragraphs.insert(cell.paragraph + 1, tail);
+                    self.restructured();
+                } else {
+                    let index = self.position(block)?;
+                    self.body.insert(index + 1, Block::Paragraph(tail));
+                    self.paragraph_moved(new_id, Some(index + 1));
                 }
-                self.reindex();
                 Ok(Operation::MergeBlocks { first: block })
             }
             Operation::MergeBlocks { first } => {
                 let location = self
                     .location_of(first)
                     .ok_or(ModelError::BlockNotFound(first))?;
-                if let Some(cell) = location.table {
-                    let next = {
-                        let table = self
-                            .table(cell.table)
-                            .ok_or(ModelError::BlockNotFound(cell.table))?;
-                        table
-                            .cell(cell.row, cell.cell)
-                            .and_then(|c| c.paragraphs.get(cell.paragraph + 1))
-                            .cloned()
-                    };
-                    let Some(next) = next else {
+                let (next, props, next_words) = if let Some(cell) = location.table {
+                    let paragraphs = self.cell_paragraphs_mut(first, cell)?;
+                    if cell.paragraph + 1 >= paragraphs.len() {
                         // A cell's last paragraph cannot merge into the next cell.
                         return Err(ModelError::NotParagraph(first));
-                    };
-                    let boundary = self.paragraph(first).map(Paragraph::len).unwrap_or(0);
-                    let next_id = next.id;
-                    let next_props = next.props;
-                    let before = self
-                        .paragraph(first)
-                        .map(Paragraph::word_count)
-                        .unwrap_or(0)
-                        + next.word_count();
-                    {
-                        let table = self
-                            .table_mut(cell.table)
-                            .ok_or(ModelError::BlockNotFound(cell.table))?;
-                        let table_cell = table
-                            .cell_mut(cell.row, cell.cell)
-                            .ok_or(ModelError::BlockNotFound(first))?;
-                        if cell.paragraph + 1 < table_cell.paragraphs.len() {
-                            table_cell.paragraphs.remove(cell.paragraph + 1);
-                        }
                     }
-                    let p = self.paragraph_mut(first)?;
-                    p.append(next);
-                    let after = p.word_count();
-                    self.word_count = self.word_count - before + after;
-                    self.reindex();
-                    return Ok(Operation::SplitBlock {
-                        block: first,
-                        offset: boundary,
-                        new_id: next_id,
-                        props: Some(next_props),
-                    });
-                }
-                let index = self
-                    .body
-                    .index_of(first)
-                    .ok_or(ModelError::BlockNotFound(first))?;
-                let next_id = self
-                    .body
-                    .id_at(index + 1)
-                    .ok_or(ModelError::BlockNotFound(first))?;
-                let (boundary, before, next_props) = {
-                    let next = self
-                        .paragraph(next_id)
-                        .ok_or(ModelError::NotParagraph(next_id))?;
-                    let first_para = self
-                        .paragraph(first)
-                        .ok_or(ModelError::NotParagraph(first))?;
-                    // The split that undoes the merge lands at the end of the original
-                    // first paragraph, not at the length of the second one.
-                    (
-                        first_para.len(),
-                        first_para.word_count() + next.word_count(),
-                        next.props,
-                    )
+                    let next = paragraphs.remove(cell.paragraph + 1);
+                    let (props, words) = (next.props, next.word_count());
+                    (next, props, words)
+                } else {
+                    let at = self.position(first)? + 1;
+                    let next_id = self.body.id_at(at);
+                    let next_id = next_id.ok_or(ModelError::BlockNotFound(first))?;
+                    // Both are looked up before the removal, so an error leaves the document
+                    // unchanged.
+                    let next = self.paragraph(next_id);
+                    let next = next.ok_or(ModelError::NotParagraph(next_id))?;
+                    let (props, words) = (next.props, next.word_count());
+                    if self.paragraph(first).is_none() {
+                        return Err(ModelError::NotParagraph(first));
+                    }
+                    let Some(Block::Paragraph(next)) = self.body.remove(at) else {
+                        return Err(ModelError::NotParagraph(next_id));
+                    };
+                    (next, props, words)
                 };
-                let next = self
-                    .body
-                    .remove(index + 1)
-                    .ok_or(ModelError::BlockNotFound(first))?;
-                let Block::Paragraph(next) = next else {
-                    return Err(ModelError::NotParagraph(next_id));
-                };
+                let new_id = next.id;
                 let p = self.paragraph_mut(first)?;
+                // The split that undoes the merge lands at the end of the original first
+                // paragraph, not at the length of the second one.
+                let offset = p.len();
+                let before = p.word_count() + next_words;
                 p.append(next);
                 let after = p.word_count();
                 self.word_count = self.word_count - before + after;
-                self.reindex();
+                if location.table.is_some() {
+                    self.restructured();
+                } else {
+                    self.paragraph_moved(new_id, None);
+                }
                 Ok(Operation::SplitBlock {
                     block: first,
-                    offset: boundary,
-                    new_id: next_id,
-                    props: Some(next_props),
+                    offset,
+                    new_id,
+                    props: Some(props),
                 })
             }
             Operation::InsertBlock { index, block } => {
-                if index > self.body.len() {
-                    return Err(ModelError::IndexOutOfBounds {
-                        index,
-                        len: self.body.len(),
-                    });
+                let len = self.body.len();
+                if index > len {
+                    return Err(ModelError::IndexOutOfBounds { index, len });
                 }
                 self.word_count += block.word_count();
                 let id = block.id();
+                let table = block.as_table().is_some();
                 self.body.insert(index, block);
-                self.reindex();
+                if table {
+                    self.restructured();
+                } else {
+                    self.paragraph_moved(id, Some(index));
+                }
                 Ok(Operation::RemoveBlock { block: id })
             }
-            Operation::RemoveBlock { block } => {
-                let index = self
-                    .body
-                    .index_of(block)
-                    .ok_or(ModelError::BlockNotFound(block))?;
-                let removed = self
-                    .body
-                    .remove(index)
-                    .ok_or(ModelError::BlockNotFound(block))?;
-                self.word_count = self.word_count.saturating_sub(removed.word_count());
-                self.reindex();
-                Ok(Operation::InsertBlock {
-                    index,
-                    block: removed,
-                })
+            Operation::RemoveBlock { block: id } => {
+                let index = self.position(id)?;
+                let Some(block) = self.body.remove(index) else {
+                    return Err(ModelError::BlockNotFound(id));
+                };
+                self.word_count = self.word_count.saturating_sub(block.word_count());
+                if block.as_table().is_some() {
+                    self.restructured();
+                } else {
+                    self.paragraph_moved(id, None);
+                }
+                Ok(Operation::InsertBlock { index, block })
             }
             Operation::InsertTable { index, mut table } => {
-                if index > self.body.len() {
-                    return Err(ModelError::IndexOutOfBounds {
-                        index,
-                        len: self.body.len(),
-                    });
+                let len = self.body.len();
+                if index > len {
+                    return Err(ModelError::IndexOutOfBounds { index, len });
                 }
                 if self.body.get(table.id).is_some() {
                     return Err(ModelError::DuplicateBlockId(table.id));
@@ -1432,81 +1369,56 @@ impl Document {
                 let id = table.id;
                 self.word_count += table.word_count();
                 self.body.insert(index, Block::Table(table));
-                self.reindex();
+                self.restructured();
                 Ok(Operation::RemoveTable { table: id })
             }
-            Operation::RemoveTable { table } => {
-                let index = self
-                    .body
-                    .index_of(table)
-                    .ok_or(ModelError::BlockNotFound(table))?;
-                let removed = self
-                    .body
-                    .remove(index)
-                    .ok_or(ModelError::BlockNotFound(table))?;
-                let Block::Table(removed) = removed else {
-                    return Err(ModelError::NotTable(table));
+            Operation::RemoveTable { table: id } => {
+                let index = self.position(id)?;
+                let Some(Block::Table(table)) = self.body.remove(index) else {
+                    return Err(ModelError::NotTable(id));
                 };
-                self.word_count = self.word_count.saturating_sub(removed.word_count());
-                self.reindex();
-                Ok(Operation::InsertTable {
-                    index,
-                    table: removed,
-                })
+                self.word_count = self.word_count.saturating_sub(table.word_count());
+                self.restructured();
+                Ok(Operation::InsertTable { index, table })
             }
             Operation::ReplaceTable { table, mut new } => {
-                let index = self
-                    .body
-                    .index_of(table)
-                    .ok_or(ModelError::BlockNotFound(table))?;
-                if new.id != table {
+                let index = self.position(table)?;
+                let slot = self.body.at_mut(index).and_then(Block::as_table_mut);
+                let Some(slot) = slot.filter(|_| new.id == table) else {
                     return Err(ModelError::NotTable(table));
-                }
-                new.normalise();
-                let old = {
-                    let slot = self
-                        .body
-                        .at_mut(index)
-                        .ok_or(ModelError::BlockNotFound(table))?;
-                    let Block::Table(slot) = slot else {
-                        return Err(ModelError::NotTable(table));
-                    };
-                    std::mem::replace(slot, new)
                 };
-                self.word_count = self.word_count - old.word_count()
-                    + self.table(table).map(Table::word_count).unwrap_or(0);
-                self.reindex();
+                new.normalise();
+                let after = new.word_count();
+                let old = std::mem::replace(slot, new);
+                self.word_count = self.word_count - old.word_count() + after;
+                self.restructured();
                 Ok(Operation::ReplaceTable { table, new: old })
             }
+            // The rest replace one value: the inverse is the same operation with the old one.
             Operation::SetRuns { block, runs } => {
-                let old = self.paragraph_mut(block)?.set_runs(runs);
-                Ok(Operation::SetRuns { block, runs: old })
+                let runs = self.paragraph_mut(block)?.set_runs(runs);
+                Ok(Operation::SetRuns { block, runs })
             }
             Operation::SetParaProps { block, props } => {
-                let loc = self.location_of(block);
-                let new_toc = props.toc_target.is_some();
-                let new_section = props.section_start;
-                let new_outline = props.outline_level;
-                let new_toc_target = props.toc_target;
-                let new_style = props.style;
                 let old = self.paragraph_mut(block)?.set_props(props);
-                if old.outline_level != new_outline
-                    || old.toc_target != new_toc_target
-                    || old.style != new_style
+                if old.outline_level != props.outline_level
+                    || old.toc_target != props.toc_target
+                    || old.style != props.style
                 {
                     self.outline_epoch = self.outline_epoch.wrapping_add(1);
                 }
-                match (old.toc_target.is_some(), new_toc) {
+                match (old.toc_target.is_some(), props.toc_target.is_some()) {
                     (false, true) => self.toc_count += 1,
                     (true, false) => self.toc_count = self.toc_count.saturating_sub(1),
                     _ => {}
                 }
-                if old.section_start != new_section
-                    && let Some(loc) = loc
+                if old.section_start != props.section_start
+                    && let Some(loc) = self.location_of(block)
                     && loc.table.is_none()
                     && loc.index > 0
                 {
-                    match (self.section_starts.binary_search(&loc.index), new_section) {
+                    let known = self.section_starts.binary_search(&loc.index);
+                    match (known, props.section_start) {
                         (Err(pos), true) => self.section_starts.insert(pos, loc.index),
                         (Ok(pos), false) => {
                             self.section_starts.remove(pos);
@@ -1517,111 +1429,107 @@ impl Document {
                 Ok(Operation::SetParaProps { block, props: old })
             }
             Operation::SetFootnote { block, note } => {
-                let old = self.paragraph_mut(block)?.set_note(note);
-                Ok(Operation::SetFootnote { block, note: old })
+                let note = self.paragraph_mut(block)?.set_note(note);
+                Ok(Operation::SetFootnote { block, note })
             }
             Operation::SetNotes { block, notes } => {
-                let old = self.paragraph_mut(block)?.set_notes(notes);
-                Ok(Operation::SetNotes { block, notes: old })
+                let notes = self.paragraph_mut(block)?.set_notes(notes);
+                Ok(Operation::SetNotes { block, notes })
             }
             Operation::SetBookmarks { block, bookmarks } => {
-                let old = self.paragraph_mut(block)?.set_bookmarks(bookmarks);
-                Ok(Operation::SetBookmarks {
-                    block,
-                    bookmarks: old,
-                })
+                let bookmarks = self.paragraph_mut(block)?.set_bookmarks(bookmarks);
+                Ok(Operation::SetBookmarks { block, bookmarks })
             }
             Operation::SetImages { block, images } => {
-                let old = self.paragraph_mut(block)?.set_images(images);
-                Ok(Operation::SetImages { block, images: old })
+                let images = self.paragraph_mut(block)?.set_images(images);
+                Ok(Operation::SetImages { block, images })
             }
             Operation::SetPageNumbering { numbering } => {
-                let old = self.set_page_numbering(numbering);
-                Ok(Operation::SetPageNumbering { numbering: old })
+                let numbering = self.set_page_numbering(numbering);
+                Ok(Operation::SetPageNumbering { numbering })
             }
             Operation::SetIgnoredWords { words } => {
-                let old = self.set_ignored_words(words);
-                Ok(Operation::SetIgnoredWords { words: old })
+                let words = self.set_ignored_words(words);
+                Ok(Operation::SetIgnoredWords { words })
             }
             Operation::SetCrossRefs { block, cross_refs } => {
-                let old = self.paragraph_mut(block)?.set_cross_refs(cross_refs);
-                Ok(Operation::SetCrossRefs {
-                    block,
-                    cross_refs: old,
-                })
+                let cross_refs = self.paragraph_mut(block)?.set_cross_refs(cross_refs);
+                Ok(Operation::SetCrossRefs { block, cross_refs })
             }
             Operation::SetDateTimeFields { block, date_fields } => {
-                let old = self.paragraph_mut(block)?.set_date_fields(date_fields);
-                Ok(Operation::SetDateTimeFields {
-                    block,
-                    date_fields: old,
-                })
+                let date_fields = self.paragraph_mut(block)?.set_date_fields(date_fields);
+                Ok(Operation::SetDateTimeFields { block, date_fields })
             }
             Operation::SetRuby { block, ruby } => {
-                let old = self.paragraph_mut(block)?.set_ruby(ruby);
-                Ok(Operation::SetRuby { block, ruby: old })
+                let ruby = self.paragraph_mut(block)?.set_ruby(ruby);
+                Ok(Operation::SetRuby { block, ruby })
             }
             Operation::SetLinks { block, links } => {
-                let old = self.paragraph_mut(block)?.set_links(links);
-                Ok(Operation::SetLinks { block, links: old })
+                let links = self.paragraph_mut(block)?.set_links(links);
+                Ok(Operation::SetLinks { block, links })
             }
             Operation::AddSection { index, section } => {
-                if index > self.sections.len() {
-                    return Err(ModelError::SectionNotFound {
-                        index,
-                        len: self.sections.len(),
-                    });
+                let len = self.sections.len();
+                if index > len {
+                    return Err(ModelError::SectionNotFound { index, len });
                 }
                 self.sections.insert(index, section);
                 Ok(Operation::RemoveSection { index })
             }
             Operation::RemoveSection { index } => {
-                if index >= self.sections.len() {
-                    return Err(ModelError::SectionNotFound {
-                        index,
-                        len: self.sections.len(),
-                    });
+                let len = self.sections.len();
+                if index >= len {
+                    return Err(ModelError::SectionNotFound { index, len });
                 }
                 let section = self.sections.remove(index);
                 Ok(Operation::AddSection { index, section })
             }
             Operation::SetSection { index, section } => {
                 let len = self.sections.len();
-                let slot = self
-                    .sections
-                    .get_mut(index)
-                    .ok_or(ModelError::SectionNotFound { index, len })?;
-                let old = std::mem::replace(slot, section);
-                Ok(Operation::SetSection {
-                    index,
-                    section: old,
-                })
+                let Some(slot) = self.sections.get_mut(index) else {
+                    return Err(ModelError::SectionNotFound { index, len });
+                };
+                let section = std::mem::replace(slot, section);
+                Ok(Operation::SetSection { index, section })
             }
             Operation::SetParaDefaults { para } => {
-                let old = std::mem::replace(&mut self.styles.para_defaults, para);
-                Ok(Operation::SetParaDefaults { para: old })
+                let para = std::mem::replace(&mut self.styles.para_defaults, para);
+                Ok(Operation::SetParaDefaults { para })
             }
             Operation::SetCharDefaults { char } => {
-                let old = std::mem::replace(&mut self.styles.defaults, char);
-                Ok(Operation::SetCharDefaults { char: old })
+                let char = std::mem::replace(&mut self.styles.defaults, char);
+                Ok(Operation::SetCharDefaults { char })
             }
-            Operation::SetStyle { id, style } => {
-                let slot = self
-                    .styles
-                    .paragraph
-                    .get_mut(id.0 as usize)
-                    .ok_or(ModelError::StyleNotFound(id))?;
-                let old = std::mem::replace(slot, *style);
-                Ok(Operation::SetStyle {
-                    id,
-                    style: Box::new(old),
-                })
+            Operation::SetStyle { id, mut style } => {
+                let Some(slot) = self.styles.paragraph.get_mut(id.0 as usize) else {
+                    return Err(ModelError::StyleNotFound(id));
+                };
+                std::mem::swap(slot, &mut *style);
+                Ok(Operation::SetStyle { id, style })
             }
         }
     }
 
+    /// Position of a top-level block.
+    fn position(&self, id: BlockId) -> Result<usize, ModelError> {
+        self.body.index_of(id).ok_or(ModelError::BlockNotFound(id))
+    }
+
+    /// The paragraphs of the table cell that holds paragraph `id`.
+    fn cell_paragraphs_mut(
+        &mut self,
+        id: BlockId,
+        cell: TableCellLocation,
+    ) -> Result<&mut Vec<Paragraph>, ModelError> {
+        self.table_mut(cell.table)
+            .ok_or(ModelError::BlockNotFound(cell.table))?
+            .cell_mut(cell.row, cell.cell)
+            .map(|cell| &mut cell.paragraphs)
+            .ok_or(ModelError::BlockNotFound(id))
+    }
+
     /// The bullet or number of every paragraph in order (`None` for non-list paragraphs).
-    /// One O(paragraphs) pass; run only when the structure or list settings change.
+    /// One O(paragraphs) pass. Run only when the structure or list settings change.
     pub fn list_labels(&self) -> Vec<Option<String>> {
         crate::lists::number_items(self.paragraphs().map(|p| p.props.list.as_ref()))
     }
@@ -1642,9 +1550,7 @@ impl Document {
     /// The document's page setup: section 0's, which every section shares until per-section
     /// geometry arrives (see [`Section`]).
     pub fn page_setup(&self) -> PageSetup {
-        self.sections
-            .first()
-            .map_or_else(PageSetup::default, |s| s.page)
+        self.sections.first().map(|s| s.page).unwrap_or_default()
     }
 
     /// The props of paragraph `id`, if it is one.
@@ -1657,9 +1563,13 @@ impl Document {
             .locations
             .get(&id)
             .ok_or(ModelError::BlockNotFound(id))?;
-        let block = self
-            .body
-            .at_mut(location.block)
+        let holder = location.table.map_or(id, |cell| cell.table);
+        let at = match self.body.id_at(location.block) {
+            Some(found) if found == holder => Some(location.block),
+            _ => self.body.index_of(holder),
+        };
+        let block = at
+            .and_then(|at| self.body.at_mut(at))
             .ok_or(ModelError::BlockNotFound(id))?;
         match location.table {
             None => block.as_paragraph_mut().ok_or(ModelError::NotParagraph(id)),
@@ -1682,11 +1592,6 @@ impl Document {
         Ok(inverses)
     }
 
-    /// Recomputes the cached word count from scratch (used after bulk import).
-    pub fn recount_words(&mut self) {
-        self.word_count = self.body.iter().map(Block::word_count).sum();
-    }
-
     /// Structural equality, ignoring paragraph edit versions and the id allocator.
     ///
     /// Undo increments versions again (they are cache keys, not content), so this is the
@@ -1695,12 +1600,9 @@ impl Document {
         self.word_count == other.word_count
             && self.sections == other.sections
             && self.styles == other.styles
-            && self.body.iter().count() == other.body.iter().count()
-            && self
-                .body
-                .iter()
-                .zip(other.body.iter())
-                .all(|(a, b)| a.content_eq(b))
+            && all_eq(&self.body.blocks, &other.body.blocks, |a, b| {
+                a.content_eq(b)
+            })
     }
 }
 
@@ -1709,55 +1611,39 @@ impl ChangeSet {
     pub fn from_operation(op: &Operation) -> Self {
         let mut set = ChangeSet::default();
         match op {
-            Operation::InsertText { block, .. } | Operation::DeleteRange { block, .. } => {
-                set.touch(*block);
-            }
+            Operation::InsertText { .. }
+            | Operation::DeleteRange { .. }
+            | Operation::SetParaProps { .. }
+            | Operation::SetRuns { .. }
+            | Operation::SetFootnote { .. }
+            | Operation::SetNotes { .. }
+            | Operation::SetBookmarks { .. }
+            | Operation::SetImages { .. }
+            | Operation::SetCrossRefs { .. }
+            | Operation::SetDateTimeFields { .. }
+            | Operation::SetRuby { .. }
+            | Operation::SetLinks { .. } => set.touch(op.block()),
             Operation::SplitBlock { block, new_id, .. } => {
                 set.touch(*block);
                 set.touch(*new_id);
                 set.structural = true;
             }
-            Operation::MergeBlocks { first } => {
-                set.touch(*first);
+            Operation::MergeBlocks { .. }
+            | Operation::InsertBlock { .. }
+            | Operation::RemoveBlock { .. }
+            | Operation::InsertTable { .. }
+            | Operation::RemoveTable { .. }
+            | Operation::ReplaceTable { .. } => {
+                set.touch(op.block());
                 set.structural = true;
             }
-            Operation::InsertBlock { block, .. } => {
-                set.touch(block.id());
-                set.structural = true;
-            }
-            Operation::RemoveBlock { block } => {
-                set.touch(*block);
-                set.structural = true;
-            }
-            Operation::InsertTable { table, .. } => {
-                set.touch(table.id);
-                set.structural = true;
-            }
-            Operation::RemoveTable { table } => {
-                set.touch(*table);
-                set.structural = true;
-            }
-            Operation::ReplaceTable { table, .. } => {
-                set.touch(*table);
-                set.structural = true;
-            }
-            Operation::SetParaProps { block, .. } | Operation::SetRuns { block, .. } => {
-                set.touch(*block)
-            }
-            Operation::SetFootnote { block, .. } => set.touch(*block),
-            Operation::SetNotes { block, .. } => set.touch(*block),
-            Operation::SetBookmarks { block, .. } => set.touch(*block),
-            Operation::SetImages { block, .. } => set.touch(*block),
-            Operation::SetCrossRefs { block, .. } => set.touch(*block),
-            Operation::SetDateTimeFields { block, .. } => set.touch(*block),
-            Operation::SetRuby { block, .. } => set.touch(*block),
-            Operation::SetLinks { block, .. } => set.touch(*block),
             // Page numbers are drawn on every page, so every page's hash changes.
-            Operation::SetPageNumbering { .. } => set.sections = true,
+            Operation::SetPageNumbering { .. }
+            | Operation::AddSection { .. }
+            | Operation::RemoveSection { .. }
+            | Operation::SetSection { .. } => set.sections = true,
             // Spelling underlines live outside the layout cache.
             Operation::SetIgnoredWords { .. } => {}
-            Operation::AddSection { .. } | Operation::RemoveSection { .. } => set.sections = true,
-            Operation::SetSection { .. } => set.sections = true,
             Operation::SetStyle { id, .. } => set.styles.push(*id),
             // Every paragraph resolves through the defaults.
             Operation::SetParaDefaults { .. } | Operation::SetCharDefaults { .. } => {
@@ -1775,12 +1661,8 @@ fn reassign_ids(block: &mut Block, next_id: &mut u64, taken: &mut HashSet<u64>) 
         Block::Paragraph(p) => p.id = unique_id(p.id, next_id, taken),
         Block::Table(t) => {
             t.id = unique_id(t.id, next_id, taken);
-            for row in &mut t.rows {
-                for cell in &mut row.cells {
-                    for p in &mut cell.paragraphs {
-                        p.id = unique_id(p.id, next_id, taken);
-                    }
-                }
+            for p in t.paragraphs_mut() {
+                p.id = unique_id(p.id, next_id, taken);
             }
         }
     }

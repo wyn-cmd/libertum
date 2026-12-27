@@ -5,7 +5,7 @@
 //! The decoder reports only how many channels a clip has, not which is which, so the usual
 //! layouts are assumed by count (the order WAV, FLAC and the common AAC and Vorbis mappings use):
 //! 3 = L R C, 4 = L R Ls Rs, 5 = L R C Ls Rs, 6 = L R C LFE Ls Rs, 7 = L R C LFE Cs Sl Sr,
-//! 8 = L R C LFE Ls Rs Sl Sr. The centre and the rear and side channels go in at -3 dB; the LFE
+//! 8 = L R C LFE Ls Rs Sl Sr. The centre and the rear and side channels go in at -3 dB. The LFE
 //! (bass effects) is left out, as is usual for a stereo mix. The result is scaled so that every
 //! channel at full scale together cannot go past full scale, which makes a mix a little quieter
 //! than the front pair alone rather than letting it clip.
@@ -18,40 +18,20 @@ const HALF_POWER: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// How much of each input channel goes to the left and to the right output, or `None` for a
 /// count this does not know (0, 1 and 2 need no mixing).
 pub fn matrix(channels: u16) -> Option<Vec<(f32, f32)>> {
-    let h = HALF_POWER;
-    let weights: Vec<(f32, f32)> = match channels {
-        3 => vec![(1.0, 0.0), (0.0, 1.0), (h, h)],
-        4 => vec![(1.0, 0.0), (0.0, 1.0), (h, 0.0), (0.0, h)],
-        5 => vec![(1.0, 0.0), (0.0, 1.0), (h, h), (h, 0.0), (0.0, h)],
-        6 => vec![
-            (1.0, 0.0),
-            (0.0, 1.0),
-            (h, h),
-            (0.0, 0.0),
-            (h, 0.0),
-            (0.0, h),
-        ],
-        7 => vec![
-            (1.0, 0.0),
-            (0.0, 1.0),
-            (h, h),
-            (0.0, 0.0),
-            (h, h),
-            (h, 0.0),
-            (0.0, h),
-        ],
-        8 => vec![
-            (1.0, 0.0),
-            (0.0, 1.0),
-            (h, h),
-            (0.0, 0.0),
-            (h, 0.0),
-            (0.0, h),
-            (h, 0.0),
-            (0.0, h),
-        ],
+    let (left, right) = ((HALF_POWER, 0.0), (0.0, HALF_POWER));
+    let centre = (HALF_POWER, HALF_POWER);
+    let bass = (0.0, 0.0);
+    // What follows the front pair.
+    let rest: &[(f32, f32)] = match channels {
+        3 => &[centre],
+        4 => &[left, right],
+        5 => &[centre, left, right],
+        6 => &[centre, bass, left, right],
+        7 => &[centre, bass, centre, left, right],
+        8 => &[centre, bass, left, right, left, right],
         _ => return None,
     };
+    let weights = [&[(1.0, 0.0), (0.0, 1.0)], rest].concat();
     let left: f32 = weights.iter().map(|w| w.0).sum();
     let right: f32 = weights.iter().map(|w| w.1).sum();
     let scale = 1.0 / left.max(right);

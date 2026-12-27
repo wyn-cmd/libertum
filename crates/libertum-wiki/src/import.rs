@@ -66,7 +66,7 @@ pub struct Request {
     pub fandom: String,
     /// The fandom's wiki name on farms that give each wiki a subdomain.
     pub slug: String,
-    /// The sites to try, in order; the first that gives characters wins.
+    /// The sites to try, in order. The first that gives characters wins.
     pub sites: Vec<Site>,
     /// Category names to try on each site (`Characters`), in order.
     pub categories: Vec<String>,
@@ -85,7 +85,7 @@ pub struct Candidate {
     pub site: String,
     /// The page title, as the wiki has it.
     pub title: String,
-    /// How many of AO3's recent works carry this character; 0 when it did not come from AO3.
+    /// How many of AO3's recent works carry this character. 0 when it did not come from AO3.
     pub uses: usize,
 }
 
@@ -119,7 +119,7 @@ pub struct Skip {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Cancelled,
-    /// A site asked for slower requests (429, 503 or `maxlag`); nothing more is sent.
+    /// A site asked for slower requests (429, 503 or `maxlag`). Nothing more is sent.
     SlowDown,
     OutOfRequests,
 }
@@ -137,14 +137,27 @@ pub struct Outcome {
     pub profile: Option<ao3::Profile>,
 }
 
+/// Why reading a site ended: on to the next site, or the end of the whole run.
 enum Abort {
     Skip(SkipReason),
     Stop(Stop),
 }
 
+impl From<SkipReason> for Abort {
+    fn from(reason: SkipReason) -> Self {
+        Self::Skip(reason)
+    }
+}
+
+impl From<Stop> for Abort {
+    fn from(stop: Stop) -> Self {
+        Self::Stop(stop)
+    }
+}
+
 struct Run<'a> {
     fetcher: &'a mut dyn Fetcher,
-    /// Set when the run was cut short after some names were already found; they are kept.
+    /// Set when the run was cut short after some names were already found. They are kept.
     stopped: Option<Stop>,
     requests: usize,
     max: usize,
@@ -156,21 +169,34 @@ struct Run<'a> {
 impl Run<'_> {
     fn get(&mut self, url: &str) -> Result<Response, Abort> {
         if self.fetcher.cancelled() {
-            return Err(Abort::Stop(Stop::Cancelled));
+            return Err(Stop::Cancelled.into());
         }
         if self.requests >= self.max {
-            return Err(Abort::Stop(Stop::OutOfRequests));
+            return Err(Stop::OutOfRequests.into());
         }
         if self.requests > 0 {
             self.fetcher.pause(self.gap);
             if self.fetcher.cancelled() {
-                return Err(Abort::Stop(Stop::Cancelled));
+                return Err(Stop::Cancelled.into());
             }
         }
         self.requests += 1;
-        match self.fetcher.get(url) {
-            Ok(response) => Ok(response),
-            Err(error) => Err(Abort::Skip(SkipReason::Network(error.to_string()))),
+        let answer = self.fetcher.get(url);
+        answer.map_err(|error| SkipReason::Network(error.to_string()).into())
+    }
+
+    /// The body of the page at `url`, if `robots` allows it and the site gives it.
+    fn page(&mut self, robots: &Robots, url: &str) -> Result<String, Abort> {
+        let (_, path) = host_and_path(url).ok_or(SkipReason::NotMediaWiki)?;
+        if !robots.allows(ROBOTS_TOKEN, path) {
+            return Err(SkipReason::RobotsDisallow.into());
+        }
+        let response = self.get(url)?;
+        match response.status {
+            200..=299 => Ok(response.body),
+            429 | 503 => Err(Stop::SlowDown.into()),
+            404 | 410 => Err(SkipReason::NotFound.into()),
+            other => Err(SkipReason::Network(format!("HTTP {other}")).into()),
         }
     }
 
@@ -181,7 +207,7 @@ impl Run<'_> {
         }
         let robots = match self.get(&format!("https://{host}/robots.txt")) {
             Ok(response) => Robots::from_response(response.status, &response.body),
-            Err(Abort::Stop(stop)) => return Err(Abort::Stop(stop)),
+            Err(Abort::Stop(stop)) => return Err(stop.into()),
             // No answer at all: no telling what the site wants.
             Err(Abort::Skip(_)) => Robots::disallow_all(),
         };
@@ -192,10 +218,7 @@ impl Run<'_> {
 
 fn host_and_path(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("https://")?;
-    Some(match rest.find('/') {
-        Some(slash) => (&rest[..slash], &rest[slash..]),
-        None => (rest, "/"),
-    })
+    Some(rest.find('/').map_or((rest, "/"), |at| rest.split_at(at)))
 }
 
 /// Runs the import. Never makes more than `request.max_requests` requests, one at a time.
@@ -210,28 +233,6 @@ pub fn run(fetcher: &mut dyn Fetcher, request: &Request) -> Outcome {
     };
     let mut outcome = Outcome::default();
     for site in &request.sites {
-        run.gap = REQUEST_GAP;
-        if site.kind == SiteKind::Ao3 {
-            run.gap = ao3::GAP;
-            match try_ao3(&mut run, request, &site.name) {
-                Ok((candidates, profile)) => {
-                    outcome.site = Some(site.name.clone());
-                    outcome.candidates = candidates;
-                    outcome.profile = Some(profile);
-                    outcome.stopped = run.stopped;
-                    return outcome;
-                }
-                Err(Abort::Skip(reason)) => outcome.skipped.push(Skip {
-                    site: site.name.clone(),
-                    reason,
-                }),
-                Err(Abort::Stop(stop)) => {
-                    outcome.stopped = Some(stop);
-                    return outcome;
-                }
-            }
-            continue;
-        }
         if site.needs_slug() && request.slug.is_empty() {
             outcome.skipped.push(Skip {
                 site: site.name.clone(),
@@ -239,11 +240,26 @@ pub fn run(fetcher: &mut dyn Fetcher, request: &Request) -> Outcome {
             });
             continue;
         }
-        for api in site.api_urls(&request.slug) {
-            match try_api(&mut run, &api, request, &site.name) {
-                Ok(candidates) => {
+        // AO3 has no API: its pages are read instead, once, so its one address here only makes
+        // the loop below run a single time.
+        let ao3 = site.kind == SiteKind::Ao3;
+        run.gap = if ao3 { ao3::GAP } else { REQUEST_GAP };
+        let addresses = if ao3 {
+            vec![ao3::HOST.to_owned()]
+        } else {
+            site.api_urls(&request.slug)
+        };
+        for address in addresses {
+            let found = if ao3 {
+                try_ao3(&mut run, request, &site.name)
+            } else {
+                try_api(&mut run, &address, request, &site.name).map(|names| (names, None))
+            };
+            match found {
+                Ok((candidates, profile)) => {
                     outcome.site = Some(site.name.clone());
                     outcome.candidates = candidates;
+                    outcome.profile = profile;
                     outcome.stopped = run.stopped;
                     return outcome;
                 }
@@ -273,41 +289,23 @@ fn try_ao3(
     run: &mut Run<'_>,
     request: &Request,
     site: &str,
-) -> Result<(Vec<Candidate>, ao3::Profile), Abort> {
+) -> Result<(Vec<Candidate>, Option<ao3::Profile>), Abort> {
     let robots = run.robots(ao3::HOST)?;
     let mut works: Vec<ao3::Work> = Vec::new();
     for page in 1..=ao3::MAX_PAGES {
-        let url = ao3::works_url(&request.fandom, page);
-        let Some((_, path)) = host_and_path(&url) else {
-            return Err(Abort::Skip(SkipReason::UnexpectedPage));
-        };
-        if !robots.allows(ROBOTS_TOKEN, path) {
-            return Err(Abort::Skip(SkipReason::RobotsDisallow));
-        }
-        let response = match run.get(&url) {
-            Ok(response) => response,
+        let body = match run.page(&robots, &ao3::works_url(&request.fandom, page)) {
+            Ok(body) => body,
+            // Cut short with works already read: keep them.
             Err(Abort::Stop(stop)) if !works.is_empty() => {
                 run.stopped = Some(stop);
                 break;
             }
+            Err(Abort::Stop(Stop::SlowDown)) => return Err(SkipReason::Blocked.into()),
             Err(other) => return Err(other),
         };
-        match response.status {
-            429 | 503 if works.is_empty() => return Err(Abort::Skip(SkipReason::Blocked)),
-            429 | 503 => {
-                run.stopped = Some(Stop::SlowDown);
-                break;
-            }
-            404 | 410 => return Err(Abort::Skip(SkipReason::NotFound)),
-            200..=299 => {}
-            other => return Err(Abort::Skip(SkipReason::Network(format!("HTTP {other}")))),
-        }
-        let listed = ao3::parse_works(&response.body);
-        if listed.is_empty() {
-            if works.is_empty() {
-                return Err(Abort::Skip(SkipReason::UnexpectedPage));
-            }
-            break;
+        let listed = ao3::parse_works(&body);
+        if listed.is_empty() && works.is_empty() {
+            return Err(SkipReason::UnexpectedPage.into());
         }
         let on_page = listed.len();
         works.extend(listed);
@@ -316,12 +314,9 @@ fn try_ao3(
             break;
         }
     }
-    let Some(profile) = ao3::profile(&works) else {
-        return Err(Abort::Skip(SkipReason::NoCharacters));
-    };
-    if profile.characters.is_empty() {
-        return Err(Abort::Skip(SkipReason::NoCharacters));
-    }
+    let profile = ao3::profile(&works)
+        .filter(|profile| !profile.characters.is_empty())
+        .ok_or(SkipReason::NoCharacters)?;
     let candidates = profile
         .characters
         .iter()
@@ -333,7 +328,7 @@ fn try_ao3(
             uses: tag.uses,
         })
         .collect();
-    Ok((candidates, profile))
+    Ok((candidates, Some(profile)))
 }
 
 fn try_api(
@@ -342,9 +337,7 @@ fn try_api(
     request: &Request,
     site: &str,
 ) -> Result<Vec<Candidate>, Abort> {
-    let Some((host, _)) = host_and_path(api) else {
-        return Err(Abort::Skip(SkipReason::NotMediaWiki));
-    };
+    let (host, _) = host_and_path(api).ok_or(SkipReason::NotMediaWiki)?;
     let robots = run.robots(host)?;
     for category in &request.categories {
         let titles = list_category(run, &robots, api, category)?;
@@ -371,12 +364,12 @@ fn try_api(
             return Ok(found);
         }
         match cut_short {
-            Some(Stop::SlowDown) => return Err(Abort::Skip(SkipReason::Blocked)),
-            Some(stop) => return Err(Abort::Stop(stop)),
+            Some(Stop::SlowDown) => return Err(SkipReason::Blocked.into()),
+            Some(stop) => return Err(stop.into()),
             None => {}
         }
     }
-    Err(Abort::Skip(SkipReason::NoCharacters))
+    Err(SkipReason::NoCharacters.into())
 }
 
 /// The page titles in a category and in its first subcategories.
@@ -388,15 +381,7 @@ fn list_category(
 ) -> Result<Vec<String>, Abort> {
     let mut titles = Vec::new();
     let mut subcategories = Vec::new();
-    let root = read_category(
-        run,
-        robots,
-        api,
-        category,
-        &mut titles,
-        Some(&mut subcategories),
-    );
-    match root {
+    match read_category(run, robots, api, category, &mut titles, &mut subcategories) {
         Ok(()) => {}
         // Cut short with names already read: keep them.
         Err(Abort::Stop(stop)) if !titles.is_empty() => {
@@ -404,19 +389,16 @@ fn list_category(
             return Ok(titles);
         }
         // Held back before anything was read: this site is out, the next one may still answer.
-        Err(Abort::Stop(Stop::SlowDown)) => return Err(Abort::Skip(SkipReason::Blocked)),
+        Err(Abort::Stop(Stop::SlowDown)) => return Err(SkipReason::Blocked.into()),
         Err(other) => return Err(other),
     }
     for sub in subcategories.into_iter().take(MAX_SUBCATEGORIES) {
-        match read_category(run, robots, api, &sub, &mut titles, None) {
-            Ok(()) => {}
-            Err(Abort::Stop(stop)) => {
-                // Out of requests, cancelled or asked to slow down: what was read stays.
-                run.stopped = Some(stop);
-                break;
-            }
-            // One subcategory that cannot be read does not spoil the rest.
-            Err(Abort::Skip(_)) => {}
+        // Its own subcategories are not followed. One that cannot be read does not spoil the rest.
+        let read = read_category(run, robots, api, &sub, &mut titles, &mut Vec::new());
+        if let Err(Abort::Stop(stop)) = read {
+            // Out of requests, cancelled or asked to slow down: what was read stays.
+            run.stopped = Some(stop);
+            break;
         }
     }
     Ok(titles)
@@ -428,39 +410,22 @@ fn read_category(
     api: &str,
     category: &str,
     titles: &mut Vec<String>,
-    mut subcategories: Option<&mut Vec<String>>,
+    subcategories: &mut Vec<String>,
 ) -> Result<(), Abort> {
     let mut next: Option<String> = None;
     for _ in 0..MAX_PAGES_PER_CATEGORY {
         let url = mediawiki::members_url(api, category, next.as_deref());
-        let Some((_, path)) = host_and_path(&url) else {
-            return Err(Abort::Skip(SkipReason::NotMediaWiki));
-        };
-        if !robots.allows(ROBOTS_TOKEN, path) {
-            return Err(Abort::Skip(SkipReason::RobotsDisallow));
-        }
-        let response = run.get(&url)?;
-        match response.status {
-            429 | 503 => return Err(Abort::Stop(Stop::SlowDown)),
-            404 | 410 => return Err(Abort::Skip(SkipReason::NotFound)),
-            200..=299 => {}
-            other => return Err(Abort::Skip(SkipReason::Network(format!("HTTP {other}")))),
-        }
-        let members = match mediawiki::parse_members(&response.body) {
-            Ok(members) => members,
-            Err(ApiError::NotMediaWiki) => return Err(Abort::Skip(SkipReason::NotMediaWiki)),
-            Err(ApiError::Refused(code)) if code == "maxlag" => {
-                return Err(Abort::Stop(Stop::SlowDown));
-            }
-            Err(ApiError::Refused(code)) => return Err(Abort::Skip(SkipReason::Refused(code))),
-        };
+        let body = run.page(robots, &url)?;
+        let members = mediawiki::parse_members(&body).map_err(|error| match error {
+            ApiError::NotMediaWiki => SkipReason::NotMediaWiki.into(),
+            ApiError::Refused(code) if code == "maxlag" => Abort::Stop(Stop::SlowDown),
+            ApiError::Refused(code) => SkipReason::Refused(code).into(),
+        })?;
         titles.extend(members.pages);
-        if let Some(subs) = subcategories.as_deref_mut() {
-            subs.extend(members.subcategories);
-        }
-        match members.next {
-            Some(token) => next = Some(token),
-            None => break,
+        subcategories.extend(members.subcategories);
+        next = members.next;
+        if next.is_none() {
+            break;
         }
     }
     Ok(())

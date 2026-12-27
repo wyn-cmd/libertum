@@ -5,7 +5,7 @@
 //!
 //! ```toml
 //! name = "Summarise selection"
-//! server = "Notes"            # the saved program's name; it must be connected in the runner
+//! server = "Notes"            # the saved program's name. It must be connected in the runner
 //!
 //! [[steps]]
 //! kind = "get_selection"
@@ -19,7 +19,7 @@
 //! text = "{{text}}"
 //!
 //! [[steps]]
-//! kind = "insert"            # after the selection; "replace_selection" swaps it instead
+//! kind = "insert"            # after the selection. "replace_selection" swaps it instead
 //! text = "{{summary}}"
 //! ```
 //!
@@ -48,13 +48,13 @@ const MAX_VARIABLE_NAME_CHARS: usize = 40;
 pub enum Step {
     /// Remember the selected text under `save_as`.
     GetSelection { save_as: String },
-    /// Call a tool of the recipe's program; its text answer is kept under `save_as` if given.
+    /// Call a tool of the recipe's program. Its text answer is kept under `save_as` if given.
     CallTool {
         tool: String,
         args: Map<String, Value>,
         save_as: Option<String>,
     },
-    /// Run a short Koto script over the values kept so far; its answer is kept under `save_as`.
+    /// Run a short Koto script over the values kept so far. Its answer is kept under `save_as`.
     Script { code: String, save_as: String },
     /// Put `text` into the document just after the selection (or at the caret).
     Insert { text: String },
@@ -66,7 +66,7 @@ pub enum Step {
 pub struct Recipe {
     pub name: String,
     pub description: String,
-    /// The saved program's name; `None` for a recipe that only edits the document.
+    /// The saved program's name. `None` for a recipe that only edits the document.
     pub server: Option<String>,
     pub steps: Vec<Step>,
 }

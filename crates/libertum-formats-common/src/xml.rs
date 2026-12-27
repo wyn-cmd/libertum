@@ -4,7 +4,7 @@
 //! `val` / `margin`), which is unambiguous for the elements we read. Text is unescaped as it
 //! is collected, including character and predefined entity references. Children keep their
 //! order with the text between them ([`XmlContent`]), because ODF mixes text and elements in
-//! one paragraph; the tree is built one element at a time from a streaming reader, so a caller
+//! one paragraph. The tree is built one element at a time from a streaming reader, so a caller
 //! can walk a whole document without ever holding all of it.
 
 use std::borrow::Cow;
@@ -19,14 +19,6 @@ pub enum XmlError {
     Xml { part: String, message: String },
     #[error("unexpected content in {part}: {message}")]
     Content { part: String, message: String },
-}
-
-impl XmlError {
-    pub fn part(&self) -> &str {
-        match self {
-            XmlError::Xml { part, .. } | XmlError::Content { part, .. } => part,
-        }
-    }
 }
 
 /// One child of an element, in document order: either text or a nested element.
@@ -69,23 +61,14 @@ impl XmlNode {
 
     /// This element's own text, in order, with nested elements' text excluded.
     pub fn text(&self) -> Cow<'_, str> {
-        let mut segments = self.content.iter().filter_map(|content| match content {
-            XmlContent::Text(text) => Some(text.as_str()),
-            XmlContent::Element(_) => None,
-        });
-        let Some(first) = segments.next() else {
-            return Cow::Borrowed("");
-        };
-        let mut rest = segments.peekable();
-        if rest.peek().is_none() {
-            return Cow::Borrowed(first);
+        // Adding to an empty `Cow` borrows, so a single stretch of text is not copied.
+        let mut out = Cow::Borrowed("");
+        for content in &self.content {
+            if let XmlContent::Text(text) = content {
+                out += text.as_str();
+            }
         }
-        let mut out = String::with_capacity(first.len() + 16);
-        out.push_str(first);
-        for segment in rest {
-            out.push_str(segment);
-        }
-        Cow::Owned(out)
+        out
     }
 
     pub fn attr_f32(&self, name: &str) -> Option<f32> {
@@ -98,13 +81,7 @@ impl XmlNode {
 
     /// A WordprocessingML on/off property: an absent `val` means on.
     pub fn on(&self) -> bool {
-        match self.attr("val") {
-            None => true,
-            Some(value) => !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "none"
-            ),
-        }
+        self.flag("val").unwrap_or(true)
     }
 
     /// A boolean property written the several ways the formats allow (`true`, `1`, `on`).
@@ -153,47 +130,35 @@ pub fn read_node(
 ) -> Result<XmlNode, XmlError> {
     let mut stack = vec![node_from_start(start, part)?];
     loop {
-        match reader.read_event().map_err(|e| xml_error(part, e))? {
-            Event::Start(child) => stack.push(node_from_start(&child, part)?),
-            Event::Empty(child) => {
-                let node = node_from_start(&child, part)?;
-                if let Some(parent) = stack.last_mut() {
-                    parent.content.push(XmlContent::Element(node));
-                }
+        let content = match reader.read_event().map_err(|e| xml_error(part, e))? {
+            Event::Start(child) => {
+                stack.push(node_from_start(&child, part)?);
+                continue;
             }
-            Event::End(_) => {
-                let Some(done) = stack.pop() else {
-                    return Err(content_error(part, "unbalanced XML element"));
-                };
-                match stack.last_mut() {
-                    Some(parent) => parent.content.push(XmlContent::Element(done)),
-                    None => return Ok(done),
-                }
-            }
+            Event::Empty(child) => XmlContent::Element(node_from_start(&child, part)?),
+            Event::End(_) => match stack.pop() {
+                Some(done) if stack.is_empty() => return Ok(done),
+                Some(done) => XmlContent::Element(done),
+                None => return Err(content_error(part, "unbalanced XML element")),
+            },
             Event::Text(text) => {
                 let raw = text.into_inner();
                 let value = quick_xml::escape::unescape(&raw)
                     .map_err(|e| content_error(part, format!("bad text: {e}")))?;
-                if let Some(node) = stack.last_mut() {
-                    node.content.push(XmlContent::Text(value.into_owned()));
-                }
+                XmlContent::Text(value.into_owned())
             }
-            Event::CData(cdata) => {
-                let raw = cdata.into_inner();
-                if let Some(node) = stack.last_mut() {
-                    node.content.push(XmlContent::Text(raw.as_ref().to_owned()));
-                }
-            }
+            Event::CData(cdata) => XmlContent::Text(cdata.into_inner().into_owned()),
             Event::GeneralRef(reference) => {
                 let name: &str = reference.as_ref();
                 let replacement = resolve_reference(name)
                     .ok_or_else(|| content_error(part, format!("unknown entity &{name};")))?;
-                if let Some(node) = stack.last_mut() {
-                    node.content.push(XmlContent::Text(replacement.to_string()));
-                }
+                XmlContent::Text(replacement)
             }
             Event::Eof => return Err(content_error(part, "unexpected end of the XML part")),
-            _ => {}
+            _ => continue,
+        };
+        if let Some(parent) = stack.last_mut() {
+            parent.content.push(content);
         }
     }
 }
@@ -215,47 +180,36 @@ fn node_from_start(start: &BytesStart<'_>, part: &str) -> Result<XmlNode, XmlErr
     Ok(node)
 }
 
-fn resolve_reference(name: &str) -> Option<char> {
-    match name {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => {
-            let number = name.strip_prefix('#')?;
-            let code = match number.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => number.parse().ok()?,
-            };
-            char::from_u32(code)
-        }
+fn resolve_reference(name: &str) -> Option<String> {
+    if let Some(text) = quick_xml::escape::resolve_xml_entity(name) {
+        return Some(text.to_owned());
     }
+    let number = name.strip_prefix('#')?;
+    let code = match number.strip_prefix(['x', 'X']) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => number.parse().ok()?,
+    };
+    char::from_u32(code).map(String::from)
 }
 
 /// Escapes element text.
 pub fn escape_text(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
-        }
-    }
-    out
+    escape(value, false)
 }
 
 /// Escapes an attribute value.
 pub fn escape_attr(value: &str) -> String {
+    escape(value, true)
+}
+
+fn escape(value: &str, quotes: bool) -> String {
     let mut out = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
+            '"' if quotes => out.push_str("&quot;"),
             other => out.push(other),
         }
     }

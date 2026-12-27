@@ -159,7 +159,7 @@ const MANUSCRIPT_SIZE_PT: f32 = 12.0;
 /// Half an inch: the manuscript's first-line indent.
 const MANUSCRIPT_INDENT_PT: f32 = 36.0;
 
-/// Book body size; line spacing 1.25 of Georgia's own line height is about 1.4 em, a common
+/// Book body size. Line spacing 1.25 of Georgia's own line height is about 1.4 em, a common
 /// trade-book setting (estimate from the font's ascent, descent and line gap).
 const BOOK_SIZE_PT: f32 = 12.0;
 const BOOK_LINE_SPACING: f32 = 1.25;
@@ -293,7 +293,7 @@ fn formatted(id: u64, text: &str, format: CharFormat, props: ParaProps) -> Parag
 
 /// Standard manuscript format: 12 pt Times New Roman (or the closest serif installed),
 /// double-spaced, 1-inch margins, no space between paragraphs, a half-inch first-line
-/// indent, page numbers top right; the title and byline centred, then the first chapter
+/// indent, page numbers top right. The title and byline centred, then the first chapter
 /// heading (centred, bold, body size) and an empty body paragraph.
 //
 // TODO(Phase 5): the running header text (surname / short title) beside the page number.
@@ -376,7 +376,7 @@ fn manuscript(page: PageSetup) -> NewDocument {
 
 /// Book: page 1 is the title page (title and author centred, about a third of the way
 /// down), page 2 the table of contents, and page 3 on the chapters. Pages are numbered at
-/// the bottom centre from the first chapter, which is page 1; the title and contents pages
+/// the bottom centre from the first chapter, which is page 1. The title and contents pages
 /// carry no number (print convention, section 0 of 2).
 fn book(page: PageSetup) -> NewDocument {
     let options = LayoutOptions {

@@ -10,9 +10,11 @@
 //! saves can be pasted into AO3's character field. The fandom part is dropped when the name is
 //! used as a keyword.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
-use crate::checklist::{Checklist, ChecklistItem};
+use crate::checklist::Checklist;
 
 /// One saved character.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,10 +116,7 @@ pub struct Characters {
 
 /// Names compare without regard to case or runs of spaces.
 fn key(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    tidy(name).to_lowercase()
 }
 
 impl Characters {
@@ -146,7 +145,7 @@ impl Characters {
     pub fn set_fandoms(&mut self, fandoms: impl IntoIterator<Item = String>) {
         let mut kept: Vec<String> = Vec::new();
         for fandom in fandoms {
-            let fandom = fandom.split_whitespace().collect::<Vec<_>>().join(" ");
+            let fandom = tidy(&fandom);
             if !fandom.is_empty() && !kept.iter().any(|f| key(f) == key(&fandom)) {
                 kept.push(fandom);
             }
@@ -201,19 +200,17 @@ impl Characters {
             .max(self.items.iter().map(|c| c.id + 1).max().unwrap_or(0));
         let id = self.next_id;
         self.next_id += 1;
-        let mut character = Character {
+        self.items.push(Character {
             id,
             name: tidy(name),
             age: age.trim().to_owned(),
             details: details.trim().to_owned(),
-            plot_points: Vec::new(),
-        };
-        character.plot_points = deduplicated(plot_points);
-        self.items.push(character);
+            plot_points: deduplicated(plot_points),
+        });
         Ok(id)
     }
 
-    /// Adds `name` only if nobody has it yet; for importing. Returns whether it was added.
+    /// Adds `name` only if nobody has it yet. For importing. Returns whether it was added.
     pub fn add_name(&mut self, name: &str) -> bool {
         self.add(name, "", "", Vec::new()).is_ok()
     }
@@ -266,26 +263,16 @@ impl Characters {
     /// A copy of `list` in which every point also lists the names of the characters linked to
     /// it as extra words, ready to be scored. The list itself is unchanged.
     pub fn lend_names(&self, list: &Checklist) -> Checklist {
-        if self.items.iter().all(|c| c.plot_points.is_empty()) {
-            return list.clone();
-        }
         let mut lent = list.clone();
         for item in lent.items_mut() {
-            let names: Vec<&str> = self.linked_to(item.id).map(Character::short_name).collect();
-            if !names.is_empty() {
-                add_aliases(item, &names);
+            for character in self.linked_to(item.id) {
+                if !item.aliases.trim().is_empty() {
+                    item.aliases.push_str(", ");
+                }
+                item.aliases.push_str(character.short_name());
             }
         }
         lent
-    }
-}
-
-fn add_aliases(item: &mut ChecklistItem, names: &[&str]) {
-    for name in names {
-        if !item.aliases.trim().is_empty() {
-            item.aliases.push_str(", ");
-        }
-        item.aliases.push_str(name);
     }
 }
 
@@ -295,12 +282,8 @@ fn tidy(name: &str) -> String {
 }
 
 fn deduplicated(mut points: Vec<u64>) -> Vec<u64> {
-    let mut seen = Vec::new();
-    points.retain(|p| {
-        let new = !seen.contains(p);
-        seen.push(*p);
-        new
-    });
+    let mut seen = HashSet::new();
+    points.retain(|p| seen.insert(*p));
     points
 }
 

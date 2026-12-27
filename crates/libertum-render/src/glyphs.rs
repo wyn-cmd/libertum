@@ -8,7 +8,7 @@ use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Scaler, Source, image::Content};
 use swash::zeno::{Angle, Format, Transform, Vector};
 
-use crate::page_cache::{FastBuildHasher, FastHasher};
+use crate::hasher::{FastBuildHasher, FastHasher};
 
 /// Alpha-mask bitmap of one glyph at one size and sub-pixel offset.
 pub(crate) struct GlyphBitmap {
@@ -47,7 +47,7 @@ pub(crate) struct GlyphRequest<'a> {
     /// The glyph turned a quarter turn clockwise about its origin, for sideways text in a
     /// vertical page. Ignores `skew_degrees`.
     pub rotated: bool,
-    /// Antialiased edges; false thresholds coverage to hard pixels.
+    /// Antialiased edges. False thresholds coverage to hard pixels.
     pub smooth: bool,
 }
 

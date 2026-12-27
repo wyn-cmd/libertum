@@ -2,12 +2,14 @@
 //!
 //! A note is anchored at a byte offset in its paragraph and carries its own body: text with
 //! character formatting (`runs`) and hyperlinks (`links`), both as byte ranges of the note's
-//! own text. Numbers are computed in document order; they are never stored.
+//! own text. Numbers are computed in document order. They are never stored.
 
 use std::ops::Range;
 
 use crate::link::Link;
-use crate::paragraph::{Run, ceil_char_boundary, floor_char_boundary, normalise_runs};
+use crate::paragraph::{
+    Run, ceil_char_boundary, floor_char_boundary, normalise_ranged, normalise_runs,
+};
 
 /// A note kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -54,11 +56,9 @@ impl Note {
         links: Vec<Link>,
     ) -> Self {
         let mut note = Self {
-            kind,
-            offset,
-            text: text.into(),
             runs,
             links,
+            ..Self::plain(kind, offset, text.into())
         };
         note.normalise();
         note
@@ -74,29 +74,11 @@ impl Note {
     pub fn normalise(&mut self) {
         let len = self.text.len();
         for run in &mut self.runs {
-            run.range.start = floor_char_boundary(&self.text, run.range.start.min(len));
-            run.range.end = ceil_char_boundary(&self.text, run.range.end.min(len));
+            run.range.start = floor_char_boundary(&self.text, run.range.start);
+            run.range.end = ceil_char_boundary(&self.text, run.range.end);
         }
         self.runs = normalise_runs(len, std::mem::take(&mut self.runs));
-        for link in &mut self.links {
-            let start = floor_char_boundary(&self.text, link.range.start.min(len));
-            let end = ceil_char_boundary(&self.text, link.range.end.min(len).max(start));
-            link.range = start..end;
-        }
-        self.links
-            .retain(|l| l.range.start < l.range.end && !l.url.trim().is_empty());
-        self.links.sort_by_key(|l| l.range.start);
-        let mut kept: Vec<Link> = Vec::with_capacity(self.links.len());
-        for link in std::mem::take(&mut self.links) {
-            if kept
-                .last()
-                .is_some_and(|last| link.range.start < last.range.end)
-            {
-                continue;
-            }
-            kept.push(link);
-        }
-        self.links = kept;
+        self.links = normalise_ranged(&self.text, std::mem::take(&mut self.links));
     }
 
     /// Replaces the body text, carrying formatting and links over what did not change: the
@@ -113,11 +95,9 @@ impl Note {
         let new_tail = text.len() - suffix;
         // A range that starts exactly where text was inserted starts after the insertion.
         let start_of = |x: usize| {
-            if x < prefix {
-                x
-            } else if x >= old_tail {
+            if x >= old_tail {
                 x - old_tail + new_tail
-            } else if x == prefix {
+            } else if x <= prefix {
                 x
             } else {
                 new_tail
@@ -144,26 +124,17 @@ impl Note {
     }
 }
 
+/// Bytes at the start of `a` and `b` that hold the same characters.
 fn common_prefix(a: &str, b: &str) -> usize {
-    let mut length = 0usize;
-    for (x, y) in a.chars().zip(b.chars()) {
-        if x != y {
-            break;
-        }
-        length += x.len_utf8();
-    }
-    length
+    let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y);
+    same.map(|(x, _)| x.len_utf8()).sum()
 }
 
+/// Bytes at the end of `a` and `b` that hold the same characters.
 fn common_suffix(a: &str, b: &str) -> usize {
-    let mut length = 0usize;
-    for (x, y) in a.chars().rev().zip(b.chars().rev()) {
-        if x != y {
-            break;
-        }
-        length += x.len_utf8();
-    }
-    length
+    let pairs = a.chars().rev().zip(b.chars().rev());
+    let same = pairs.take_while(|(x, y)| x == y);
+    same.map(|(x, _)| x.len_utf8()).sum()
 }
 
 #[cfg(test)]

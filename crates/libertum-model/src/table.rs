@@ -1,12 +1,12 @@
 //! Tables (PLAN §4.1, §4.4).
 //!
-//! A table is a top-level [`Block`](crate::paragraph::Block) with a grid of columns and rows;
+//! A table is a top-level [`Block`](crate::paragraph::Block) with a grid of columns and rows,
 //! each cell holds one or more paragraphs. Cells do not contain tables (Word allows nesting,
 //! which v1 does not model: the importers refuse a nested table rather than flatten it).
 //!
 //! Column widths are in points and independent of the page. Layout fits the table to the
 //! column it lands in: a wider table is scaled down proportionally, a narrower one keeps its
-//! widths. Rows are the pagination unit; a row never splits across pages in v1.
+//! widths. Rows are the pagination unit. A row never splits across pages in v1.
 
 use crate::paragraph::{BlockId, Paragraph};
 
@@ -57,7 +57,7 @@ impl TableBorders {
 /// The style travels with the table instead of living in the style sheet, so a table is
 /// self-describing and replacing it is one undoable operation. Fills are resolved per row
 /// when the table is laid out ([`Table::resolved_fill`]), so banding follows rows as they
-/// are inserted and removed; a cell's own `fill` always wins.
+/// are inserted and removed. A cell's own `fill` always wins.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TableStyle {
     /// Name shown in the Table menu and written to the file (DOCX style name).
@@ -129,7 +129,7 @@ impl TableStyle {
 /// edited and saved by every format, so a box needs no block type of its own, and a file
 /// saved by another program keeps the box as a table that Libertum knows again on opening.
 ///
-/// A chapter item has a title row (the label the writer can edit) above its body; a plain
+/// A chapter item has a title row (the label the writer can edit) above its body. A plain
 /// text box is the body alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BoxKind {
@@ -168,7 +168,7 @@ impl BoxKind {
             .find(|kind| kind.style_name().eq_ignore_ascii_case(name))
     }
 
-    /// The title a new chapter item starts with; the writer can change it.
+    /// The title a new chapter item starts with. The writer can change it.
     pub fn default_title(self) -> &'static str {
         match self {
             BoxKind::Plain => "",
@@ -209,19 +209,19 @@ pub struct Table {
     /// Number of leading rows repeated at the top of each page the table continues on.
     pub header_rows: u8,
     pub borders: TableBorders,
-    /// Named style (header and banded fills); `None` is an unstyled table.
+    /// Named style (header and banded fills). `None` is an unstyled table.
     pub style: Option<TableStyle>,
 }
 
 /// One row of cells.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TableRow {
     /// Left to right. A cell with `col_span > 1` covers several grid columns.
     pub cells: Vec<TableCell>,
-    /// Minimum height, points (DOCX `w:trHeight`); the row grows to fit its text.
+    /// Minimum height, points (DOCX `w:trHeight`). The row grows to fit its text.
     pub min_height_pt: f32,
     /// Never split across pages. Table rows are never split in v1, so this is always true
-    /// for rows laid out by Libertum; it is kept so ODT's `keep-together` can round-trip.
+    /// for rows laid out by Libertum. It is kept so ODT's `keep-together` can round-trip.
     pub keep_together: bool,
 }
 
@@ -235,7 +235,7 @@ pub struct TableCell {
     pub merged_into_above: bool,
     /// Cell text. Always at least one paragraph.
     pub paragraphs: Vec<Paragraph>,
-    /// Background fill (DOCX `w:shd`); `None` is transparent.
+    /// Background fill (DOCX `w:shd`). `None` is transparent.
     pub fill: Option<[u8; 4]>,
 }
 
@@ -251,14 +251,13 @@ impl TableCell {
 
     /// The cell's text, paragraphs joined with newlines (document order / copy).
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        for (i, p) in self.paragraphs.iter().enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push_str(p.text());
-        }
-        out
+        let paragraphs: Vec<&str> = self.paragraphs.iter().map(Paragraph::text).collect();
+        paragraphs.join("\n")
+    }
+
+    /// Grid columns the cell covers.
+    fn span(&self) -> usize {
+        usize::from(self.col_span.max(1))
     }
 
     pub fn word_count(&self) -> usize {
@@ -269,13 +268,13 @@ impl TableCell {
         self.col_span == other.col_span
             && self.merged_into_above == other.merged_into_above
             && self.fill == other.fill
-            && self.paragraphs.len() == other.paragraphs.len()
-            && self
-                .paragraphs
-                .iter()
-                .zip(other.paragraphs.iter())
-                .all(|(a, b)| a.content_eq(b))
+            && all_eq(&self.paragraphs, &other.paragraphs, Paragraph::content_eq)
     }
+}
+
+/// True when two lists are as long as each other and equal item by item.
+pub(crate) fn all_eq<T>(a: &[T], b: &[T], eq: impl Fn(&T, &T) -> bool) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| eq(a, b))
 }
 
 impl TableRow {
@@ -286,20 +285,12 @@ impl TableRow {
     pub fn content_eq(&self, other: &Self) -> bool {
         self.min_height_pt == other.min_height_pt
             && self.keep_together == other.keep_together
-            && self.cells.len() == other.cells.len()
-            && self
-                .cells
-                .iter()
-                .zip(other.cells.iter())
-                .all(|(a, b)| a.content_eq(b))
+            && all_eq(&self.cells, &other.cells, TableCell::content_eq)
     }
 
     /// Grid columns the row covers (the sum of its cells' spans).
     pub fn span(&self) -> usize {
-        self.cells
-            .iter()
-            .map(|c| usize::from(c.col_span.max(1)))
-            .sum()
+        self.cells.iter().map(TableCell::span).sum()
     }
 }
 
@@ -311,12 +302,9 @@ impl Table {
             .and_then(|style| BoxKind::from_style_name(&style.name))
     }
 
-    /// A chapter item's title (the text of its first row); `None` for any other table.
+    /// A chapter item's title (the text of its first row). `None` for any other table.
     pub fn box_title(&self) -> Option<String> {
-        let kind = self.box_kind()?;
-        if !kind.has_title() {
-            return None;
-        }
+        self.box_kind().filter(|kind| kind.has_title())?;
         Some(self.rows.first()?.cells.first()?.text())
     }
 
@@ -354,31 +342,25 @@ impl Table {
 
     /// Grid column a cell starts at (index of the cell, not the span).
     pub fn column_of(&self, row: usize, cell: usize) -> Option<usize> {
-        let row = self.rows.get(row)?;
-        if cell >= row.cells.len() {
-            return None;
-        }
-        Some(
-            row.cells
-                .iter()
-                .take(cell)
-                .map(|c| usize::from(c.col_span.max(1)))
-                .sum(),
-        )
+        let cells = &self.rows.get(row)?.cells;
+        cells.get(cell)?;
+        Some(cells[..cell].iter().map(TableCell::span).sum())
     }
 
     /// The cell covering grid column `col` in `row`, with its starting column.
     pub fn cell_at_column(&self, row: usize, col: usize) -> Option<(usize, &TableCell)> {
-        let row = self.rows.get(row)?;
-        let mut at = 0usize;
-        for (index, cell) in row.cells.iter().enumerate() {
-            let span = usize::from(cell.col_span.max(1));
-            if col < at + span {
-                return Some((index, cell));
-            }
-            at += span;
-        }
-        None
+        let mut end = 0usize;
+        let mut cells = self.rows.get(row)?.cells.iter().enumerate();
+        cells.find(|(_, cell)| {
+            end += cell.span();
+            col < end
+        })
+    }
+
+    /// Every paragraph in the table's cells, in document order.
+    pub(crate) fn paragraphs_mut(&mut self) -> impl Iterator<Item = &mut Paragraph> {
+        let cells = self.rows.iter_mut().flat_map(|row| &mut row.cells);
+        cells.flat_map(|cell| &mut cell.paragraphs)
     }
 
     pub fn word_count(&self) -> usize {
@@ -421,12 +403,7 @@ impl Table {
             && self.style == other.style
             && self.header_rows == other.header_rows
             && self.borders == other.borders
-            && self.rows.len() == other.rows.len()
-            && self
-                .rows
-                .iter()
-                .zip(other.rows.iter())
-                .all(|(a, b)| a.content_eq(b))
+            && all_eq(&self.rows, &other.rows, TableRow::content_eq)
     }
 
     /// Clamps widths, spans and the header-row count to what the table can hold.
@@ -441,13 +418,9 @@ impl Table {
             }
         }
         for row in &mut self.rows {
-            if row.cells.is_empty() {
-                continue;
-            }
             let mut remaining = columns;
             for cell in &mut row.cells {
-                let span = usize::from(cell.col_span.max(1));
-                let span = span.min(remaining.max(1));
+                let span = cell.span().min(remaining.max(1));
                 cell.col_span = span as u8;
                 remaining = remaining.saturating_sub(span);
             }

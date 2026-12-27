@@ -8,10 +8,13 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::str::FromStr;
 
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::{Attribute, ParseOpts, QualName, parse_document};
+
+use crate::css;
 
 /// Index of a node in [`Dom::nodes`].
 pub type NodeId = usize;
@@ -37,6 +40,16 @@ pub struct Node {
     pub children: Vec<NodeId>,
 }
 
+impl Node {
+    fn new(kind: NodeKind, parent: Option<NodeId>) -> Self {
+        Self {
+            kind,
+            parent,
+            children: Vec::new(),
+        }
+    }
+}
+
 /// The parsed tree.
 #[derive(Debug)]
 pub struct Dom {
@@ -48,7 +61,10 @@ impl Dom {
 
     /// Parses a whole document (a fragment is wrapped in `html`/`body` by the HTML rules).
     pub fn parse(source: &str) -> Dom {
-        let sink = Sink::default();
+        let sink = Sink {
+            nodes: RefCell::new(vec![Node::new(NodeKind::Document, None)]),
+            templates: RefCell::default(),
+        };
         parse_document(sink, ParseOpts::default())
             .from_utf8()
             .one(source.as_bytes())
@@ -72,6 +88,18 @@ impl Dom {
         }
     }
 
+    /// The element's attribute `key` as a number, if it is one.
+    pub fn number<T: FromStr>(&self, id: NodeId, key: &str) -> Option<T> {
+        self.attr(id, key)?.trim().parse().ok()
+    }
+
+    /// The declarations of the element's `style` attribute, in order.
+    pub fn css(&self, id: NodeId) -> Vec<(String, String)> {
+        self.attr(id, "style")
+            .map(css::declarations)
+            .unwrap_or_default()
+    }
+
     pub fn has_class(&self, id: NodeId, class: &str) -> bool {
         self.attr(id, "class")
             .is_some_and(|value| value.split_ascii_whitespace().any(|c| c == class))
@@ -85,54 +113,47 @@ impl Dom {
         matches!(self.nodes[id].kind, NodeKind::Element { .. })
     }
 
-    /// The first descendant (depth first, `id` included) for which `pred` holds.
-    pub fn find(&self, id: NodeId, pred: &dyn Fn(&Dom, NodeId) -> bool) -> Option<NodeId> {
+    /// `id` and everything below it, in document order.
+    pub fn descendants(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
         let mut stack = vec![id];
-        while let Some(at) = stack.pop() {
-            if pred(self, at) {
-                return Some(at);
-            }
-            stack.extend(self.nodes[at].children.iter().rev());
-        }
-        None
+        std::iter::from_fn(move || {
+            let at = stack.pop()?;
+            stack.extend(self.children(at).iter().rev());
+            Some(at)
+        })
     }
 
-    /// Every descendant element named `name`, in document order.
-    pub fn find_all(&self, id: NodeId, name: &str) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let mut stack = vec![id];
-        while let Some(at) = stack.pop() {
-            if self.name(at) == name {
-                out.push(at);
-            }
-            stack.extend(self.nodes[at].children.iter().rev());
-        }
-        out
+    /// The elements named `name` at or below `id`, in document order.
+    pub fn named(&self, id: NodeId, name: &str) -> impl Iterator<Item = NodeId> {
+        self.descendants(id)
+            .filter(move |&at| self.name(at) == name)
+    }
+
+    /// The first element below `id` (`id` included) whose `id` attribute is `value`.
+    pub fn by_id(&self, id: NodeId, value: &str) -> Option<NodeId> {
+        self.descendants(id)
+            .find(|&at| self.attr(at, "id") == Some(value))
     }
 
     /// All text below `id`, concatenated.
     pub fn text(&self, id: NodeId) -> String {
-        let mut out = String::new();
-        let mut stack = vec![id];
-        while let Some(at) = stack.pop() {
-            if let NodeKind::Text(text) = &self.nodes[at].kind {
-                out.push_str(text);
-            }
-            stack.extend(self.nodes[at].children.iter().rev());
-        }
-        out
+        self.descendants(id)
+            .filter_map(|at| match &self.nodes[at].kind {
+                NodeKind::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The `body` element, or the root when there is none.
     pub fn body(&self) -> NodeId {
-        self.find(Self::ROOT, &|dom, id| dom.name(id) == "body")
-            .unwrap_or(Self::ROOT)
+        self.named(Self::ROOT, "body").next().unwrap_or(Self::ROOT)
     }
 }
 
 /// The html5ever sink. Interior mutability because html5ever calls it through `&self`.
-#[derive(Default)]
 struct Sink {
+    /// Starts as the document node alone, so [`Dom::ROOT`] is always there.
     nodes: RefCell<Vec<Node>>,
     /// Template contents: a template element's children go into a detached node.
     templates: RefCell<Vec<(NodeId, NodeId)>>,
@@ -141,30 +162,8 @@ struct Sink {
 impl Sink {
     fn push(&self, kind: NodeKind) -> NodeId {
         let mut nodes = self.nodes.borrow_mut();
-        if nodes.is_empty() {
-            nodes.push(Node {
-                kind: NodeKind::Document,
-                parent: None,
-                children: Vec::new(),
-            });
-        }
-        nodes.push(Node {
-            kind,
-            parent: None,
-            children: Vec::new(),
-        });
+        nodes.push(Node::new(kind, None));
         nodes.len() - 1
-    }
-
-    fn ensure_root(&self) {
-        let mut nodes = self.nodes.borrow_mut();
-        if nodes.is_empty() {
-            nodes.push(Node {
-                kind: NodeKind::Document,
-                parent: None,
-                children: Vec::new(),
-            });
-        }
     }
 
     fn detach(nodes: &mut [Node], id: NodeId) {
@@ -181,11 +180,7 @@ impl Sink {
             existing.push_str(text);
             return;
         }
-        nodes.push(Node {
-            kind: NodeKind::Text(text.to_owned()),
-            parent: Some(parent),
-            children: Vec::new(),
-        });
+        nodes.push(Node::new(NodeKind::Text(text.to_owned()), Some(parent)));
         let id = nodes.len() - 1;
         nodes[parent].children.push(id);
     }
@@ -211,7 +206,6 @@ impl TreeSink for Sink {
     type ElemName<'a> = Name;
 
     fn finish(self) -> Dom {
-        self.ensure_root();
         Dom {
             nodes: self.nodes.into_inner(),
         }
@@ -220,7 +214,6 @@ impl TreeSink for Sink {
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
     fn get_document(&self) -> NodeId {
-        self.ensure_root();
         Dom::ROOT
     }
 
@@ -293,8 +286,7 @@ impl TreeSink for Sink {
             .borrow()
             .iter()
             .find(|(t, _)| t == target)
-            .map(|(_, c)| *c)
-            .unwrap_or(*target)
+            .map_or(*target, |(_, c)| *c)
     }
 
     fn same_node(&self, x: &NodeId, y: &NodeId) -> bool {
@@ -308,40 +300,31 @@ impl TreeSink for Sink {
         let Some(parent) = nodes[*sibling].parent else {
             return;
         };
-        let index = nodes[parent]
-            .children
-            .iter()
-            .position(|c| c == sibling)
-            .unwrap_or(0);
-        match new_node {
+        let index_of_sibling = |nodes: &[Node]| {
+            let mut children = nodes[parent].children.iter();
+            children.position(|c| c == sibling).unwrap_or(0)
+        };
+        let id = match new_node {
             NodeOrText::AppendText(text) => {
                 // Merge with a text node just before the sibling.
-                if index > 0 {
-                    let before = nodes[parent].children[index - 1];
-                    if let NodeKind::Text(existing) = &mut nodes[before].kind {
-                        existing.push_str(&text);
-                        return;
-                    }
+                if let Some(before) = index_of_sibling(&nodes).checked_sub(1)
+                    && let before = nodes[parent].children[before]
+                    && let NodeKind::Text(existing) = &mut nodes[before].kind
+                {
+                    existing.push_str(&text);
+                    return;
                 }
-                nodes.push(Node {
-                    kind: NodeKind::Text(text.to_string()),
-                    parent: Some(parent),
-                    children: Vec::new(),
-                });
-                let id = nodes.len() - 1;
-                nodes[parent].children.insert(index, id);
+                nodes.push(Node::new(NodeKind::Text(text.to_string()), Some(parent)));
+                nodes.len() - 1
             }
             NodeOrText::AppendNode(node) => {
                 Self::detach(&mut nodes, node);
-                let index = nodes[parent]
-                    .children
-                    .iter()
-                    .position(|c| c == sibling)
-                    .unwrap_or(0);
                 nodes[node].parent = Some(parent);
-                nodes[parent].children.insert(index, node);
+                node
             }
-        }
+        };
+        let index = index_of_sibling(&nodes);
+        nodes[parent].children.insert(index, id);
     }
 
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {

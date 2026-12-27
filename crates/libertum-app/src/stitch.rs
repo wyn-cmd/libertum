@@ -3,20 +3,20 @@
 //! The first document supplies the document defaults and the style order. Every later document
 //! follows as a new section:
 //!
-//! - paragraph and table ids are shifted past the ids already in use, so nothing collides;
-//! - `toc_target` references (which point at chapter headings by id) shift with them;
-//! - list groups are renumbered, so numbering does not continue from one source into the next;
+//! - paragraph and table ids are shifted past the ids already in use, so nothing collides,
+//! - `toc_target` references (which point at chapter headings by id) shift with them,
+//! - list groups are renumbered, so numbering does not continue from one source into the next,
 //! - the source's first paragraph is marked as a section start, giving it a fresh page and its
 //!   own headers and footers (an empty paragraph carries the mark when the source begins with
-//!   a table, because a section starts at a paragraph);
+//!   a table, because a section starts at a paragraph),
 //! - paragraph styles are matched by name: a name the book already has is reused as it is
 //!   (what Word does when a file is inserted into another), a new name is appended, and every
 //!   paragraph of the source is pointed at the style's place in the book's style sheet. Style
 //!   ids are positions in a document's own sheet, so without this a source whose sheet is in
-//!   another order would show its text in the wrong styles;
+//!   another order would show its text in the wrong styles,
 //! - a bookmark whose name the book already uses is renamed (`Intro` becomes `Intro_2`) and
 //!   the source's own cross-references follow it, so a reference never jumps to another
-//!   document's bookmark;
+//!   document's bookmark,
 //! - the book keeps one table of contents, the first one found. Every later source's own
 //!   contents list is left out (with its "Contents" title): it would list only that source's
 //!   chapters and never be updated.

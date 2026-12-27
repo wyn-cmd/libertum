@@ -10,7 +10,6 @@ use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
 
 use crate::glyphs::{GlyphCache, GlyphRequest};
 use crate::images::ImageCache;
-use crate::page_cache::{DEFAULT_PAGE_CACHE_BYTES, PageCache, PageKey};
 
 /// Counters for benchmarks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,23 +18,19 @@ pub struct RenderStats {
     pub glyph_cache_bytes: usize,
     pub glyph_hits: u64,
     pub glyph_misses: u64,
-    pub page_cache_pages: usize,
-    pub page_cache_bytes: usize,
     /// Bytes of decoded and scaled inline images held.
     pub image_cache_bytes: usize,
     /// Image decodes since creation.
     pub image_decodes: u64,
 }
 
-/// Stateful page renderer: owns the swash scale context, the glyph bitmap cache and the page
-/// bitmap cache. Keep one per document view.
+/// Stateful page renderer: owns the swash scale context and the glyph and picture caches. Keep one per document view.
 pub struct PageRenderer {
     glyphs: GlyphCache,
-    pages: PageCache,
     images: ImageCache,
     /// The watermark text rasterised last, by a hash of what it shows and at what size.
     watermark: Option<(u64, Arc<Pixmap>, f32)>,
-    /// Smooth (antialiased) text, dots and turned images; false gives hard pixel edges.
+    /// Smooth (antialiased) text, dots and turned images. False gives hard pixel edges.
     antialias: bool,
     /// The lightweight (focus) view: no watermark, plain tables, large pictures reduced and
     /// dithered, linked video and audio as placeholders.
@@ -44,16 +39,14 @@ pub struct PageRenderer {
 
 impl Default for PageRenderer {
     fn default() -> Self {
-        Self::new(DEFAULT_PAGE_CACHE_BYTES)
+        Self::new()
     }
 }
 
 impl PageRenderer {
-    /// `page_cache_bytes` caps the page bitmap cache (default 64 MB).
-    pub fn new(page_cache_bytes: usize) -> Self {
+    pub fn new() -> Self {
         Self {
             glyphs: GlyphCache::new(32 * 1024 * 1024),
-            pages: PageCache::new(page_cache_bytes),
             images: ImageCache::new(),
             watermark: None,
             antialias: true,
@@ -61,8 +54,7 @@ impl PageRenderer {
         }
     }
 
-    /// Turns the lightweight rendering of the focus view on or off (off by default). It is part
-    /// of the page cache key, so cached pages are never served stale.
+    /// Turns the lightweight rendering of the focus view on or off (off by default).
     pub fn set_lite(&mut self, on: bool) {
         self.lite = on;
     }
@@ -72,7 +64,6 @@ impl PageRenderer {
     }
 
     /// Turns antialiasing of text, leader dots and turned images on or off (on by default).
-    /// The setting is part of the page cache key, so cached pages are never served stale.
     pub fn set_antialias(&mut self, on: bool) {
         self.antialias = on;
     }
@@ -87,38 +78,9 @@ impl PageRenderer {
             glyph_cache_bytes: self.glyphs.bytes(),
             glyph_hits: self.glyphs.hits,
             glyph_misses: self.glyphs.misses,
-            page_cache_pages: self.pages.len(),
-            page_cache_bytes: self.pages.bytes(),
             image_cache_bytes: self.images.bytes(),
             image_decodes: self.images.decodes,
         }
-    }
-
-    pub fn page_cache(&mut self) -> &mut PageCache {
-        &mut self.pages
-    }
-
-    /// Returns the page bitmap, from the page cache when the page content, index and scale
-    /// match, otherwise rendering and caching it.
-    pub fn cached_page(
-        &mut self,
-        state: &LayoutState,
-        page_index: usize,
-        scale: f32,
-    ) -> Option<Arc<Pixmap>> {
-        let key = PageKey {
-            page: page_index,
-            content_hash: state.page_content_hash(page_index)?
-                ^ if self.antialias { 0 } else { HARD_EDGE_SALT }
-                ^ if self.lite { LITE_SALT } else { 0 },
-            scale_bits: scale.to_bits(),
-        };
-        if let Some(p) = self.pages.get(&key) {
-            return Some(p);
-        }
-        let pm = Arc::new(self.render_page(state, page_index, scale)?);
-        self.pages.insert(key, pm.clone());
-        Some(pm)
     }
 
     /// Rasterises one page at `scale` (device pixels per point: 1.0 = 72 dpi, 2.0 = HiDPI or
@@ -134,7 +96,7 @@ impl PageRenderer {
     }
 
     /// Rasterises rows `y0..y0 + rows` of a page's bitmap at `scale`, full width. The result
-    /// matches the same rows of [`render_page`](Self::render_page); lines entirely outside the
+    /// matches the same rows of [`render_page`](Self::render_page). Lines entirely outside the
     /// band are skipped. Returns `None` if the page does not exist or the band is empty.
     pub fn render_band(
         &mut self,
@@ -490,7 +452,7 @@ impl PageRenderer {
     /// The text was laid out on the page turned a quarter turn (`PageGeometry::transposed`):
     /// a point (x, y) of that layout page is the point (width - y, x) of the sheet. Lines are
     /// therefore columns running down and stacking from the right. Latin, Cyrillic and digits
-    /// turn with the page, a quarter turn clockwise; ideographs, kana, Hangul and East Asian
+    /// turn with the page, a quarter turn clockwise. Ideographs, kana, Hangul and East Asian
     /// punctuation are drawn upright in their cells.
     fn render_band_vertical(
         &mut self,
@@ -1044,20 +1006,14 @@ fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: [u8; 4], sc
     }
 }
 
-/// Mixed into a page's cache key in the lightweight view.
-const LITE_SALT: u64 = 0xC2B2_AE3D_27D4_EB4F;
-
 /// Width of every table border in the lightweight view, points.
 const LITE_BORDER_PT: f32 = 0.75;
 
-/// Mixed into a page's cache key when antialiasing is off.
-const HARD_EDGE_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// Most device pixels per point a watermark is rasterised at; larger scales enlarge it.
+/// Most device pixels per point a watermark is rasterised at. Larger scales enlarge it.
 const WATERMARK_MAX_RASTER_SCALE: f32 = 2.0;
 
 /// Fill of the box drawn in place of an image that does not decode.
-pub const IMAGE_PLACEHOLDER: [u8; 4] = [214, 214, 214, 255];
+const IMAGE_PLACEHOLDER: [u8; 4] = [214, 214, 214, 255];
 
 /// The box the lightweight view draws for a linked video or audio player: a flat grey panel with
 /// a frame, and a play triangle (video) or level bars (audio) in the middle. Device pixels.
@@ -1111,7 +1067,7 @@ fn draw_media_placeholder(pm: &mut Pixmap, role: ImageRole, (x, y, w, h): (i32, 
 }
 
 /// Size of a leader dot, points.
-pub(crate) const LEADER_DOT_PT: f32 = 0.9;
+const LEADER_DOT_PT: f32 = 0.9;
 
 /// A dot leader: small squares every [`LEADER_PITCH_PT`], right-aligned to `x1` so the dots
 /// line up from entry to entry, sitting on the baseline.

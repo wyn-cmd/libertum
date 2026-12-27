@@ -147,11 +147,6 @@ impl PageSetup {
     pub fn content_width_pt(self) -> f32 {
         (self.width_pt() - self.margins.left - self.margins.right).max(1.0)
     }
-
-    /// Height available to text, in points.
-    pub fn content_height_pt(self) -> f32 {
-        (self.height_pt() - self.margins.top - self.margins.bottom).max(1.0)
-    }
 }
 
 #[cfg(test)]
@@ -176,7 +171,6 @@ mod tests {
             ..PageSetup::a5()
         };
         assert_eq!(setup.content_width_pt(), 1.0);
-        assert_eq!(setup.content_height_pt(), 1.0);
     }
 
     #[test]

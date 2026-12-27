@@ -3,7 +3,7 @@
 //! `cargo run --release -p libertum-odt --example io_bench`
 //!
 //! The document is generated (20,000 paragraphs, about 500 pages of body text), written to
-//! memory, and read back. Timings are for the format layer only; the app also paginates and
+//! memory, and read back. Timings are for the format layer only. The app also paginates and
 //! lays out in the background while opening.
 
 use std::time::Instant;

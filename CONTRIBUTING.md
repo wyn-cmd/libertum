@@ -24,7 +24,6 @@ Libertum is a cross-platform (Windows, macOS, Linux) desktop word processor in R
 cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
-cargo test -p libertum-render --features gpu          # GPU tests skip themselves if no adapter
 cargo check --workspace --all-features --target aarch64-apple-darwin   # macOS compile check
 cargo run --release -p libertum-app                   # binary is named `libertum`
 cargo bench -p libertum-editor --bench editing        # keystroke and undo benches (criterion)
@@ -68,7 +67,7 @@ The updater checks each download against `SHA256SUMS` from the same release, so 
 |---|---|---|
 | `libertum-model` | Document tree, operations with exact inverses, undo/redo. `format.rs` (character and paragraph formatting, style sheet), `paragraph.rs` (paragraphs, runs, `ParaProps`, blocks), `table.rs` (tables, rows, cells), `lists.rs`, `ops.rs`, `document.rs`, `history.rs`. No I/O, no UI. | Working |
 | `libertum-layout` | parley shaping and line breaking (`engine.rs`: indents, line spacing, super/subscript, ligatures, hyphenation), incremental pagination with keep and widow rules, decorations (page numbers, TOC leaders, list markers, hyphens) (`paginate.rs`). `spike.rs` holds `ParagraphSnapshot` (model to layout) and the demo-document generator. | Working |
-| `libertum-render` | Page rendering. CPU: tiny-skia + swash (`renderer.rs`, `glyphs.rs`, `page_cache.rs`). GPU: vello behind the `gpu` feature (`gpu.rs`, `gpu/caps.rs`), an experiment the app does not link. `backend.rs` holds the `PageBackend` trait. | Working (CPU pages; GPU pages not offered) |
+| `libertum-render` | Page rendering. CPU only: tiny-skia + swash (`renderer.rs`, `glyphs.rs`), and PDF export (`pdf.rs`). | Working |
 | `libertum-editor` | Cursor, selection, movement, typing, clipboard, character and paragraph formatting, styles, lists, TOC sync, sections. UI-agnostic. | Working |
 | `libertum-docx`, `libertum-odt`, `libertum-rtf` | DOCX, ODT and RTF import/export: paragraphs, runs and styles, lists, sections and page setup, headers and footers, tables (spans, merges, styles), footnotes and endnotes, bookmarks and cross-references, inline images; unknown parts or groups are preserved | Working (round-trip fixtures; Word opens the exports with no repair prompt) |
 | `libertum-markdown` | GFM Markdown with byte-identical re-save of unedited blocks, the file's own conventions for edited ones, local images, and `loss_report` (what a Markdown save would drop) | Working |
@@ -85,10 +84,9 @@ The updater checks each download against `SHA256SUMS` from the same release, so 
 - **Performance is the product.** Nothing may be O(document size) on the keystroke path. Layout is cached per paragraph, pagination is incremental, and only visible pages (±1) are rendered.
 - **Rendering has two layers** (see PLAN §4.5):
   - The Iced window compositor is always wgpu, with tiny-skia only as an automatic fallback (it measured 15 fps vs 60 fps).
-  - Pages are always rendered on the CPU (tiny-skia + swash); there is no Graphics acceleration setting (removed 2026-11-13: vello measured slower per page than the CPU renderer, and the setting never did anything). The vello code stays behind the `gpu` feature as an experiment.
-- **Pinned versions with reasons:** iced 0.14, parley 0.12, vello **0.7** (iced_wgpu 0.14 needs wgpu 27; vello 0.11 needs wgpu 30), wgpu 27.0.1, peniko 0.6. Do not bump vello or Iced independently. They must share one wgpu version, so check with `cargo tree -i wgpu`. winit 0.30.13, iced_core 0.14.0 and iced_winit 0.14.1 are vendored under `vendor/` for Wayland touchpad pinch; re-apply the patches before bumping them (`docs/decisions.md`, 2026-11-14).
-- **GPU safety:** vello is only started after `gpu::caps::check_caps` passes (Vulkan, DX12 or Metal; OpenGL refused by default). Initialisation runs in the background (`init_in_background`), and failure falls back to CPU pages. Never introduce a code path that can panic on an unsupported GPU.
-- **Known vello 0.7 issue:** embedded bitmap strikes (for example in Cambria) render invisibly. `gpu.rs` works around this by renaming the `EBLC` table.
+  - Pages are always rendered on the CPU (tiny-skia + swash); there is no Graphics acceleration setting (removed 2026-11-13: vello measured slower per page than the CPU renderer, and the setting never did anything). The unused vello renderer was removed on 2026-12-27.
+- **Pinned versions with reasons:** iced 0.14, parley 0.12, wgpu 27.0.1 (iced_wgpu 0.14 needs wgpu 27). Do not bump wgpu or Iced independently. They must share one wgpu version, so check with `cargo tree -i wgpu`. winit 0.30.13, iced_core 0.14.0 and iced_winit 0.14.1 are vendored under `vendor/` for Wayland touchpad pinch; re-apply the patches before bumping them (`docs/decisions.md`, 2026-11-14).
+- **GPU safety:** never introduce a code path that can panic on an unsupported GPU.
 - **Default format** for new documents is ODT, and the maintainer can switch it to DOCX in Settings.
 - **Formatting model** (details in `docs/decisions.md`, Phase 2 entries):
   - Formatting resolves as document defaults, then the paragraph style's `base` chain, then direct formatting. Character formatting is a partial `CharFormat` on each `Run`; paragraph formatting is a partial `ParaFormat` in `ParaProps::format`. `None` always means "inherit". Keep "set here" apart from "inherited": DOCX and ODT round-trip depends on it.
@@ -100,7 +98,7 @@ The updater checks each download against `SHA256SUMS` from the same release, so 
 
 ## Rules
 
-1. **Never write Iced, parley, vello or wgpu code from memory.** Their APIs change between releases. Read the exact pinned version's source in `~/.cargo/registry/src/*/<crate>-<version>/` or on docs.rs before using an API.
+1. **Never write Iced, parley or wgpu code from memory.** Their APIs change between releases. Read the exact pinned version's source in `~/.cargo/registry/src/*/<crate>-<version>/` or on docs.rs before using an API.
 2. No `unwrap()` or `expect()` on I/O, parsing, GPU or user-input paths. Use typed errors (`thiserror`).
 3. User-facing strings go in `libertum-app/src/strings.rs`, written in British/Singapore English (colour, centre, organise). Colours go in `theme.rs` as tokens for both light and dark themes.
 4. New dependencies must be MIT, Apache-2.0, ISC, BSD or Zlib. Ask before adding anything GPL/LGPL, and log every new dependency in `docs/decisions.md`. Embedded data counts too: `hypher` languages are enabled one at a time, after checking each pattern file's licence (`docs/third-party-licences.md`).
@@ -165,7 +163,6 @@ A document path given as the first command-line argument (what Windows passes wh
 | `LIBERTUM_ZOOM=<percent>\|fit` | Initial zoom |
 | `LIBERTUM_UNITS=cm\|in` | Measurement units |
 | `LIBERTUM_FILTER=linear` | Linear instead of nearest filtering for page images |
-| `LIBERTUM_GPU_ALLOW_GL=1` | Allow vello on the OpenGL backend (refused by default) |
 | `ICED_FULL_REDRAW=1` | Draw every frame whole, as upstream Iced does (to check whether a stale patch on screen comes from our partial redraw) |
 | `ICED_BACKEND=wgpu\|tiny-skia` | Force Iced's compositor (the app sets `wgpu,tiny-skia` if unset) |
 | `WGPU_BACKEND=vulkan\|dx12\|metal\|gl` | Force the wgpu backend |

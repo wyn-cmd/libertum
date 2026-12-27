@@ -7,14 +7,14 @@
 //! `test` modules and `print` are removed, so it cannot read or write a file, start a program,
 //! reach the network or print, and `import` is refused when the recipe is read, so it cannot
 //! load another file either. It is stopped after [`TIME_LIMIT`] and after it holds more than
-//! the memory cap (Settings, developer mode; 512 MB each by default, 1 GB for all stopped scripts).
+//! the memory cap (Settings, developer mode, 512 MB each by default, 1 GB for all stopped scripts).
 //!
 //! The script runs on a short-lived worker thread while the app thread waits for it. A counting
 //! global allocator ([`Counting`]) charges each allocation to the thread that made it. When a
 //! script thread goes over its cap, the allocator marks the run as tripped and parks that thread
 //! for good, so the allocation never fails (a failed allocation would abort the whole app). The
 //! app thread then reports the limit. The parked thread's memory (at most the cap) is not freed
-//! until the app exits; that is the price of a cap that cannot crash the app.
+//! until the app exits. That is the price of a cap that cannot crash the app.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -130,7 +130,7 @@ pub fn clamp_mb(megabytes: u32) -> u32 {
 }
 
 /// Whether `import` appears as a whole word. Words that merely contain it, such as `important`
-/// or `reimport_count`, are fine; it is a keyword in Koto, so it can never be a name. A string
+/// or `reimport_count`, are fine. It is a keyword in Koto, so it can never be a name. A string
 /// that says "import" on its own is refused too, which is the safe side.
 fn uses_import(code: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';

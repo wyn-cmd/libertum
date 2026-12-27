@@ -107,7 +107,11 @@ mod imp {
     }
 
     pub fn on_battery() -> bool {
-        let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+        runs_on_battery(std::path::Path::new("/sys/class/power_supply"))
+    }
+
+    pub(super) fn runs_on_battery(supplies: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(supplies) else {
             return false;
         };
         let mut discharging = false;
@@ -116,6 +120,10 @@ mod imp {
             let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
                 continue;
             };
+            // The battery of a wireless mouse or keyboard says nothing about the computer.
+            if std::fs::read_to_string(path.join("scope")).is_ok_and(|s| s.trim() == "Device") {
+                continue;
+            }
             match kind.trim() {
                 "Mains" => {
                     if let Ok(online) = std::fs::read_to_string(path.join("online"))
@@ -262,6 +270,28 @@ mod tests {
         .join()
         .expect("a worker can lower itself");
         assert!(nice_for(Level::Background) > nice_for(Level::Utility));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_battery_of_a_mouse_is_not_the_computers() {
+        let dir = std::env::temp_dir().join(format!("libertum-power-{}", std::process::id()));
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let supply = dir.join(name);
+            std::fs::create_dir_all(&supply).expect("directory");
+            for (file, text) in files {
+                std::fs::write(supply.join(file), text).expect("file");
+            }
+        };
+        let battery = [("type", "Battery\n"), ("status", "Discharging\n")];
+        supply("hidpp_battery_0", &battery);
+        supply("hidpp_battery_0", &[("scope", "Device\n")]);
+        assert!(!imp::runs_on_battery(&dir));
+        supply("BAT0", &battery);
+        assert!(imp::runs_on_battery(&dir));
+        supply("AC", &[("type", "Mains\n"), ("online", "1\n")]);
+        assert!(!imp::runs_on_battery(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

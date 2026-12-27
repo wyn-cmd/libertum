@@ -484,7 +484,7 @@ fn check<'a>(
     )
 }
 
-/// A checkbox with its distance stepper on the same row; the stepper shows only when on.
+/// A checkbox with its distance stepper on the same row. The stepper shows only when on.
 fn check_with_distance<'a>(
     state: &'a AppState,
     t: Tokens,

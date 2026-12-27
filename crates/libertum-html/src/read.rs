@@ -1,26 +1,30 @@
 //! HTML to the document model.
 //!
 //! The tree from [`Dom`] is walked once. Block elements (`p`, `div`, headings, list items,
-//! block quotes) close the paragraph being filled and open a new one; inline elements change
+//! block quotes) close the paragraph being filled and open a new one. Inline elements change
 //! the character formatting of the text inside them. Whitespace is collapsed as a browser
-//! does, except inside `pre`. Images come from `data:` URIs or local files; a remote image is
+//! does, except inside `pre`. Images come from `data:` URIs or local files. A remote image is
 //! never downloaded.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
+use libertum_formats_common::media::media_from_bytes;
 use libertum_model::{
-    Align, BOLD, Block, BlockId, CharFormat, Document, InlineImage, ListItem, ListStyle,
-    MAX_LIST_LEVEL, Note, NoteKind, Orientation, PageSetup, PaperSize, ParaProps, Paragraph, Run,
-    StyleId, StyleSheet, Table, TableBorders, TableCell, TableRow, VerticalAlign,
+    Align, BOLD, Block, BlockId, Bookmark, CharFormat, Document, InlineImage, Link, ListItem,
+    ListStyle, MAX_LIST_LEVEL, Margins, Note, NoteKind, Orientation, PageSetup, PaperSize,
+    ParaProps, Paragraph, Ruby, Run, StyleId, StyleSheet, Table, TableBorders, TableCell, TableRow,
+    VerticalAlign,
 };
 
 use crate::css;
 use crate::dom::{Dom, NodeId, NodeKind};
 use crate::style::{self, Baseline};
+use crate::util::{percent_decode, percent_decode_bytes};
 
 /// Fetches an image's bytes by the `src` it was written with (relative to the file being
-/// read). Never used for remote URLs.
+/// read), refusing one over [`MAX_IMAGE_BYTES`]. Never used for remote URLs.
 pub type Resolve<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, String>;
 
 /// Largest image read, bytes.
@@ -45,9 +49,7 @@ pub fn read(dom: &Dom, resolve: Option<Resolve<'_>>, ao3_rules: bool) -> ReadRes
     if ao3 {
         crate::ao3::read(&mut reader);
     } else {
-        let body = dom.body();
-        let ctx = Ctx::default();
-        reader.walk_children(body, &ctx);
+        reader.walk_children(dom.body(), &Ctx::default());
         reader.flush();
     }
     reader.finish(defaults, ao3)
@@ -68,24 +70,17 @@ pub struct Defaults {
 fn document_defaults(dom: &Dom) -> Defaults {
     let mut decls: Vec<(String, String)> = Vec::new();
     let mut page_decls: Vec<(String, String)> = Vec::new();
-    for sheet in dom.find_all(Dom::ROOT, "style") {
+    for sheet in dom.named(Dom::ROOT, "style") {
         let text = dom.text(sheet);
         decls.extend(css::rules_for(&text, "html"));
         decls.extend(css::rules_for(&text, "body"));
         page_decls.extend(css::rules_for(&text, "@page"));
     }
-    let body = dom.body();
-    for element in [
-        dom.find(Dom::ROOT, &|d, id| d.name(id) == "html"),
-        Some(body),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(style) = dom.attr(element, "style") {
-            decls.extend(css::declarations(style));
-        }
-        if let Some(bg) = dom.attr(element, "bgcolor") {
+    let html = dom.named(Dom::ROOT, "html").next();
+    let roots: Vec<NodeId> = html.into_iter().chain([dom.body()]).collect();
+    for &root in &roots {
+        decls.extend(dom.css(root));
+        if let Some(bg) = dom.attr(root, "bgcolor") {
             decls.push(("background-color".into(), bg.to_owned()));
         }
     }
@@ -97,20 +92,13 @@ fn document_defaults(dom: &Dom) -> Defaults {
         page_colour: None,
         page: None,
         language2: dom
-            .find(Dom::ROOT, &|d, id| {
-                d.name(id) == "meta" && d.attr(id, "name") == Some("libertum-language-2")
-            })
-            .and_then(|id| dom.attr(id, "content"))
+            .named(Dom::ROOT, "meta")
+            .find(|&meta| dom.attr(meta, "name") == Some("libertum-language-2"))
+            .and_then(|meta| dom.attr(meta, "content"))
             .and_then(libertum_model::language_tag),
-        language: [
-            dom.find(Dom::ROOT, &|d, id| d.name(id) == "html"),
-            Some(body),
-        ]
-        .into_iter()
-        .flatten()
-        .find_map(|element| {
-            dom.attr(element, "lang")
-                .or_else(|| dom.attr(element, "xml:lang"))
+        language: roots.iter().find_map(|&root| {
+            dom.attr(root, "lang")
+                .or_else(|| dom.attr(root, "xml:lang"))
                 .and_then(libertum_model::language_tag)
         }),
     };
@@ -123,63 +111,49 @@ fn document_defaults(dom: &Dom) -> Defaults {
                     .map(|[r, g, b, _]| [r, g, b, 255])
                     .filter(|c| *c != [255, 255, 255, 255]);
             }
-            "font-family" => {
-                if let Some(f) = css::font_family(value) {
-                    out.family = f;
+            "font-family" => out.family = css::font_family(value).unwrap_or(out.family),
+            "font-size" => out.size_pt = css::font_size(value, 12.0).unwrap_or(out.size_pt),
+            "color" => out.colour = css::colour(value).unwrap_or(out.colour),
+            _ => {}
+        }
+    }
+    for (key, value) in &page_decls {
+        match key.as_str() {
+            "size" => {
+                if let Some((w, h)) = css::page_size(value)
+                    && let Some(paper) = paper_sized(w.min(h), w.max(h))
+                {
+                    let page = out.page.get_or_insert_default();
+                    page.paper = paper;
+                    page.orientation = if w > h {
+                        Orientation::Landscape
+                    } else {
+                        Orientation::Portrait
+                    };
                 }
             }
-            "font-size" => {
-                if let Some(s) = css::font_size(value, 12.0) {
-                    out.size_pt = s;
-                }
-            }
-            "color" => {
-                if let Some(c) = css::colour(value) {
-                    out.colour = c;
+            "margin" => {
+                if let Some([top, right, bottom, left]) = css::box_lengths(value, 12.0) {
+                    out.page.get_or_insert_default().margins = Margins {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                    };
                 }
             }
             _ => {}
         }
     }
-    if !page_decls.is_empty() {
-        let mut page = PageSetup::default();
-        let mut any = false;
-        for (key, value) in &page_decls {
-            match key.as_str() {
-                "size" => {
-                    if let Some((w, h)) = css::page_size(value) {
-                        let (short, long) = (w.min(h), w.max(h));
-                        if let Some(paper) = PaperSize::ALL.into_iter().find(|p| {
-                            let (pw, ph) = p.points();
-                            (pw - short).abs() < 3.0 && (ph - long).abs() < 3.0
-                        }) {
-                            page.paper = paper;
-                            page.orientation = if w > h {
-                                Orientation::Landscape
-                            } else {
-                                Orientation::Portrait
-                            };
-                            any = true;
-                        }
-                    }
-                }
-                "margin" => {
-                    if let Some([t, r, b, l]) = css::box_lengths(value, 12.0) {
-                        page.margins.top = t;
-                        page.margins.right = r;
-                        page.margins.bottom = b;
-                        page.margins.left = l;
-                        any = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if any {
-            out.page = Some(page);
-        }
-    }
     out
+}
+
+/// The paper size that measures `short` by `long` points, give or take a rounding.
+fn paper_sized(short: f32, long: f32) -> Option<PaperSize> {
+    PaperSize::ALL.into_iter().find(|paper| {
+        let (width, height) = paper.points();
+        (width - short).abs() < 3.0 && (height - long).abs() < 3.0
+    })
 }
 
 /// The formatting context while walking: what an enclosing element imposes.
@@ -200,24 +174,46 @@ pub struct Ctx {
     pub pre: bool,
 }
 
-/// A footnote as read from the notes list: its text, formatting and links.
-struct NoteBody {
-    kind: NoteKind,
-    text: String,
-    runs: Vec<Run>,
-    links: Vec<libertum_model::Link>,
+impl Ctx {
+    /// The properties of a paragraph opened here.
+    fn para_props(&self) -> ParaProps {
+        let mut props = ParaProps::default();
+        if let Some(style) = self.style {
+            props.style = style;
+        }
+        props.outline_level = self.outline_level;
+        if self.quote_depth > 0 && self.style.is_none() {
+            props.style = StyleId::QUOTE;
+            if self.quote_depth > 1 {
+                props.format.indent_left_pt = Some(36.0 + f32::from(self.quote_depth - 1) * 18.0);
+            }
+        }
+        if self.in_list_item
+            && let Some(&style) = self.lists.last()
+        {
+            let level = (self.lists.len() - 1).min(usize::from(MAX_LIST_LEVEL)) as u8;
+            props.list = Some(ListItem {
+                style,
+                level,
+                group: self.list_group,
+            });
+        }
+        props.format.align = self.align;
+        props
+    }
 }
 
 /// A paragraph being filled.
+#[derive(Default)]
 struct Pending {
     text: String,
     runs: Vec<Run>,
     images: Vec<InlineImage>,
-    bookmarks: Vec<libertum_model::Bookmark>,
+    bookmarks: Vec<Bookmark>,
     /// Ruby: the base's byte range and its reading.
-    ruby: Vec<libertum_model::Ruby>,
+    ruby: Vec<Ruby>,
     /// Hyperlinks (`a href`): the linked text's byte range and the address.
-    links: Vec<libertum_model::Link>,
+    links: Vec<Link>,
     /// Footnote references: offset and the id of the note's text.
     note_refs: Vec<(usize, String)>,
     props: ParaProps,
@@ -237,8 +233,8 @@ pub struct Reader<'a> {
     next_group: u64,
     warnings: Vec<String>,
     pending: Option<Pending>,
-    /// Footnote text by element id, gathered before the walk.
-    notes: HashMap<String, NoteBody>,
+    /// Footnotes by element id, gathered before the walk. Each still needs its offset.
+    notes: HashMap<String, Note>,
     /// Elements not to walk (footnote lists, collected separately).
     skip: Vec<NodeId>,
 }
@@ -279,25 +275,11 @@ impl<'a> Reader<'a> {
         while let Some(at) = stack.pop() {
             if dom.is_element(at) && dom.has_class(at, "footnotes") {
                 self.skip.push(at);
-                for li in dom.find_all(at, "li") {
-                    let Some(id) = dom.attr(li, "id") else {
-                        continue;
-                    };
-                    let kind = if dom.attr(li, "data-kind") == Some("endnote") {
-                        NoteKind::Endnote
-                    } else {
-                        NoteKind::Footnote
-                    };
-                    let (text, runs, links) = self.note_body(li);
-                    self.notes.insert(
-                        id.to_owned(),
-                        NoteBody {
-                            kind,
-                            text,
-                            runs,
-                            links,
-                        },
-                    );
+                for li in dom.named(at, "li") {
+                    if let Some(id) = dom.attr(li, "id") {
+                        let note = self.note(li);
+                        self.notes.insert(id.to_owned(), note);
+                    }
                 }
                 continue;
             }
@@ -305,19 +287,15 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A footnote's body read like any other content: the paragraphs inside the list item,
-    /// minus the back-link, joined by line breaks, with their formatting and links.
-    fn note_body(&mut self, li: NodeId) -> (String, Vec<Run>, Vec<libertum_model::Link>) {
+    /// A footnote whose body is read like any other content: the paragraphs inside the list
+    /// item, minus the back-link, joined by line breaks, with their formatting and links.
+    fn note(&mut self, li: NodeId) -> Note {
         let dom = self.dom;
-        let backlinks: Vec<NodeId> = dom
-            .find_all(li, "a")
-            .into_iter()
-            .filter(|&a| {
-                dom.has_class(a, "footnote-back")
-                    || dom.has_class(a, "footnote-backref")
-                    || dom.attr(a, "role") == Some("doc-backlink")
-            })
-            .collect();
+        let backlinks = dom.named(li, "a").filter(|&a| {
+            dom.has_class(a, "footnote-back")
+                || dom.has_class(a, "footnote-backref")
+                || dom.attr(a, "role") == Some("doc-backlink")
+        });
         let skipped = self.skip.len();
         self.skip.extend(backlinks);
         let blocks = std::mem::take(&mut self.blocks);
@@ -330,9 +308,12 @@ impl<'a> Reader<'a> {
         self.next_id = next_id;
         self.skip.truncate(skipped);
 
-        let mut text = String::new();
-        let mut runs: Vec<Run> = Vec::new();
-        let mut links: Vec<libertum_model::Link> = Vec::new();
+        let kind = if dom.attr(li, "data-kind") == Some("endnote") {
+            NoteKind::Endnote
+        } else {
+            NoteKind::Footnote
+        };
+        let mut note = Note::plain(kind, 0, String::new());
         for block in &read {
             let Block::Paragraph(paragraph) = block else {
                 continue;
@@ -341,28 +322,31 @@ impl<'a> Reader<'a> {
             if body.trim().is_empty() {
                 continue;
             }
-            if !text.is_empty() {
-                text.push('\n');
+            if !note.text.is_empty() {
+                note.text.push('\n');
             }
-            let shift = text.len();
-            text.push_str(body);
-            runs.extend(paragraph.runs().iter().filter_map(|run| {
-                let end = run.range.end.min(body.len());
-                (run.range.start < end).then(|| Run {
-                    range: run.range.start + shift..end + shift,
+            let shift = note.text.len();
+            note.text.push_str(body);
+            // Where a range of the paragraph lies in the note, unless the trimming removed it.
+            let moved = |range: &Range<usize>| {
+                let end = range.end.min(body.len());
+                (range.start < end).then(|| range.start + shift..end + shift)
+            };
+            note.runs.extend(paragraph.runs().iter().filter_map(|run| {
+                Some(Run {
+                    range: moved(&run.range)?,
                     format: run.format.clone(),
                 })
             }));
-            links.extend(paragraph.links().iter().filter_map(|link| {
-                let end = link.range.end.min(body.len());
-                (link.range.start < end).then(|| {
-                    let mut moved = link.clone();
-                    moved.range = link.range.start + shift..end + shift;
-                    moved
-                })
-            }));
+            note.links
+                .extend(paragraph.links().iter().filter_map(|link| {
+                    Some(Link {
+                        range: moved(&link.range)?,
+                        ..link.clone()
+                    })
+                }));
         }
-        (text, runs, links)
+        note
     }
 
     pub fn walk_children(&mut self, id: NodeId, ctx: &Ctx) {
@@ -377,10 +361,7 @@ impl<'a> Reader<'a> {
         }
         let dom = self.dom;
         match &dom.nodes[id].kind {
-            NodeKind::Text(text) => {
-                let text = text.clone();
-                self.text(&text, ctx);
-            }
+            NodeKind::Text(text) => self.text(text, ctx),
             NodeKind::Element { .. } => self.element(id, ctx),
             NodeKind::Document | NodeKind::Other => {}
         }
@@ -388,12 +369,12 @@ impl<'a> Reader<'a> {
 
     fn element(&mut self, id: NodeId, ctx: &Ctx) {
         let dom = self.dom;
-        let name = dom.name(id).to_owned();
+        let name = dom.name(id);
         if dom.has_class(id, "landmark") {
             // AO3's "Chapter Text" and similar screen-reader headings are page furniture.
             return;
         }
-        match name.as_str() {
+        match name {
             "head" | "script" | "style" | "title" | "template" | "noscript" | "meta" | "link"
             | "iframe" | "object" | "embed" | "svg" | "math" | "select" | "button" | "input"
             | "textarea" | "canvas" | "audio" | "video" | "source" | "track" | "map" => {}
@@ -414,80 +395,72 @@ impl<'a> Reader<'a> {
                 self.blocks.push(Block::Table(table));
             }
             "ul" | "ol" | "menu" | "dir" => {
-                self.flush();
                 let mut inner = ctx.clone();
                 inner.char = self.block_char_from(id, &ctx.char);
-                if inner.lists.is_empty() {
-                    inner.list_group = self.next_group;
-                    self.next_group += 1;
-                }
-                inner.lists.push(list_style(dom, id, &name));
+                self.open_list(&mut inner, list_style(dom, id, name));
                 inner.in_list_item = false;
-                self.walk_children(id, &inner);
-                self.flush();
+                self.block(id, &inner);
             }
             "li" => {
-                self.flush();
                 let mut inner = self.block_ctx(id, ctx);
                 if inner.lists.is_empty() {
                     // A stray item outside any list: a bulleted list of its own.
-                    inner.lists.push(ListStyle::Bullet);
-                    inner.list_group = self.next_group;
-                    self.next_group += 1;
+                    self.open_list(&mut inner, ListStyle::Bullet);
                 }
                 inner.in_list_item = true;
-                self.open(id, &inner, true);
-                self.walk_children(id, &inner);
-                self.flush();
+                self.paragraph(id, &inner);
             }
             "blockquote" => {
-                self.flush();
                 let mut inner = self.block_ctx(id, ctx);
                 inner.quote_depth = inner.quote_depth.saturating_add(1);
-                self.walk_children(id, &inner);
-                self.flush();
+                self.block(id, &inner);
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                self.flush();
                 let level = name.as_bytes()[1] - b'0';
                 let mut inner = self.block_ctx(id, ctx);
                 inner.style = Some(style::heading_style(level));
                 inner.outline_level = Some(level);
-                self.open(id, &inner, true);
-                self.walk_children(id, &inner);
-                self.flush();
+                self.paragraph(id, &inner);
             }
             "pre" | "listing" | "xmp" | "plaintext" => {
-                self.flush();
                 let mut inner = self.block_ctx(id, ctx);
                 inner.pre = true;
                 if inner.char.family.is_none() {
                     inner.char.family = Some(Arc::from(style::MONOSPACE));
                 }
-                self.open(id, &inner, true);
-                self.walk_children(id, &inner);
-                self.flush();
+                self.paragraph(id, &inner);
             }
             "p" | "dt" | "dd" | "figcaption" | "caption" | "address" | "summary" => {
-                self.flush();
                 let inner = self.block_ctx(id, ctx);
-                self.open(id, &inner, true);
-                self.walk_children(id, &inner);
-                self.flush();
+                self.paragraph(id, &inner);
             }
             "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside"
             | "figure" | "center" | "dl" | "details" | "fieldset" | "form" | "hgroup" | "body"
             | "html" | "legend" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" => {
-                self.flush();
                 let mut inner = self.block_ctx(id, ctx);
                 if name == "center" {
                     inner.align = Some(Align::Centre);
                 }
-                self.walk_children(id, &inner);
-                self.flush();
+                self.block(id, &inner);
             }
-            _ => self.inline(id, &name, ctx),
+            _ => self.inline(id, name, ctx),
         }
+    }
+
+    /// Reads a block element's content apart from the paragraphs around it.
+    fn block(&mut self, id: NodeId, ctx: &Ctx) {
+        self.flush();
+        self.walk_children(id, ctx);
+        self.flush();
+    }
+
+    /// Enters a list of `style`. One that is not inside another starts a new group.
+    fn open_list(&mut self, ctx: &mut Ctx, style: ListStyle) {
+        if ctx.lists.is_empty() {
+            ctx.list_group = self.next_group;
+            self.next_group += 1;
+        }
+        ctx.lists.push(style);
     }
 
     fn inline(&mut self, id: NodeId, name: &str, ctx: &Ctx) {
@@ -495,43 +468,34 @@ impl<'a> Reader<'a> {
         // A footnote reference: remember where it sits; its number is not text.
         if dom.has_class(id, "footnote-ref") || dom.has_class(id, "footnote-reference") {
             let target = dom
-                .find(id, &|d, n| d.name(n) == "a" && d.attr(n, "href").is_some())
-                .and_then(|a| dom.attr(a, "href"))
+                .named(id, "a")
+                .find_map(|a| dom.attr(a, "href"))
                 .and_then(|href| href.strip_prefix('#'))
-                .map(str::to_owned);
-            if let Some(target) = target
-                && self.notes.contains_key(&target)
-            {
-                self.ensure(ctx);
-                self.settle_space();
-                if let Some(p) = &mut self.pending {
-                    p.note_refs.push((p.text.len(), target));
-                }
+                .filter(|&target| self.notes.contains_key(target));
+            if let Some(target) = target {
+                let p = self.ensure_settled(ctx);
+                p.note_refs.push((p.text.len(), target.to_owned()));
                 return;
             }
         }
-        if name == "a" && dom.children(id).is_empty() {
+        if name == "a"
+            && dom.children(id).is_empty()
+            && let Some(anchor) = dom.attr(id, "id").or_else(|| dom.attr(id, "name"))
+        {
             // An empty named anchor is a bookmark.
-            if let Some(anchor) = dom.attr(id, "id").or_else(|| dom.attr(id, "name")) {
-                self.ensure(ctx);
-                self.settle_space();
-                if let Some(p) = &mut self.pending {
-                    p.bookmarks.push(libertum_model::Bookmark {
-                        name: anchor.to_owned(),
-                        offset: p.text.len(),
-                    });
-                }
-                return;
-            }
+            let p = self.ensure_settled(ctx);
+            p.bookmarks.push(Bookmark {
+                name: anchor.to_owned(),
+                offset: p.text.len(),
+            });
+            return;
         }
         if name == "ruby" {
             // The base is the element's own text, the reading is in `rt` (`rp` is the
             // fallback parentheses for browsers without ruby).
             let mut inner = ctx.clone();
             inner.char = self.char_from(id, &inner.char);
-            self.ensure(ctx);
-            self.settle_space();
-            let start = self.pending.as_ref().map_or(0, |p| p.text.len());
+            let start = self.ensure_settled(ctx).text.len();
             let mut reading = String::new();
             for &child in dom.children(id) {
                 match dom.name(child) {
@@ -540,13 +504,12 @@ impl<'a> Reader<'a> {
                     _ => self.walk(child, &inner),
                 }
             }
-            let reading = reading.trim().to_owned();
+            let reading = reading.trim();
             if let Some(p) = &mut self.pending
                 && p.text.len() > start
                 && !reading.is_empty()
             {
-                p.ruby
-                    .push(libertum_model::Ruby::new(start..p.text.len(), reading));
+                p.ruby.push(Ruby::new(start..p.text.len(), reading));
             }
             return;
         }
@@ -556,12 +519,10 @@ impl<'a> Reader<'a> {
                 .map(str::trim)
                 .filter(|h| !h.is_empty())
         {
-            let href = href.to_owned();
-            let title = dom.attr(id, "title").unwrap_or_default().to_owned();
+            let title = dom.attr(id, "title").unwrap_or_default();
             let mut inner = ctx.clone();
             inner.char = self.char_from(id, &inner.char);
-            self.ensure(ctx);
-            let start = self.pending.as_ref().map_or(0, |p| p.text.len());
+            let start = self.ensure(ctx).text.len();
             self.walk_children(id, &inner);
             if let Some(p) = &mut self.pending
                 && p.text.len() > start
@@ -571,8 +532,7 @@ impl<'a> Reader<'a> {
                 let lead = p.text[start..].len() - p.text[start..].trim_start().len();
                 let (start, end) = (start + lead, p.text.trim_end().len());
                 if start < end {
-                    p.links
-                        .push(libertum_model::Link::new(start..end, href).with_title(title));
+                    p.links.push(Link::new(start..end, href).with_title(title));
                 }
             }
             return;
@@ -612,27 +572,21 @@ impl<'a> Reader<'a> {
 
     /// The context for a block element's content: its own CSS, `align` and the Libertum
     /// style name it may carry.
-    fn block_ctx(&mut self, id: NodeId, ctx: &Ctx) -> Ctx {
+    fn block_ctx(&self, id: NodeId, ctx: &Ctx) -> Ctx {
         let dom = self.dom;
         let mut inner = ctx.clone();
         inner.char = self.block_char_from(id, &ctx.char);
         if let Some(align) = dom.attr(id, "align").and_then(align_value) {
             inner.align = Some(align);
         }
-        if let Some(style) = dom.attr(id, "style") {
-            for (key, value) in css::declarations(style) {
-                match key.as_str() {
-                    "text-align" => {
-                        if let Some(align) = align_value(&value) {
-                            inner.align = Some(align);
-                        }
-                    }
-                    "white-space" => {
-                        let v = value.trim().to_ascii_lowercase();
-                        inner.pre = v.starts_with("pre") || v == "break-spaces";
-                    }
-                    _ => {}
+        for (key, value) in dom.css(id) {
+            match key.as_str() {
+                "text-align" => inner.align = align_value(&value).or(inner.align),
+                "white-space" => {
+                    let v = value.trim().to_ascii_lowercase();
+                    inner.pre = v.starts_with("pre") || v == "break-spaces";
                 }
+                _ => {}
             }
         }
         if let Some(name) = dom.attr(id, "data-libertum-style")
@@ -657,13 +611,10 @@ impl<'a> Reader<'a> {
 
     fn char_css(&self, id: NodeId, base: &CharFormat, block: bool) -> CharFormat {
         let mut format = base.clone();
-        let Some(style) = self.dom.attr(id, "style") else {
-            return format;
-        };
         let size_now = format
             .size_pt
             .unwrap_or(self.baseline.sheet.defaults.size_pt);
-        for (key, value) in css::declarations(style) {
+        for (key, value) in self.dom.css(id) {
             if block && key.starts_with("background") {
                 continue;
             }
@@ -672,95 +623,41 @@ impl<'a> Reader<'a> {
         format
     }
 
-    /// Opens a paragraph for block element `id` (its paragraph CSS applies).
-    fn open(&mut self, id: NodeId, ctx: &Ctx, explicit: bool) {
-        let mut props = self.props_for(ctx);
-        if let Some(style) = self.dom.attr(id, "style") {
-            let size = ctx
-                .char
-                .size_pt
-                .unwrap_or(self.baseline.sheet.defaults.size_pt);
-            for (key, value) in css::declarations(style) {
-                style::apply_para_css(&mut props, &key, &value, size);
-            }
-        }
-        if let Some(p) = &mut self.pending
-            && p.text.is_empty()
-            && p.images.is_empty()
-            && !p.explicit
-        {
-            // Nothing written yet: take over the open paragraph.
-            p.props = props;
-            p.explicit = explicit;
-            return;
-        }
+    /// Reads block element `id` as a paragraph (its paragraph CSS applies).
+    fn paragraph(&mut self, id: NodeId, ctx: &Ctx) {
         self.flush();
+        let mut props = ctx.para_props();
+        let size = ctx
+            .char
+            .size_pt
+            .unwrap_or(self.baseline.sheet.defaults.size_pt);
+        for (key, value) in self.dom.css(id) {
+            style::apply_para_css(&mut props, &key, &value, size);
+        }
         self.pending = Some(Pending {
-            text: String::new(),
-            runs: Vec::new(),
-            images: Vec::new(),
-            bookmarks: Vec::new(),
-            ruby: Vec::new(),
-            links: Vec::new(),
-            note_refs: Vec::new(),
             props,
-            space: None,
-            explicit,
+            explicit: true,
+            ..Pending::default()
         });
+        self.walk_children(id, ctx);
+        self.flush();
     }
 
-    fn props_for(&self, ctx: &Ctx) -> ParaProps {
-        let mut props = ParaProps::default();
-        if let Some(style) = ctx.style {
-            props.style = style;
-        }
-        props.outline_level = ctx.outline_level;
-        if ctx.quote_depth > 0 && ctx.style.is_none() {
-            props.style = StyleId::QUOTE;
-            if ctx.quote_depth > 1 {
-                props.format.indent_left_pt = Some(36.0 + f32::from(ctx.quote_depth - 1) * 18.0);
-            }
-        }
-        if ctx.in_list_item
-            && let Some(&style) = ctx.lists.last()
-        {
-            let level = (ctx.lists.len() - 1).min(usize::from(MAX_LIST_LEVEL)) as u8;
-            props.list = Some(ListItem {
-                style,
-                level,
-                group: ctx.list_group,
-            });
-        }
-        props.format.align = ctx.align;
-        props
+    /// The open paragraph for inline content. Opens one when there is none.
+    fn ensure(&mut self, ctx: &Ctx) -> &mut Pending {
+        self.pending.get_or_insert_with(|| Pending {
+            props: ctx.para_props(),
+            ..Pending::default()
+        })
     }
 
-    /// Makes sure a paragraph is open for inline content.
-    fn ensure(&mut self, ctx: &Ctx) {
-        if self.pending.is_none() {
-            let props = self.props_for(ctx);
-            self.pending = Some(Pending {
-                text: String::new(),
-                runs: Vec::new(),
-                images: Vec::new(),
-                bookmarks: Vec::new(),
-                ruby: Vec::new(),
-                links: Vec::new(),
-                note_refs: Vec::new(),
-                props,
-                space: None,
-                explicit: false,
-            });
-        }
-    }
-
-    /// Writes a pending collapsed space before more content.
-    fn settle_space(&mut self) {
-        if let Some(p) = &mut self.pending
-            && let Some(format) = p.space.take()
-        {
+    /// Like [`ensure`](Self::ensure), with the collapsed space that was waiting written.
+    fn ensure_settled(&mut self, ctx: &Ctx) -> &mut Pending {
+        let p = self.ensure(ctx);
+        if let Some(format) = p.space.take() {
             push_run(p, " ", &format);
         }
+        p
     }
 
     pub fn text(&mut self, text: &str, ctx: &Ctx) {
@@ -768,9 +665,7 @@ impl<'a> Reader<'a> {
             if text.is_empty() {
                 return;
             }
-            self.ensure(ctx);
-            self.settle_space();
-            let p = self.pending.as_mut().expect("open");
+            let p = self.ensure_settled(ctx);
             // A newline straight after <pre> is not content.
             let text = if p.text.is_empty() {
                 text.strip_prefix('\n').unwrap_or(text)
@@ -781,41 +676,28 @@ impl<'a> Reader<'a> {
             push_run(p, &text, &ctx.char);
             return;
         }
-        let mut words = text.split(is_html_space).peekable();
-        let starts_with_space = text.starts_with(is_html_space);
         if text.chars().all(is_html_space) {
             // Whitespace only: at most one space, and only inside a paragraph.
             if let Some(p) = &mut self.pending
-                && !p.text.is_empty()
-                && !p.text.ends_with('\n')
-                && p.space.is_none()
+                && takes_space(p)
             {
-                p.space = Some(ctx.char.clone());
+                p.space.get_or_insert_with(|| ctx.char.clone());
             }
             return;
         }
-        self.ensure(ctx);
-        let p = self.pending.as_mut().expect("open");
-        if starts_with_space && !p.text.is_empty() && !p.text.ends_with('\n') {
-            p.space.get_or_insert_with(|| ctx.char.clone());
-        }
-        let mut first = true;
-        while let Some(word) = words.next() {
-            if word.is_empty() {
-                continue;
-            }
-            if !first {
+        let p = self.ensure(ctx);
+        let mut spaced = text.starts_with(is_html_space);
+        for word in text.split(is_html_space).filter(|word| !word.is_empty()) {
+            if spaced {
                 p.space.get_or_insert_with(|| ctx.char.clone());
             }
-            first = false;
+            spaced = true;
             if let Some(format) = p.space.take()
-                && !p.text.is_empty()
-                && !p.text.ends_with('\n')
+                && takes_space(p)
             {
                 push_run(p, " ", &format);
             }
             push_run(p, word, &ctx.char);
-            let _ = words.peek();
         }
         if text.ends_with(is_html_space) {
             p.space = Some(ctx.char.clone());
@@ -823,48 +705,33 @@ impl<'a> Reader<'a> {
     }
 
     fn line_break(&mut self, ctx: &Ctx) {
-        self.ensure(ctx);
-        let p = self.pending.as_mut().expect("open");
+        let p = self.ensure(ctx);
         p.space = None;
         push_run(p, "\n", &ctx.char);
     }
 
     fn image(&mut self, id: NodeId, ctx: &Ctx) {
         let dom = self.dom;
-        let alt = dom.attr(id, "alt").unwrap_or("").to_owned();
-        let src = dom.attr(id, "src").unwrap_or("").trim().to_owned();
-        let media = if let Some(data) = src.strip_prefix("data:") {
-            decode_data_uri(data).and_then(|bytes| {
-                libertum_formats_common::media::media_from_bytes(bytes).map_err(|e| e.to_string())
-            })
-        } else if is_remote(&src) {
+        let alt = dom.attr(id, "alt").unwrap_or("");
+        let src = dom.attr(id, "src").unwrap_or("").trim();
+        let bytes = if let Some(data) = src.strip_prefix("data:") {
+            decode_data_uri(data)
+        } else if is_remote(src) {
             Err("remote images are not downloaded".to_owned())
         } else if src.is_empty() {
             Err("it has no source".to_owned())
         } else if let Some(resolve) = self.resolve {
             // An EPUB's files are joined into one tree; each remembers its folder.
-            let mut base = None;
-            let mut at = Some(id);
-            while let Some(node) = at {
-                if let Some(b) = dom.attr(node, "data-libertum-base") {
-                    base = Some(b);
-                    break;
-                }
-                at = dom.nodes[node].parent;
+            let folder = std::iter::successors(Some(id), |&at| dom.nodes[at].parent)
+                .find_map(|at| dom.attr(at, "data-libertum-base"));
+            match folder {
+                Some(folder) => resolve(&crate::epub::join(folder, &percent_decode(src))),
+                None => resolve(src),
             }
-            let src = match base {
-                Some(base) => crate::epub::join(base, &crate::util::percent_decode(&src)),
-                None => src.clone(),
-            };
-            resolve(&src).and_then(|bytes| {
-                if bytes.len() > MAX_IMAGE_BYTES {
-                    return Err("the file is larger than 32 MiB".to_owned());
-                }
-                libertum_formats_common::media::media_from_bytes(bytes).map_err(|e| e.to_string())
-            })
         } else {
             Err("there is no folder to look in".to_owned())
         };
+        let media = bytes.and_then(|bytes| media_from_bytes(bytes).map_err(|e| e.to_string()));
         let media = match media {
             Ok(media) => media,
             Err(why) => {
@@ -875,37 +742,28 @@ impl<'a> Reader<'a> {
                 };
                 self.warn(format!("{shown} was not loaded: {why}"));
                 if !alt.is_empty() {
-                    self.text(&alt, ctx);
+                    self.text(alt, ctx);
                 }
                 return;
             }
         };
-        self.ensure(ctx);
-        self.settle_space();
         let width_limit = self.baseline.content_width_pt;
-        let p = self.pending.as_mut().expect("open");
+        let p = self.ensure_settled(ctx);
         let mut image = InlineImage::fitted(p.text.len(), media, width_limit);
         let (natural_w, natural_h) = image.media.natural_size_pt();
-        let mut width = None;
-        let mut height = None;
-        if let Some(style) = dom.attr(id, "style") {
-            for (key, value) in css::declarations(style) {
-                match key.as_str() {
-                    "width" => width = css::length(&value, 12.0),
-                    "height" => height = css::length(&value, 12.0),
-                    _ => {}
-                }
-            }
-        }
-        let attr_px = |key: &str| {
-            dom.attr(id, key)
-                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| v * 0.75)
+        let declared = dom.css(id);
+        // The last declaration wins, then the attribute (in pixels).
+        let side = |key: &str| {
+            let css_length = declared.iter().rfind(|(k, _)| k == key);
+            css_length
+                .and_then(|(_, value)| css::length(value, 12.0))
+                .or_else(|| {
+                    let pixels = dom.attr(id, key)?.trim().trim_end_matches("px");
+                    let pixels = pixels.parse::<f32>().ok()?;
+                    (pixels.is_finite() && pixels > 0.0).then_some(pixels * 0.75)
+                })
         };
-        width = width.or_else(|| attr_px("width"));
-        height = height.or_else(|| attr_px("height"));
-        match (width, height) {
+        match (side("width"), side("height")) {
             (Some(w), Some(h)) => {
                 image.width_pt = w;
                 image.height_pt = h;
@@ -921,12 +779,10 @@ impl<'a> Reader<'a> {
             _ => {}
         }
         image.clamp_size();
-        image.alt = alt;
-        image.name = if src.starts_with("data:") {
-            String::new()
-        } else {
-            src
-        };
+        image.alt = alt.to_owned();
+        if !src.starts_with("data:") {
+            image.name = src.to_owned();
+        }
         p.images.push(image);
     }
 
@@ -970,15 +826,8 @@ impl<'a> Reader<'a> {
                 .note_refs
                 .into_iter()
                 .filter_map(|(offset, target)| {
-                    self.notes.get(&target).map(|body| {
-                        Note::rich(
-                            body.kind,
-                            offset,
-                            body.text.clone(),
-                            body.runs.clone(),
-                            body.links.clone(),
-                        )
-                    })
+                    let note = self.notes.get(&target)?.clone();
+                    Some(Note { offset, ..note })
                 })
                 .collect();
             paragraph.set_notes(notes);
@@ -1018,16 +867,11 @@ impl<'a> Reader<'a> {
             }
         }
         let table_border = dom
-            .attr(id, "style")
-            .map(css::declarations)
-            .unwrap_or_default()
-            .into_iter()
+            .css(id)
+            .iter()
             .find(|(k, _)| k == "border")
-            .and_then(|(_, v)| css::border(&v));
-        let border_attr = dom
-            .attr(id, "border")
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| *v > 0.0);
+            .and_then(|(_, v)| css::border(v));
+        let border_attr = dom.number::<f32>(id, "border").filter(|v| *v > 0.0);
         let mut inner_border: Option<(f32, [u8; 4])> = None;
 
         let mut out_rows: Vec<TableRow> = Vec::new();
@@ -1041,28 +885,27 @@ impl<'a> Reader<'a> {
             let mut cells: Vec<TableCell> = Vec::new();
             let mut col = 0usize;
             let mut all_th = true;
-            let html_cells: Vec<NodeId> = dom
+            let mut html_cells = dom
                 .children(row)
                 .iter()
                 .copied()
-                .filter(|&c| matches!(dom.name(c), "td" | "th"))
-                .collect();
-            let mut html_iter = html_cells.into_iter().peekable();
+                .filter(|&c| matches!(dom.name(c), "td" | "th"));
             loop {
                 if let Some(Some((span, left))) = carry.get_mut(col).map(|c| c.as_mut()) {
-                    let span_now = *span;
+                    let span = *span;
                     *left -= 1;
                     if *left == 0 {
                         carry[col] = None;
                     }
-                    let mut cell = TableCell::new(Paragraph::new(self.alloc(), ""));
-                    cell.col_span = span_now;
-                    cell.merged_into_above = true;
-                    cells.push(cell);
-                    col += usize::from(span_now);
+                    cells.push(TableCell {
+                        col_span: span,
+                        merged_into_above: true,
+                        ..self.empty_cell()
+                    });
+                    col += usize::from(span);
                     continue;
                 }
-                let Some(cell_node) = html_iter.next() else {
+                let Some(cell_node) = html_cells.next() else {
                     // Columns covered from above after the last cell of this row.
                     if carry.iter().skip(col).any(Option::is_some) {
                         col += 1;
@@ -1070,31 +913,17 @@ impl<'a> Reader<'a> {
                     }
                     break;
                 };
-                if dom.name(cell_node) != "th" {
-                    all_th = false;
-                }
-                let span = dom
-                    .attr(cell_node, "colspan")
-                    .and_then(|v| v.trim().parse::<u8>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 63);
-                let rowspan = dom
-                    .attr(cell_node, "rowspan")
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 1000);
+                let heading = dom.name(cell_node) == "th";
+                all_th &= heading;
+                let span = dom.number(cell_node, "colspan").unwrap_or(1u8).clamp(1, 63);
+                let rowspan = dom.number(cell_node, "rowspan").unwrap_or(1u32);
+                let rowspan = rowspan.clamp(1, 1000);
                 let mut fill = None;
-                if let Some(style) = dom.attr(cell_node, "style") {
-                    for (key, value) in css::declarations(style) {
-                        match key.as_str() {
-                            "background" | "background-color" => {
-                                fill = css::background_colour(&value);
-                            }
-                            "border" if inner_border.is_none() => {
-                                inner_border = css::border(&value);
-                            }
-                            _ => {}
-                        }
+                for (key, value) in dom.css(cell_node) {
+                    match key.as_str() {
+                        "background" | "background-color" => fill = css::background_colour(&value),
+                        "border" if inner_border.is_none() => inner_border = css::border(&value),
+                        _ => {}
                     }
                 }
                 if fill.is_none() {
@@ -1104,7 +933,7 @@ impl<'a> Reader<'a> {
                     char: ctx.char.clone(),
                     ..Ctx::default()
                 };
-                if dom.name(cell_node) == "th" {
+                if heading {
                     cell_ctx.char.weight.get_or_insert(BOLD);
                 }
                 let cell_ctx = self.block_ctx(cell_node, &cell_ctx);
@@ -1116,11 +945,8 @@ impl<'a> Reader<'a> {
                         Block::Paragraph(p) => paragraphs.push(p),
                         // A table inside a cell: its text, paragraph by paragraph.
                         Block::Table(t) => {
-                            for row in t.rows {
-                                for c in row.cells {
-                                    paragraphs.extend(c.paragraphs);
-                                }
-                            }
+                            let cells = t.rows.into_iter().flat_map(|row| row.cells);
+                            paragraphs.extend(cells.flat_map(|cell| cell.paragraphs));
                         }
                     }
                 }
@@ -1156,46 +982,37 @@ impl<'a> Reader<'a> {
         self.pending = saved_pending;
 
         let span_of = |row: &TableRow| row.cells.iter().map(|c| usize::from(c.col_span)).sum();
-        let mut columns: usize = out_rows.iter().map(span_of).max().unwrap_or(0).max(1);
+        let columns: usize = out_rows.iter().map(span_of).max().unwrap_or(0).max(1);
         if out_rows.is_empty() {
             out_rows.push(TableRow {
-                cells: vec![TableCell::new(Paragraph::new(self.alloc(), ""))],
+                cells: Vec::new(),
                 min_height_pt: 0.0,
                 keep_together: true,
             });
-            columns = 1;
         }
         for row in &mut out_rows {
-            let mut have: usize = span_of(row);
-            while have < columns {
-                row.cells
-                    .push(TableCell::new(Paragraph::new(self.alloc(), "")));
-                have += 1;
+            for _ in span_of(row)..columns {
+                row.cells.push(self.empty_cell());
             }
         }
         // Column widths from <col> elements, when every column has one.
         let mut widths: Vec<f32> = Vec::new();
-        for col in dom.find_all(id, "col") {
+        for col in dom.named(id, "col") {
             let span = dom
                 .attr(col, "span")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, 63);
             let width = dom
-                .attr(col, "style")
-                .map(css::declarations)
-                .unwrap_or_default()
-                .into_iter()
+                .css(col)
+                .iter()
                 .find(|(k, _)| k == "width")
-                .and_then(|(_, v)| css::length(&v, 12.0))
+                .and_then(|(_, v)| css::length(v, 12.0))
                 .or_else(|| {
-                    dom.attr(col, "width")
-                        .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
-                        .map(|v| v * 0.75)
+                    let pixels = dom.attr(col, "width")?.trim_end_matches("px");
+                    Some(pixels.parse::<f32>().ok()? * 0.75)
                 });
-            for _ in 0..span {
-                widths.push(width.unwrap_or(0.0));
-            }
+            widths.extend(std::iter::repeat_n(width.unwrap_or(0.0), span));
         }
         if widths.len() != columns || widths.iter().any(|w| *w <= 0.0) {
             let each = (self.baseline.content_width_pt / columns as f32)
@@ -1228,6 +1045,10 @@ impl<'a> Reader<'a> {
         table
     }
 
+    fn empty_cell(&mut self) -> TableCell {
+        TableCell::new(Paragraph::new(self.alloc(), ""))
+    }
+
     fn finish(mut self, defaults: Defaults, ao3: bool) -> ReadResult {
         self.flush();
         if self.blocks.is_empty() {
@@ -1250,6 +1071,11 @@ impl<'a> Reader<'a> {
             ao3,
         }
     }
+}
+
+/// Whether a space is kept here: not at the start of a paragraph or of a line.
+fn takes_space(p: &Pending) -> bool {
+    !p.text.is_empty() && !p.text.ends_with('\n')
 }
 
 fn push_run(p: &mut Pending, text: &str, format: &CharFormat) {
@@ -1285,18 +1111,18 @@ fn list_style(dom: &Dom, id: NodeId, name: &str) -> ListStyle {
         Some("A" | "a") => ListStyle::Lettered,
         Some("I" | "i") => ListStyle::Harvard,
         _ => {
-            match dom
-                .attr(id, "style")
-                .map(css::declarations)
-                .unwrap_or_default()
+            let kind = dom
+                .css(id)
                 .into_iter()
                 .find(|(k, _)| k == "list-style-type" || k == "list-style")
                 .map(|(_, v)| v.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some(v) if v.contains("alpha") || v.contains("latin") => ListStyle::Lettered,
-                Some(v) if v.contains("roman") => ListStyle::Harvard,
-                _ => ListStyle::Numbered,
+                .unwrap_or_default();
+            if kind.contains("alpha") || kind.contains("latin") {
+                ListStyle::Lettered
+            } else if kind.contains("roman") {
+                ListStyle::Harvard
+            } else {
+                ListStyle::Numbered
             }
         }
     }
@@ -1306,10 +1132,9 @@ fn is_remote(src: &str) -> bool {
     if src.starts_with("//") {
         return true;
     }
-    let Some(colon) = src.find(':') else {
+    let Some((scheme, _)) = src.split_once(':') else {
         return false;
     };
-    let scheme = &src[..colon];
     if scheme.eq_ignore_ascii_case("file") {
         return false;
     }
@@ -1328,6 +1153,6 @@ fn decode_data_uri(data: &str) -> Result<Vec<u8>, String> {
     if meta.to_ascii_lowercase().ends_with(";base64") {
         crate::base64::decode(payload).ok_or_else(|| "the embedded data is not base64".to_owned())
     } else {
-        Ok(crate::util::percent_decode_bytes(payload))
+        Ok(percent_decode_bytes(payload))
     }
 }

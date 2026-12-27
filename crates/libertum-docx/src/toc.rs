@@ -8,11 +8,12 @@
 //! editor rebuilds the entries from the headings (see `libertum-formats-common::toc`).
 
 use libertum_formats_common::toc::LIBERTUM_TOC_TAG;
+use libertum_model::{BlockId, ParaProps, Paragraph, StyleId};
 
-use crate::xml::XmlNode;
+use crate::xml::{WordNode, XmlNode};
 
 /// The field markers inside a node and its descendants, in document order.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub(crate) struct FieldMarks {
     pub begins: i32,
     pub ends: i32,
@@ -48,39 +49,25 @@ fn walk(node: &XmlNode, marks: &mut FieldMarks) {
 /// `\t` custom styles, `\f` entry fields, `\b` a bookmark's range, `\a` and `\s` and `\d`)
 /// has no equivalent in the model, so it is not one.
 pub(crate) fn is_supported_toc(instruction: &str) -> bool {
+    let instruction = instruction.to_ascii_lowercase();
     let mut words = instruction.split_whitespace();
-    if !words
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("TOC"))
-    {
-        return false;
-    }
-    words.all(|word| {
-        let Some(switch) = word.strip_prefix('\\') else {
-            return true;
-        };
-        matches!(
-            switch.chars().next().map(|c| c.to_ascii_lowercase()),
-            Some('o' | 'u' | 'h' | 'z' | 'n' | 'p' | 'w' | 'x')
-        )
-    })
+    words.next() == Some("toc")
+        && words.all(|word| {
+            word.strip_prefix('\\')
+                .is_none_or(|switch| switch.starts_with(['o', 'u', 'h', 'z', 'n', 'p', 'w', 'x']))
+        })
 }
 
 /// True when the content control is Word's "Table of Contents" gallery entry.
 pub(crate) fn is_toc_control(sdt: &XmlNode) -> bool {
-    sdt.child("sdtPr")
-        .and_then(|pr| pr.child("docPartObj"))
-        .and_then(|obj| obj.child("docPartGallery"))
-        .and_then(|gallery| gallery.attr("val"))
+    sdt.path(&["sdtPr", "docPartObj"])
+        .and_then(|part| part.val("docPartGallery"))
         .is_some_and(|value| value.eq_ignore_ascii_case("Table of Contents"))
 }
 
 /// True when Libertum wrote this content control itself.
 pub(crate) fn is_ours(sdt: &XmlNode) -> bool {
-    sdt.child("sdtPr")
-        .and_then(|pr| pr.child("tag"))
-        .and_then(|tag| tag.attr("val"))
-        == Some(LIBERTUM_TOC_TAG)
+    sdt.props("sdtPr").val("tag") == Some(LIBERTUM_TOC_TAG)
 }
 
 /// The paragraphs of a table-of-contents control, split into the title (the first paragraph
@@ -109,18 +96,18 @@ pub(crate) fn split_control(sdt: &XmlNode) -> (Option<&XmlNode>, bool) {
 
 /// The title above a table of contents that came without one (a bare field), so the entries
 /// the editor builds always have a paragraph above them to keep apart from the headings.
-pub(crate) fn empty_title(id: libertum_model::BlockId) -> libertum_model::Paragraph {
-    libertum_model::Paragraph::new(id, "").with_props(libertum_model::ParaProps {
-        style: libertum_model::StyleId::TITLE,
-        ..libertum_model::ParaProps::default()
+pub(crate) fn empty_title(id: BlockId) -> Paragraph {
+    Paragraph::new(id, "").with_props(ParaProps {
+        style: StyleId::TITLE,
+        ..ParaProps::default()
     })
 }
 
 /// The single placeholder entry that marks where a table of contents goes. The editor
 /// replaces it with one entry per heading when the document is opened.
-pub(crate) fn marker(id: libertum_model::BlockId) -> libertum_model::Paragraph {
-    libertum_model::Paragraph::new(id, "").with_props(libertum_model::ParaProps {
-        toc_target: Some(libertum_model::BlockId(0)),
-        ..libertum_model::ParaProps::default()
+pub(crate) fn marker(id: BlockId) -> Paragraph {
+    Paragraph::new(id, "").with_props(ParaProps {
+        toc_target: Some(BlockId(0)),
+        ..ParaProps::default()
     })
 }

@@ -29,7 +29,7 @@ pub enum TagCategory {
 /// AO3's ratings, in the order its posting form offers them. The form takes the rating as a
 /// choice, not as text, so these are names to pick from and remember, not text to copy.
 /// Taken from AO3's own pages (the Terms of Service FAQ and the Tags FAQ, found by search on
-/// 2026-11-21; the live form was not read, because AO3 rate-limited the request).
+/// 2026-11-21, the live form was not read, because AO3 rate-limited the request).
 pub const AO3_RATINGS: [&str; 5] = [
     "Not Rated",
     "General Audiences",
@@ -39,7 +39,7 @@ pub const AO3_RATINGS: [&str; 5] = [
 ];
 
 /// AO3's archive warnings, which its form takes as tick boxes. Same sources as
-/// [`AO3_RATINGS`]. **"Underage Sex" is the name a 2024 AO3 guide gives; the older Tags FAQ
+/// [`AO3_RATINGS`]. **"Underage Sex" is the name a 2024 AO3 guide gives. The older Tags FAQ
 /// still says "Underage". Check it against the live form.**
 pub const AO3_WARNINGS: [&str; 6] = [
     "Creator Chose Not To Use Archive Warnings",
@@ -114,7 +114,7 @@ pub struct TagMatch {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TagSuggestion {
     pub tag: Tag,
-    /// The BM25 score. Only its order matters; it is shown so a writer can see why one
+    /// The BM25 score. Only its order matters. It is shown so a writer can see why one
     /// suggestion came above another.
     pub score: f32,
     /// The chapter words that matched, most frequent first.
@@ -157,55 +157,48 @@ pub fn is_stopword(term: &str) -> bool {
 /// A light English stem, so a tag written "Dragons" meets a chapter that says "dragon",
 /// and "Enemies to Lovers" meets "enemy" and "loved". Deliberately small and predictable:
 /// plurals, `-ing` and `-ed`, a final `e`, and a doubled final consonant. A tag ranked a
-/// little too high costs nothing; an unexplained match would.
+/// little too high costs nothing. An unexplained match would.
 pub fn stem(word: &str) -> String {
     if word.len() <= 3 {
         return word.to_owned();
     }
-    let mut stem = word;
-    if stem.ends_with("ies") && stem.len() > 4 {
-        return format!("{}y", &stem[..stem.len() - 3]);
-    }
-    // Only cut two bytes off a word that ends in "es": they are ASCII, so the cut is on a
-    // character boundary ("café" must not be cut inside the "é").
-    let es_after = stem.ends_with("es")
-        && ["s", "x", "z", "ch", "sh"]
-            .iter()
-            .any(|ending| stem[..stem.len() - 2].ends_with(ending));
-    if es_after {
-        stem = &stem[..stem.len() - 2];
-    } else if stem.ends_with('s')
-        && !stem.ends_with("ss")
-        && !stem.ends_with("us")
-        && !stem.ends_with("is")
+    if let Some(base) = word.strip_suffix("ies")
+        && word.len() > 4
     {
-        stem = &stem[..stem.len() - 1];
+        return format!("{base}y");
     }
-    if stem.ends_with("ing") && stem.len() > 5 {
+    // Every ending cut below is ASCII, so a cut is always on a character boundary ("café" must
+    // not be cut inside the "é").
+    let mut stem = word;
+    let after_es = stem.strip_suffix("es").filter(|base| {
+        base.ends_with(['s', 'x', 'z']) || base.ends_with("ch") || base.ends_with("sh")
+    });
+    if let Some(base) = after_es {
+        stem = base;
+    } else if !["ss", "us", "is"].iter().any(|end| stem.ends_with(end)) {
+        stem = stem.strip_suffix('s').unwrap_or(stem);
+    }
+    if stem.len() > 5 && stem.ends_with("ing") {
         stem = &stem[..stem.len() - 3];
-    } else if stem.ends_with("ed") && stem.len() > 4 {
+    } else if stem.len() > 4 && stem.ends_with("ed") {
         stem = &stem[..stem.len() - 2];
     }
-    if stem.len() > 3 && stem.ends_with('e') {
-        stem = &stem[..stem.len() - 1];
+    if stem.len() > 3 {
+        stem = stem.strip_suffix('e').unwrap_or(stem);
     }
     // "running" became "runn"; the same word in a tag may be "run".
-    let bytes = stem.as_bytes();
-    if stem.len() > 3
-        && bytes[stem.len() - 1] == bytes[stem.len() - 2]
-        && bytes[stem.len() - 1].is_ascii_alphabetic()
-        && !matches!(bytes[stem.len() - 1], b'l' | b's' | b'z')
+    if let [.., before, last] = stem.as_bytes()
+        && stem.len() > 3
+        && before == last
+        && last.is_ascii_alphabetic()
+        && !matches!(last, b'l' | b's' | b'z')
     {
         stem = &stem[..stem.len() - 1];
     }
-    if stem.is_empty() {
-        word.to_owned()
-    } else {
-        stem.to_owned()
-    }
+    stem.to_owned()
 }
 
-/// What one stem means in the chapter: how often it occurs and the most common spelling.
+/// What one stem means in the chapter: how often it occurs and its first spelling.
 struct ChapterTerm {
     count: usize,
     surface: String,
@@ -236,17 +229,11 @@ pub fn suggest_tags_with(
         if is_stopword(&word) {
             continue;
         }
-        let stem = stem(&word);
-        let entry = chapter.entry(stem).or_insert_with(|| ChapterTerm {
+        let term = chapter.entry(stem(&word)).or_insert(ChapterTerm {
             count: 0,
-            surface: word.clone(),
+            surface: word,
         });
-        entry.count += 1;
-        // The spelling shown should be the one the chapter uses most, so the explanation
-        // reads like the chapter and stays the same from run to run.
-        if entry.count == 1 && word < entry.surface {
-            entry.surface = word;
-        }
+        term.count += 1;
     }
     if chapter.is_empty() {
         return Vec::new();
@@ -269,8 +256,7 @@ pub fn suggest_tags_with(
     // Document frequency: in how many tag names each stem appears, once per name.
     let mut frequency: HashMap<&str, usize> = HashMap::new();
     for name in &names {
-        let distinct: HashSet<&str> = name.iter().map(String::as_str).collect();
-        for term in distinct {
+        for term in name.iter().map(String::as_str).collect::<HashSet<_>>() {
             *frequency.entry(term).or_default() += 1;
         }
     }
@@ -285,11 +271,7 @@ pub fn suggest_tags_with(
     };
 
     let mut suggestions: Vec<TagSuggestion> = Vec::new();
-    for (index, tag) in vocabulary.iter().enumerate() {
-        let name = &names[index];
-        if name.is_empty() {
-            continue;
-        }
+    for (tag, name) in vocabulary.iter().zip(&names) {
         let length = name.len() as f32;
         let mut score = 0.0;
         let mut matched: Vec<TagMatch> = Vec::new();

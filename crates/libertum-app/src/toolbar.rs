@@ -3,7 +3,7 @@
 //! The toolbar is a fixed-height strip of flat icon buttons with a small caption underneath.
 //! On macOS it is merged into the (transparent, full-size) title bar, so the left edge leaves
 //! room for the traffic-light buttons and empty space drags the window. Dropdowns are drawn
-//! by the app as a layer above everything else; [`menu_x`] tells it where to anchor them from
+//! by the app as a layer above everything else. [`menu_x`] tells it where to anchor them from
 //! the same fixed widths the toolbar lays out with.
 
 use iced::widget::{
@@ -35,7 +35,7 @@ const W_VIEW: f32 = 58.0;
 const ZOOM_STEP_W: f32 = 22.0;
 const ZOOM_MAIN_W: f32 = 56.0;
 const ZOOM_NUMBER_W: f32 = 28.0;
-/// Space left of the figure; the room on the right belongs to the chevron.
+/// Space left of the figure. The room on the right belongs to the chevron.
 const ZOOM_FIGURE_INSET: f32 = 6.0;
 const ZOOM_STEP_GLYPH: f32 = 12.0;
 const W_ZOOM: f32 = ZOOM_STEP_W * 2.0 + ZOOM_MAIN_W + BUTTON_SPACING * 2.0;
@@ -458,7 +458,7 @@ impl Entry {
         }
     }
 
-    /// A row that opens a submenu beside the menu; `open` says whether it is showing now.
+    /// A row that opens a submenu beside the menu. `open` says whether it is showing now.
     fn submenu(label: impl Into<String>, on_press: Message, open: bool) -> Self {
         Self::Item {
             label: label.into(),
@@ -1103,7 +1103,7 @@ fn compact_panel<'a>(entries: Vec<(&'static str, Message)>, t: Tokens) -> Elemen
 
 /// Roughly how tall the menu's contents are. A row is about 24 logical pixels (13 px text
 /// with 3 px of vertical padding) and a separator about 9. This only decides whether the
-/// list scrolls; counting every row as 30 px pushed the View menu over the limit, so it
+/// list scrolls. Counting every row as 30 px pushed the View menu over the limit, so it
 /// reserved 420 px and left a quarter of the panel empty below the last item.
 fn natural_height(entries: &[Entry]) -> f32 {
     entries.iter().map(entry_height).sum::<f32>() + 2.0 * MENU_PADDING

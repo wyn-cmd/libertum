@@ -1,0 +1,8 @@
+fonttbl colortbl stylesheet listtable listoverridetable header headerr headerl headerf
+footer footerr footerl footerf field pict shppict nonshppict shp shpinst shprslt object
+objdata footnote endnote annotation atnid atnauthor atnref atndate comment info generator
+company doccomm operator title subject author keywords version vern edmins nofpages
+nofwords nofchars nofcharsws themedata colorschememapping latentstyles datastore mmathPr
+rsidtbl filetbl revtbl xmlnstbl upr defchp defpap bkmkstart bkmkend fldinst fldrslt
+listtext pntext listname leveltext levelnumbers lfolevel listoverride list listlevel pn
+pntxta pntxtb cs ts falt panose fontemb fontfile file template private libertumtblstyle

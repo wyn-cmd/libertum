@@ -249,10 +249,15 @@ where
                         let mut overlay =
                             self.preedit.take().unwrap_or_else(Preedit::new);
 
+                        // Libertum patch: the theme's own background, here and in
+                        // `draw_preedit`. The window's can be a page colour, on which the
+                        // theme's text colour may not show.
+                        let style = theme::Base::base(self.state.theme());
+
                         overlay.update(
                             cursor,
                             &preedit,
-                            self.state.background_color(),
+                            style.background_color,
                             &self.renderer,
                         );
 
@@ -286,7 +291,7 @@ where
             preedit.draw(
                 &mut self.renderer,
                 self.state.text_color(),
-                self.state.background_color(),
+                theme::Base::base(self.state.theme()).background_color,
                 &Rectangle::new(
                     Point::ORIGIN,
                     self.state.viewport().logical_size(),

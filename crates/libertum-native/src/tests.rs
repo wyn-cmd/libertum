@@ -643,3 +643,23 @@ fn recovery_bytes_round_trip_for_large_documents() {
         Some("Paragraph 2600")
     );
 }
+
+#[test]
+fn a_new_view_leaves_the_rest_of_the_file_as_it_was() {
+    let doc = Document::from_paragraphs(vec![Paragraph::new(BlockId(1), "Text")]);
+    let mut native = Native::new(doc);
+    native.insert_extension("later/part.bin", vec![1, 2, 3]);
+    let before = native.to_bytes().expect("save");
+    let view = ViewState {
+        zoom_percent: 150,
+        caret: Some(Caret {
+            block: 1,
+            offset: 2,
+        }),
+        ..ViewState::default()
+    };
+    let after = Native::replace_view(&before, &view).expect("new view");
+    native.set_view(view);
+    assert_eq!(after, native.to_bytes().expect("save"), "as a whole save");
+    assert!(Native::replace_view(b"not a package", native.view()).is_err());
+}

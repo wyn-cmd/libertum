@@ -10,11 +10,10 @@
 //! from the end, so earlier byte offsets stay valid.
 
 use std::ops::Range;
-use std::time::Instant;
 
-use libertum_model::{BlockId, ChangeSet, EditKind, Operation, Run};
+use libertum_model::{BlockId, ChangeSet, Paragraph, Run};
 
-use super::{DocPosition, EditBuilder, Editor, EditorError, Selection};
+use super::{DocPosition, EditBuilder, Editor, EditorError};
 
 /// How a search compares text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,30 +50,20 @@ impl Editor {
         }
         let at = self.doc.index_of(from.block)?;
         self.with_matches(needle, options, |matches| {
-            if forward {
-                // The first match at or after `from`; none left means wrap to the first.
-                let next = matches
-                    .partition_point(|(index, m)| (*index, m.range.start) < (at, from.offset));
+            // The first match at or after `from`.
+            let next =
+                matches.partition_point(|(index, m)| (*index, m.range.start) < (at, from.offset));
+            let found = if forward {
                 matches.get(next).or_else(|| matches.first())
             } else {
-                // The last match that ends at or before `from`. Matches are ordered by where
-                // they start, and overlapping ones can end past `from`, so step back over
-                // those.
-                let mut before = matches
-                    .partition_point(|(index, m)| (*index, m.range.start) < (at, from.offset));
-                let found = loop {
-                    if before == 0 {
-                        break None;
-                    }
-                    before -= 1;
-                    let (index, m) = &matches[before];
-                    if *index < at || m.range.end <= from.offset {
-                        break Some(&matches[before]);
-                    }
-                };
-                found.or_else(|| matches.last())
-            }
-            .map(|(_, m)| m.clone())
+                // Matches are ordered by where they start, and overlapping ones can end past
+                // `from`: step back over those.
+                matches[..next]
+                    .iter()
+                    .rfind(|(index, m)| *index < at || m.range.end <= from.offset)
+                    .or_else(|| matches.last())
+            };
+            found.map(|(_, m)| m.clone())
         })
     }
 
@@ -97,22 +86,18 @@ impl Editor {
             let mut searcher = Searcher::new(needle, options);
             let mut matches = Vec::new();
             let mut ranges = Vec::new();
-            let mut scan = |index: usize, paragraph: &libertum_model::Paragraph| {
+            let mut scan = |(index, paragraph): (usize, &Paragraph)| {
                 // Generated table of contents entries are read-only: never a match.
                 if paragraph.props.toc_target.is_some() {
                     return;
                 }
-                ranges.clear();
                 searcher.search(paragraph.text(), &mut ranges);
-                matches.extend(ranges.drain(..).map(|range| {
-                    (
-                        index,
-                        SearchMatch {
-                            block: paragraph.id,
-                            range,
-                        },
-                    )
-                }));
+                let block = paragraph.id;
+                matches.extend(
+                    ranges
+                        .drain(..)
+                        .map(|range| (index, SearchMatch { block, range })),
+                );
             };
             // Typing extends the query a character at a time. A longer query can only match
             // in paragraphs the shorter one matched in, so only those are read again.
@@ -122,28 +107,17 @@ impl Editor {
                     && c.options == options
                     && !options.whole_word
                     && !c.needle.is_empty()
-                    && Searcher::new(needle, options)
-                        .needle
-                        .starts_with(&Searcher::new(&c.needle, options).needle)
+                    && folded_needle(needle, options)
+                        .starts_with(&folded_needle(&c.needle, options))
             });
             match narrowed {
-                Some(previous) => {
-                    let mut last = None;
-                    for (index, _) in &previous.matches {
-                        if last == Some(*index) {
-                            continue;
-                        }
-                        last = Some(*index);
-                        if let Some(paragraph) = self.doc.paragraph_at(*index) {
-                            scan(*index, paragraph);
-                        }
-                    }
-                }
-                None => {
-                    for (index, paragraph) in self.doc.paragraphs().enumerate() {
-                        scan(index, paragraph);
-                    }
-                }
+                // Each paragraph the shorter query matched in, once.
+                Some(previous) => previous
+                    .matches
+                    .chunk_by(|(a, _), (b, _)| a == b)
+                    .filter_map(|found| Some((found[0].0, self.doc.paragraph_at(found[0].0)?)))
+                    .for_each(&mut scan),
+                None => self.doc.paragraphs().enumerate().for_each(&mut scan),
             }
             *cache = Some(MatchCache {
                 needle: needle.to_owned(),
@@ -190,46 +164,38 @@ impl Editor {
         found: &SearchMatch,
         replacement: &str,
     ) -> Result<ChangeSet, EditorError> {
-        let Some(paragraph) = self.doc.paragraph(found.block) else {
-            return Ok(ChangeSet::default());
-        };
-        if found.range.start > found.range.end || found.range.end > paragraph.len() {
+        let fits =
+            |p: &Paragraph| found.range.start <= found.range.end && found.range.end <= p.len();
+        if !self.doc.paragraph(found.block).is_some_and(fits) {
             return Ok(ChangeSet::default());
         }
-        // The replacement takes the formatting the replaced text started with, and the caret
-        // lands after it.
-        let format = vec![Run {
-            range: 0..replacement.len(),
-            format: paragraph.format_of(found.range.start),
-        }];
         let mut b = EditBuilder::default();
-        b.apply(
-            &mut self.doc,
-            Operation::DeleteRange {
-                block: found.block,
-                range: found.range.clone(),
-            },
-        )?;
-        if !replacement.is_empty() {
-            b.apply(
-                &mut self.doc,
-                Operation::InsertText {
-                    block: found.block,
-                    offset: found.range.start,
-                    text: replacement.to_owned(),
-                    format: Some(format),
-                },
-            )?;
-        }
+        self.replace_text(&mut b, found.block, &found.range, replacement)?;
         let dirty = b.dirty.clone();
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        let caret = DocPosition {
-            block: found.block,
-            offset: found.range.start + replacement.len(),
-        };
-        self.selection = Selection::caret(self.clamp(caret));
-        self.preferred_x = None;
+        self.commit(b)?;
+        let end = found.range.start + replacement.len();
+        self.set_caret(DocPosition::new(found.block, end), false);
         Ok(dirty)
+    }
+
+    /// Puts `replacement` in place of `range` of `block`, with the formatting the replaced text
+    /// started with.
+    fn replace_text(
+        &mut self,
+        b: &mut EditBuilder,
+        block: BlockId,
+        range: &Range<usize>,
+        replacement: &str,
+    ) -> Result<(), EditorError> {
+        let at = DocPosition::new(block, range.start);
+        let format = self.doc.paragraph(block).map(|p| {
+            vec![Run {
+                range: 0..replacement.len(),
+                format: p.format_of(range.start),
+            }]
+        });
+        b.delete(&mut self.doc, block, range.clone())?;
+        b.insert(&mut self.doc, at, replacement, format)
     }
 
     /// Replaces every occurrence in the document and returns how many were replaced. One
@@ -240,60 +206,24 @@ impl Editor {
         replacement: &str,
         options: SearchOptions,
     ) -> Result<(ChangeSet, usize), EditorError> {
-        if needle.is_empty() {
-            return Ok((ChangeSet::default(), 0));
-        }
-        // Collect first: the plan is read-only, so the edits below cannot disturb it.
-        let mut plan: Vec<(BlockId, Vec<Range<usize>>)> = Vec::new();
-        let mut total = 0usize;
-        for paragraph in self.doc.paragraphs() {
-            if paragraph.props.toc_target.is_some() {
-                continue;
-            }
-            let ranges = matches_in(paragraph.text(), needle, options);
-            if !ranges.is_empty() {
-                total += ranges.len();
-                plan.push((paragraph.id, ranges));
-            }
-        }
-        if total == 0 {
-            return Ok((ChangeSet::default(), 0));
-        }
+        // Collect first: the plan is read-only, so the edits below cannot disturb it. From the
+        // end of each paragraph, so the earlier offsets in it stay valid.
+        let plan: Vec<(BlockId, Range<usize>)> = self
+            .doc
+            .paragraphs()
+            .filter(|p| p.props.toc_target.is_none())
+            .flat_map(|p| {
+                let ranges = matches_in(p.text(), needle, options).into_iter();
+                ranges.rev().map(move |range| (p.id, range))
+            })
+            .collect();
         let mut b = EditBuilder::default();
-        for (block, ranges) in &plan {
-            // From the end, so the earlier offsets in this paragraph stay valid.
-            for range in ranges.iter().rev() {
-                // `InsertText` wants runs relative to the inserted text: the replacement
-                // takes the formatting the replaced text started with.
-                let format = self.doc.paragraph(*block).map(|p| {
-                    vec![Run {
-                        range: 0..replacement.len(),
-                        format: p.format_of(range.start),
-                    }]
-                });
-                b.apply(
-                    &mut self.doc,
-                    Operation::DeleteRange {
-                        block: *block,
-                        range: range.clone(),
-                    },
-                )?;
-                if !replacement.is_empty() {
-                    b.apply(
-                        &mut self.doc,
-                        Operation::InsertText {
-                            block: *block,
-                            offset: range.start,
-                            text: replacement.to_owned(),
-                            format,
-                        },
-                    )?;
-                }
-            }
+        for (block, range) in &plan {
+            self.replace_text(&mut b, *block, range, replacement)?;
         }
         let dirty = b.dirty.clone();
-        self.commit(&mut b, EditKind::Other, Instant::now())?;
-        Ok((dirty, total))
+        self.commit(b)?;
+        Ok((dirty, plan.len()))
     }
 }
 
@@ -326,14 +256,19 @@ struct Searcher {
     map: Vec<usize>,
 }
 
+/// The query as it is compared: lowercased unless the search matches case.
+fn folded_needle(needle: &str, options: SearchOptions) -> String {
+    if options.match_case {
+        needle.to_owned()
+    } else {
+        needle.to_lowercase()
+    }
+}
+
 impl Searcher {
     fn new(needle: &str, options: SearchOptions) -> Self {
         Self {
-            needle: if options.match_case {
-                needle.to_owned()
-            } else {
-                needle.to_lowercase()
-            },
+            needle: folded_needle(needle, options),
             options,
             folded: String::new(),
             map: Vec::new(),

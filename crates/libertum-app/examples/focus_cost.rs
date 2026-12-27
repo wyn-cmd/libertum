@@ -51,7 +51,7 @@ fn main() {
     let pages: Vec<usize> = (0..count).step_by(step).take(sample).collect();
     for scale in [1.0_f32, 2.0] {
         for lite in [false, true] {
-            let mut renderer = PageRenderer::new(0);
+            let mut renderer = PageRenderer::new();
             renderer.set_lite(lite);
             let mut cold = 0.0;
             let mut warm = 0.0;

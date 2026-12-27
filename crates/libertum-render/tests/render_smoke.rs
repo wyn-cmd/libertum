@@ -74,28 +74,6 @@ fn scale_changes_size_and_out_of_range_is_none() {
 }
 
 #[test]
-fn page_cache_hits_until_content_changes() {
-    let mut s = state();
-    let mut r = PageRenderer::default();
-    let a = r.cached_page(&s, 1, 1.0).expect("page");
-    let b = r.cached_page(&s, 1, 1.0).expect("page");
-    assert!(
-        std::sync::Arc::ptr_eq(&a, &b),
-        "second call should hit the cache"
-    );
-    let para = s.pages()[1].slices[0].para;
-    s.edit_paragraph(para, |p| p.insert_char(0, 'Z'));
-    let c = r.cached_page(&s, 1, 1.0).expect("page");
-    assert!(
-        !std::sync::Arc::ptr_eq(&a, &c),
-        "edited page must re-render"
-    );
-    // A different scale is a different cache entry.
-    let d = r.cached_page(&s, 1, 2.0).expect("page");
-    assert!(!std::sync::Arc::ptr_eq(&c, &d));
-}
-
-#[test]
 fn header_and_footer_text_leave_ink() {
     use libertum_layout::ParagraphSnapshot;
     use libertum_model::{HeadersFooters, Section};
@@ -382,24 +360,20 @@ fn distinct_colours(pm: &libertum_render::Pixmap) -> usize {
 }
 
 #[test]
-fn turning_antialiasing_off_gives_hard_edges_and_a_separate_cache_entry() {
+fn turning_antialiasing_off_gives_hard_edges_and_back_on_the_same_page() {
     let s = state();
     if !has_fonts(&s) {
         return;
     }
     let mut r = PageRenderer::default();
-    let smooth = r.cached_page(&s, 0, 1.0).expect("page");
+    let smooth = r.render_page(&s, 0, 1.0).expect("page");
     let smooth_colours = distinct_colours(&smooth);
     assert!(
         smooth_colours > 30,
         "antialiased text has many shades: {smooth_colours}"
     );
     r.set_antialias(false);
-    let hard = r.cached_page(&s, 0, 1.0).expect("page");
-    assert!(
-        !std::sync::Arc::ptr_eq(&smooth, &hard),
-        "the cached smooth page must not be served"
-    );
+    let hard = r.render_page(&s, 0, 1.0).expect("page");
     let hard_colours = distinct_colours(&hard);
     assert!(
         hard_colours <= 8,
@@ -410,10 +384,10 @@ fn turning_antialiasing_off_gives_hard_edges_and_a_separate_cache_entry() {
         "text is still drawn"
     );
     r.set_antialias(true);
-    let again = r.cached_page(&s, 0, 1.0).expect("page");
+    let again = r.render_page(&s, 0, 1.0).expect("page");
     assert!(
-        std::sync::Arc::ptr_eq(&smooth, &again),
-        "switching back reuses the smooth page"
+        smooth.data() == again.data(),
+        "switching back is smooth again"
     );
 }
 
@@ -953,15 +927,4 @@ fn lite_rendering_shows_linked_video_and_audio_as_placeholders() {
             "lite shows a grey box for {name}"
         );
     }
-}
-
-#[test]
-fn lite_pages_have_their_own_cache_entries() {
-    let s = state();
-    let mut renderer = PageRenderer::default();
-    let a = renderer.cached_page(&s, 0, 1.0).expect("page");
-    renderer.set_lite(true);
-    let b = renderer.cached_page(&s, 0, 1.0).expect("page");
-    assert!(!std::sync::Arc::ptr_eq(&a, &b));
-    assert_eq!(renderer.stats().page_cache_pages, 2);
 }

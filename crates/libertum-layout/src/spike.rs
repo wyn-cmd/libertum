@@ -15,7 +15,7 @@ use libertum_model::{
 /// Resolved character formatting for a span: what layout and the renderer draw.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpanStyle {
-    /// Font family; `None` uses the layout's preferred families.
+    /// Font family. `None` uses the layout's preferred families.
     pub family: Option<Arc<str>>,
     /// Font size in points.
     pub font_size: f32,
@@ -75,7 +75,7 @@ impl From<&ResolvedChar> for SpanStyle {
 
 /// A paragraph as the layout engine sees it.
 ///
-/// `id` is stable for the life of the paragraph; `version` must be bumped on every edit
+/// `id` is stable for the life of the paragraph. `version` must be bumped on every edit
 /// (cache key). Span ranges are byte ranges into `text` and should lie on char boundaries
 /// (invalid ones are ignored rather than panicking).
 #[derive(Clone, Debug, PartialEq)]
@@ -84,13 +84,13 @@ pub struct ParagraphSnapshot {
     pub version: u64,
     pub text: String,
     pub spans: Vec<(Range<usize>, SpanStyle)>,
-    /// Formatting of text no span covers (the paragraph style); `None` uses the layout
+    /// Formatting of text no span covers (the paragraph style). `None` uses the layout
     /// defaults (`LayoutOptions`).
     pub base: Option<SpanStyle>,
     pub space_before_pt: f32,
     pub space_after_pt: f32,
     pub align: Align,
-    /// Indents from the margins, points; the first-line indent is relative to the left one
+    /// Indents from the margins, points. The first-line indent is relative to the left one
     /// (negative hangs).
     pub indent_left_pt: f32,
     pub indent_right_pt: f32,
@@ -105,7 +105,7 @@ pub struct ParagraphSnapshot {
     /// Break words at line ends at their syllables, with a hyphen (English patterns).
     pub hyphenate: bool,
     /// The locale to give the font selector for Han ideographs and CJK punctuation with
-    /// nothing in the paragraph to say which language they are (from the document language;
+    /// nothing in the paragraph to say which language they are (from the document language,
     /// see [`crate::script::locale_for_tag`]).
     pub locale: Option<&'static str>,
     /// Which Cyrillic hyphenation patterns to use for words that do not show their own
@@ -121,11 +121,11 @@ pub struct ParagraphSnapshot {
     pub ruby: Vec<(std::ops::Range<usize>, String)>,
     /// Border box drawn around the text (DOCX `w:pBdr`), if any.
     pub borders: Option<libertum_model::Borders>,
-    /// Explicit tab stops; `None` uses the default stops every half inch.
+    /// Explicit tab stops. `None` uses the default stops every half inch.
     pub tab_stops: Option<libertum_model::TabStops>,
     /// Starts on a new page.
     pub page_break_before: bool,
-    /// Starts a new section (and a new page); see `libertum_model::Section`.
+    /// Starts a new section (and a new page). See `libertum_model::Section`.
     pub section_start: bool,
     /// Generated table-of-contents entry: id of the heading whose page number it shows.
     pub toc_target: Option<u64>,
@@ -150,7 +150,7 @@ fn image_aware_align(p: &Paragraph, align: Align) -> Align {
     }
 }
 
-/// What an inline image stands for. Layout draws every role the same; a renderer that wants
+/// What an inline image stands for. Layout draws every role the same. A renderer that wants
 /// to be cheap (the focus view) treats them differently: a QR code stays crisp, a linked video
 /// or audio player becomes a placeholder, and a large picture is reduced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -368,7 +368,7 @@ pub fn note_spans(note: &libertum_model::Note) -> Vec<(Range<usize>, SpanStyle)>
 }
 
 /// Draws each link range in the link colour, underlined, on top of whatever formatting the
-/// text has. Text outside links keeps its spans; the result stays sorted and non-overlapping.
+/// text has. Text outside links keeps its spans. The result stays sorted and non-overlapping.
 pub(crate) fn link_spans(
     spans: Vec<(Range<usize>, SpanStyle)>,
     base: &SpanStyle,
@@ -413,9 +413,9 @@ pub(crate) fn link_spans(
 }
 
 impl SpikeParagraph {
-    /// Inserts `ch` at byte offset `at` (must be on a char boundary; clamped otherwise) and
+    /// Inserts `ch` at byte offset `at` (must be on a char boundary, clamped otherwise) and
     /// keeps span ranges consistent: spans after the insertion shift right, a span containing
-    /// the insertion point grows. Does not bump `version`; use
+    /// the insertion point grows. Does not bump `version`. Use
     /// `LayoutState::edit_paragraph`, which does.
     pub fn insert_char(&mut self, at: usize, ch: char) {
         let mut at = at.min(self.text.len());
@@ -673,5 +673,5 @@ pub fn generate_model_document(approx_pages: usize, seed: u64) -> Document {
     Document::from_paragraphs(paragraphs)
 }
 
-/// Approximate characters per generated page; tuned in the Spike A example.
+/// Approximate characters per generated page. Tuned in the Spike A example.
 pub const CHARS_PER_PAGE: usize = 3_900;

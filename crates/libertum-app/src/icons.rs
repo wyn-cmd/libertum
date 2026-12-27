@@ -92,6 +92,15 @@ mod tests {
         }
     }
 
+    /// Our `iced_wgpu` gives SVGs no fonts, so text in an icon would not be drawn.
+    #[test]
+    fn no_icon_contains_text() {
+        for icon in Icon::ALL {
+            let text = std::str::from_utf8(icon.bytes()).expect("utf-8");
+            assert!(!text.contains("<text"), "{icon:?}");
+        }
+    }
+
     #[test]
     fn handles_are_indexed_by_discriminant() {
         for (i, icon) in Icon::ALL.iter().enumerate() {

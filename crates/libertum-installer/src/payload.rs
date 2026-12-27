@@ -1,6 +1,6 @@
 //! The files an installer carries, appended to the end of its own `.exe`.
 //!
-//! An executable can have bytes after its last section; Windows ignores them when it loads
+//! An executable can have bytes after its last section. Windows ignores them when it loads
 //! the program. The installer is built once as a plain program (the "stub"), and packing
 //! appends the files to a copy of it:
 //!
@@ -116,45 +116,35 @@ fn locate(exe: &[u8]) -> Result<(usize, Vec<(String, usize)>), PayloadError> {
     if exe.len() < 16 || &exe[exe.len() - 8..] != MAGIC {
         return Err(PayloadError::Missing);
     }
-    let len_at = exe.len() - 16;
-    let index_len = read_u64(exe, len_at).ok_or(PayloadError::Damaged("index length"))?;
-    let index_len =
-        usize::try_from(index_len).map_err(|_| PayloadError::Damaged("index length"))?;
-    let index_start = len_at
+    let (body, trailer) = exe.split_at(exe.len() - 16);
+    let index_len = read_len(&mut &trailer[..], "index length")?;
+    let index_start = body
+        .len()
         .checked_sub(index_len)
         .ok_or(PayloadError::Damaged("index length"))?;
-    let index = &exe[index_start..len_at];
-    let count = index
-        .get(0..4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or(PayloadError::Damaged("file count"))?;
-    let mut at = 4usize;
+    let mut index = &body[index_start..];
+    let count = u32::from_le_bytes(take(&mut index, "file count")?);
     let mut entries = Vec::new();
     let mut total = 0usize;
     for _ in 0..count {
-        let name_len = index
-            .get(at..at + 2)
-            .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
-            .ok_or(PayloadError::Damaged("name length"))?;
-        at += 2;
-        let name = index
-            .get(at..at + name_len)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .ok_or(PayloadError::Damaged("file name"))?
+        let name_len = usize::from(u16::from_le_bytes(take(&mut index, "name length")?));
+        let (name, rest) = index
+            .split_at_checked(name_len)
+            .ok_or(PayloadError::Damaged("file name"))?;
+        index = rest;
+        let name = std::str::from_utf8(name)
+            .map_err(|_| PayloadError::Damaged("file name"))?
             .to_owned();
-        at += name_len;
         if !is_plain_name(&name) {
             return Err(PayloadError::BadName(name));
         }
-        let len = read_u64(index, at).ok_or(PayloadError::Damaged("file length"))?;
-        let len = usize::try_from(len).map_err(|_| PayloadError::Damaged("file length"))?;
-        at += 8;
+        let len = read_len(&mut index, "file length")?;
         total = total
             .checked_add(len)
             .ok_or(PayloadError::Damaged("file length"))?;
         entries.push((name, len));
     }
-    if at != index.len() {
+    if !index.is_empty() {
         return Err(PayloadError::Damaged("index"));
     }
     let data_start = index_start
@@ -163,11 +153,17 @@ fn locate(exe: &[u8]) -> Result<(usize, Vec<(String, usize)>), PayloadError> {
     Ok((data_start, entries))
 }
 
-fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    let b = bytes.get(at..at.checked_add(8)?)?;
-    Some(u64::from_le_bytes([
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
+/// Takes the first `N` bytes off `bytes`. `what` names them when they are not there.
+fn take<const N: usize>(bytes: &mut &[u8], what: &'static str) -> Result<[u8; N], PayloadError> {
+    let (first, rest) = bytes
+        .split_first_chunk()
+        .ok_or(PayloadError::Damaged(what))?;
+    *bytes = rest;
+    Ok(*first)
+}
+
+fn read_len(bytes: &mut &[u8], what: &'static str) -> Result<usize, PayloadError> {
+    usize::try_from(u64::from_le_bytes(take(bytes, what)?)).map_err(|_| PayloadError::Damaged(what))
 }
 
 #[cfg(test)]

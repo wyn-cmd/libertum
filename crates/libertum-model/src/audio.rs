@@ -2,7 +2,7 @@
 //! and optionally a copy of the file kept inside the document.
 //!
 //! The link is the source of truth. It is what an AO3 chapter embeds (`<audio src="...">`),
-//! and it is always kept. The copy is only there so the audio still plays with no connection;
+//! and it is always kept. The copy is only there so the audio still plays with no connection,
 //! it is made on the writer's say-so and can be dropped again without losing the link.
 
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub enum AudioFormat {
 }
 
 impl AudioFormat {
-    /// What the bytes are, read from their header; `None` for anything else (a web page where
+    /// What the bytes are, read from their header. `None` for anything else (a web page where
     /// a file was expected, say).
     pub fn sniff(bytes: &[u8]) -> Option<Self> {
         if bytes.starts_with(b"ID3")
@@ -89,6 +89,17 @@ pub struct AudioCopy {
 }
 
 impl AudioCopy {
+    pub fn new(bytes: Vec<u8>) -> Result<Self, AudioError> {
+        if bytes.len() > MAX_AUDIO_BYTES {
+            return Err(AudioError::TooLarge);
+        }
+        let format = AudioFormat::sniff(&bytes).ok_or(AudioError::NotAudio)?;
+        Ok(Self {
+            format,
+            bytes: Arc::new(bytes),
+        })
+    }
+
     pub fn hash(&self) -> u64 {
         audio_hash(&self.bytes)
     }
@@ -101,19 +112,6 @@ pub enum AudioError {
     NotAudio,
     #[error("the file is larger than the 30 MB a document keeps")]
     TooLarge,
-}
-
-impl AudioCopy {
-    pub fn new(bytes: Vec<u8>) -> Result<Self, AudioError> {
-        if bytes.len() > MAX_AUDIO_BYTES {
-            return Err(AudioError::TooLarge);
-        }
-        let format = AudioFormat::sniff(&bytes).ok_or(AudioError::NotAudio)?;
-        Ok(Self {
-            format,
-            bytes: Arc::new(bytes),
-        })
-    }
 }
 
 /// What is saved in `audio.json` for a track. The bytes are a separate entry, `audio/<hash>.<ext>`.
@@ -134,7 +132,7 @@ pub struct Track {
     pub url: String,
     /// Who made it, for the credit that goes with it.
     pub credit: String,
-    /// The copy kept in the document. Not part of `audio.json`; the file holds it in its own
+    /// The copy kept in the document. Not part of `audio.json`. The file holds it in its own
     /// entry and gives it back through [`Soundtrack::from_json`].
     #[serde(skip)]
     pub copy: Option<AudioCopy>,
@@ -211,17 +209,14 @@ impl Soundtrack {
         self.items.iter().find(|track| track.url == url)
     }
 
-    /// Whether a track with these could be saved; `has_copy` is whether it keeps a file.
+    /// Whether a track with these could be saved. `has_copy` is whether it keeps a file.
     pub fn validate(title: &str, url: &str, has_copy: bool) -> Result<(), TrackError> {
+        let url = url.trim();
         if title.trim().is_empty() {
             Err(TrackError::NoTitle)
-        } else if url.trim().is_empty() {
-            if has_copy {
-                Ok(())
-            } else {
-                Err(TrackError::NoSource)
-            }
-        } else if !url.trim().starts_with("https://") {
+        } else if url.is_empty() && !has_copy {
+            Err(TrackError::NoSource)
+        } else if !url.is_empty() && !url.starts_with("https://") {
             Err(TrackError::NotHttps)
         } else {
             Ok(())

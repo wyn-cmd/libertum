@@ -18,7 +18,7 @@ pub(crate) enum Stand {
     /// Upright, and part of a number: it was given room after it to make its cell about an em
     /// down the column (`NUMBER_CELL_SPACING_EM`), which is not part of the glyph's own width.
     Number,
-    /// One of the two digits of a number set horizontally in a single cell (tate-chu-yoko);
+    /// One of the two digits of a number set horizontally in a single cell (tate-chu-yoko),
     /// 0 for the first digit and 1 for the second.
     Tcy(u8),
 }
@@ -77,7 +77,7 @@ pub(crate) struct UprightCell {
 }
 
 /// The cell for the glyph `index` of `positions`, `stand` telling how it is set. The two digits
-/// of a number set in one cell share it, side by side; every other glyph has a cell of its own
+/// of a number set in one cell share it, side by side. Every other glyph has a cell of its own
 /// advance, and a digit's own width leaves out the room added after it.
 pub(crate) fn upright_cell(
     stand: Stand,
@@ -119,7 +119,7 @@ pub(crate) fn upright_cell(
 /// (`x_layout` for the start of its `cell`, `y_layout` for its baseline). The em box (`ascent`
 /// above the baseline, `descent` below) is centred in the cell down the column, and what is
 /// drawn there is centred across the column. Returns the origin's position down the sheet (the
-/// band's shift not yet taken off) and across it from the left, both in points;
+/// band's shift not yet taken off) and across it from the left, both in points,
 /// `sheet_width` is the sheet's width.
 pub(crate) fn upright_origin(
     x_layout: f32,
