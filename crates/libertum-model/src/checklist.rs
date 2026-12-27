@@ -465,7 +465,7 @@ pub fn score(item: &ChecklistItem, profile: &ChapterProfile) -> Score {
         }
     }
     Score {
-        coverage: (weight > 0.0).then(|| covered / weight),
+        coverage: (weight > 0.0).then_some(covered / weight),
         mentions,
     }
 }
